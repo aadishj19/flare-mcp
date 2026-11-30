@@ -1,10 +1,11 @@
 # Checking the libraries before building on them
 
 This server does not compute anything itself. Flare detection is done by
-[AltaiPony](https://github.com/ekaterinailin/AltaiPony) and the QPP analysis by
-[AFINO](https://github.com/aringlis/afino_release_version). Before writing the server I
-wanted to know how both behave on real TESS data, and whether the job handling I had in mind
-works with the MCP Python SDK. These are my notes on what was run and what came out. The
+[AltaiPony](https://github.com/ekaterinailin/AltaiPony) (Ilin 2021; Ilin et al. 2021) and
+the QPP analysis by [AFINO](https://github.com/aringlis/afino_release_version) (Inglis et
+al. 2015, 2016). Light curves are read with lightkurve (Lightkurve Collaboration 2018).
+Before writing the server I wanted to know how both behave on real TESS (Ricker et al. 2015)
+data, and whether the job handling I had in mind works with the MCP Python SDK. These are my notes on what was run and what came out. The
 scripts are in `spikes/`.
 
 Two rules applied throughout. The pass mark for a test was written down before the test was
@@ -15,7 +16,7 @@ and then scored a single time on a different set.
 
 AltaiPony is pinned to commit `7acd5af` of its master branch (2026-10-15) and AFINO to tag
 `v1.0`. The AltaiPony release on PyPI (2.1.2, from 2023) installs but no longer imports with
-a current numpy, because its `k2sc` dependency uses a numpy module that has been removed.
+a current numpy, because its `k2sc` dependency (Aigrain et al. 2016) uses a numpy module that has been removed.
 The master branch has dropped that dependency. It still calls itself 2.1.2, so the commit
 hash is the only thing that identifies it.
 
@@ -27,19 +28,25 @@ uv pip install --python spikes/.envs/master312/bin/python \
   seaborn lightkurve mcp pytest
 ```
 
-This resolved to lightkurve 2.6.0, mcp 2.3.0, numpy 2.5.5, scipy 1.18.1 and astropy 8.0.3.
+This resolved to lightkurve 2.6.0, numpy 2.5.5 (Harris et al. 2020), scipy 1.18.1 (Virtanen
+et al. 2020), astropy 8.0.3 (Astropy Collaboration 2022) and version 2.3.0 of the
+[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk).
 Everything imports on Python 3.12 and 3.13 and AFINO's own tests pass. `seaborn` is in the
 list because AFINO imports it without declaring it.
 
 The reference tables go in `spikes/.data/reference/` and are not in the repository. The
-Günther et al. (2020) flares come from VizieR table `J/AJ/159/60/table1`, filtered to one
-star. The Joshi et al. (2025) tables are `Flare_detections.csv` and `QPP_detections.csv`
-from `github.com/aadishj19/QPPs-in-TESS-flares`. Light curves are downloaded by the scripts.
+Günther et al. (2020) flares come from VizieR (Ochsenbein et al. 2000) table
+`J/AJ/159/60/table1`, filtered to one star. The Joshi et al. (2025) tables are
+`Flare_detections.csv` and `QPP_detections.csv` from
+`github.com/aadishj19/QPPs-in-TESS-flares`. Light curves are downloaded by the scripts from
+the Mikulski Archive for Space Telescopes (MAST). They are the 2-minute and 20-second light
+curves of the SPOC pipeline (Jenkins et al. 2016), and stars are identified by their number
+in the TESS Input Catalog (TIC; Stassun et al. 2019).
 
 ## Flare detection at 2-minute cadence
 
 The question here was simply whether AltaiPony recovers flares that someone else has already
-catalogued. Günther et al. (2020, AJ 159, 60) list individual flares for stars in sectors 1
+catalogued. Günther et al. (2020) list individual flares for stars in sectors 1
 and 2 and did not use AltaiPony, so their table is an independent reference.
 
 Settings were tuned on TIC 140045538 in sector 1, which has 92 flares in the catalogue.
@@ -55,7 +62,8 @@ no more than two detections per day that are absent from the catalogue.
 | Detections not in the catalogue | 0.71 per day | 0.94 per day |
 
 The settings are `detrend(gp_bin_factor=10)` followed by
-`find_flares(N1=3, N2=2, N3=2, max_window=None)` on PDCSAP flux.
+`find_flares(N1=3, N2=2, N3=2, max_window=None)` on PDCSAP flux. `N1`, `N2` and `N3` are
+the thresholds of the detection criteria of Chang et al. (2015), which AltaiPony implements.
 
 Some caution is needed with these numbers. About half of the AU Mic detections are not in
 the catalogue. On the tuning star six of the eighteen such detections were inspected. Two were
@@ -126,14 +134,16 @@ choice span three cadences or fewer. This is the main reason for preferring the 
 mask here, even though the same flag removes real flare cadences in the QPP analysis below.
 
 For comparison, Gilbert et al. (2022) count 125 flares on AU Mic in sector 27 at 20 seconds
-and 50 at 2 minutes. The stricter settings find 65 and the 2-minute settings 45.
+and 50 at 2 minutes. In that sector the stricter settings find 65 and the 2-minute settings
+45. That the stricter settings also find 65 in sector 95 is a coincidence.
 
 ## How complete is the detection?
 
 A flare rate means little without knowing which flares the detector can find.
 `v8_completeness.py` adds 480 synthetic flares to the raw light curve of TIC 140045538,
-before detrending, and runs the same settings as above. AltaiPony has its own injection
-routine but I did not use it. It replaces the error bars with a single constant, and its
+before detrending, and runs the same settings as above. The flares have the shape of the
+Mendoza et al. (2022) template, which is AltaiPony's default. AltaiPony has its own
+injection and recovery routine (Ilin et al. 2021) but I did not use it. It replaces the error bars with a single constant, and its
 recovery function re-runs the detection with default thresholds instead of the ones in use.
 
 The table gives the fraction of injected flares that were found. Amplitude is in units of
@@ -164,6 +174,11 @@ stamps and not integrated over the exposure, which slightly favours the shortest
 
 ## Calling AFINO
 
+AFINO fits three models to the Fourier power spectrum of a time series, a power law, a
+power law with a Gaussian bump and a broken power law, and compares them with the Bayesian
+information criterion (Inglis et al. 2015, 2016). A bump model that is preferred by more
+than 10 in BIC is taken as a QPP candidate.
+
 AFINO's `analyse_series` returns nothing, prints its results, and always writes to
 `~/afino_repository/`. None of that is usable inside a server. `v4a_afino_driver.py` shows
 that the lower-level `main_analysis` can be called directly for each of the three models and
@@ -178,11 +193,12 @@ matplotlib, which writes a font cache to the home directory unless `MPLCONFIGDIR
 
 ## Reproducing the QPP periods of Joshi et al. (2025)
 
-Joshi et al. (2025, arXiv:2506.22131) report QPPs in 61 flares observed at 20-second
+Joshi et al. (2025) report QPPs in 61 flares observed at 20-second
 cadence. If the server calls AFINO correctly it should return the same periods for the same
 flares.
 
-The procedure in the paper is as follows. For each flare, tau is half the flare duration.
+The procedure of that analysis is as follows. The windows are described in the paper, and
+the remaining details come from its code and its first author. For each flare, tau is half the flare duration.
 Four windows are analysed, namely the flare itself and the same window with its end extended
 by one, two and three tau. The start is never moved. The PDCSAP flux in each window goes to
 AFINO with its three standard models and default limits, without detrending. The reported
@@ -211,7 +227,7 @@ impulsive outliers. The published values only reproduce with the default of vers
 2.5, which is bitmask 175. Some of the cadences that the new default removes lie within the
 first minute of a flare. The server sets the bitmask explicitly for this reason.
 
-The paper standardised the flux in each window before passing it to AFINO. This turns out to
+The original analysis standardised the flux in each window before passing it to AFINO. This turns out to
 be unnecessary, since the power spectrum is identical with the raw flux. It can also fail.
 In one window the mean of the standardised flux was exactly zero and AFINO divided by it.
 
@@ -283,8 +299,71 @@ The 20-second test shows that AltaiPony finds the catalogue flares on eight of t
 active stars, 253 flares out of 3878. Fainter and quieter stars were not tried, and the
 flare properties (amplitude, duration, equivalent duration) were not compared.
 
-A comparison between two flare detectors was planned and has been postponed. stella needs
-TensorFlow and its models were trained on 2-minute data only, and the ARIMA detector of
-Joshi et al. (2025) is not included here.
+A comparison between two flare detectors was planned and has been postponed. stella
+(Feinstein et al. 2020a,b) needs TensorFlow and its models were trained on 2-minute
+data only, and the ARIMA detector of Joshi et al. (2025) is not included here.
 
 Only TESS data has been used.
+
+## References
+
+Aigrain, S., Parviainen, H., & Pope, B. J. S. 2016, MNRAS, 459, 2408,
+[ADS](https://ui.adsabs.harvard.edu/abs/2016MNRAS.459.2408A)
+
+Astropy Collaboration, Price-Whelan, A. M., Lim, P. L., et al. 2022, ApJ, 935, 167,
+[ADS](https://ui.adsabs.harvard.edu/abs/2022ApJ...935..167A)
+
+Chang, S.-W., Byun, Y.-I., & Hartman, J. D. 2015, ApJ, 814, 35,
+[ADS](https://ui.adsabs.harvard.edu/abs/2015ApJ...814...35C)
+
+Feinstein, A. D., Montet, B. T., Ansdell, M., et al. 2020a, AJ, 160, 219,
+[ADS](https://ui.adsabs.harvard.edu/abs/2020AJ....160..219F)
+
+Feinstein, A. D., Montet, B. T., & Ansdell, M. 2020b, JOSS, 5, 2347,
+[ADS](https://ui.adsabs.harvard.edu/abs/2020JOSS....5.2347F)
+
+Gilbert, E. A., Barclay, T., Quintana, E. V., et al. 2022, AJ, 163, 147,
+[ADS](https://ui.adsabs.harvard.edu/abs/2022AJ....163..147G)
+
+Günther, M. N., Zhan, Z., Seager, S., et al. 2020, AJ, 159, 60,
+[ADS](https://ui.adsabs.harvard.edu/abs/2020AJ....159...60G)
+
+Harris, C. R., Millman, K. J., van der Walt, S. J., et al. 2020, Nature, 585, 357,
+[ADS](https://ui.adsabs.harvard.edu/abs/2020Natur.585..357H)
+
+Ilin, E. 2021, JOSS, 6, 2845,
+[ADS](https://ui.adsabs.harvard.edu/abs/2021JOSS....6.2845I)
+
+Ilin, E., Schmidt, S. J., Poppenhäger, K., et al. 2021, A&A, 645, A42,
+[ADS](https://ui.adsabs.harvard.edu/abs/2021A%26A...645A..42I)
+
+Inglis, A. R., Ireland, J., & Dominique, M. 2015, ApJ, 798, 108,
+[ADS](https://ui.adsabs.harvard.edu/abs/2015ApJ...798..108I)
+
+Inglis, A. R., Ireland, J., Dennis, B. R., Hayes, L., & Gallagher, P. 2016, ApJ, 833, 284,
+[ADS](https://ui.adsabs.harvard.edu/abs/2016ApJ...833..284I)
+
+Jenkins, J. M., Twicken, J. D., McCauliff, S., et al. 2016, Proc. SPIE, 9913, 99133E,
+[ADS](https://ui.adsabs.harvard.edu/abs/2016SPIE.9913E..3EJ)
+
+Joshi, A., Van Doorsselaere, T., Lim, D., & Fritzewski, D. J. 2025, A&A, 700, A178,
+[ADS](https://ui.adsabs.harvard.edu/abs/2025A%26A...700A.178J)
+
+Lightkurve Collaboration, Cardoso, J. V. d. M., Hedges, C., et al. 2018, Lightkurve: Kepler
+and TESS time series analysis in Python, Astrophysics Source Code Library, ascl:1812.013,
+[ADS](https://ui.adsabs.harvard.edu/abs/2018ascl.soft12013L)
+
+Mendoza, G. T., Davenport, J. R. A., Agol, E., Jackman, J. A. G., & Hawley, S. L. 2022, AJ,
+164, 17, [ADS](https://ui.adsabs.harvard.edu/abs/2022AJ....164...17M)
+
+Ochsenbein, F., Bauer, P., & Marcout, J. 2000, A&AS, 143, 23,
+[ADS](https://ui.adsabs.harvard.edu/abs/2000A%26AS..143...23O)
+
+Ricker, G. R., Winn, J. N., Vanderspek, R., et al. 2015, JATIS, 1, 014003,
+[ADS](https://ui.adsabs.harvard.edu/abs/2015JATIS...1a4003R)
+
+Stassun, K. G., Oelkers, R. J., Paegert, M., et al. 2019, AJ, 158, 138,
+[ADS](https://ui.adsabs.harvard.edu/abs/2019AJ....158..138S)
+
+Virtanen, P., Gommers, R., Oliphant, T. E., et al. 2020, Nature Methods, 17, 261,
+[ADS](https://ui.adsabs.harvard.edu/abs/2020NatMe..17..261V)
