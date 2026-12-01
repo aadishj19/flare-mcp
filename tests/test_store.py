@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import subprocess
@@ -198,6 +199,85 @@ def test_the_download_lock_holds_across_processes(isolated_home, tmp_path):
     assert final.read_bytes() == snapshot.read_bytes() == b"from the other process"
 
 
+# ---- snapshots of a file that must already be there (test_qpp) ----
+
+
+def test_snapshot_existing_links_the_file_and_never_downloads(isolated_home, tmp_path):
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"first")
+    mine = store.snapshot_existing(final, tmp_path)
+    assert mine == tmp_path / PRODUCT and os.stat(mine).st_ino == os.stat(final).st_ino
+    store.discard_download(final, lambda path: True)
+    final.write_bytes(b"second")
+    assert mine.read_bytes() == b"first"  # the snapshot outlives a replacement
+
+
+def test_snapshot_existing_of_a_missing_file_raises_and_leaves_nothing(isolated_home, tmp_path):
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / PRODUCT).write_bytes(b"a leftover of an earlier attempt")
+    with pytest.raises(store.DownloadMissing):
+        store.snapshot_existing(final, job)
+    assert not issubclass(store.DownloadMissing, OSError)  # never mistaken for a job-folder problem
+    assert list(job.iterdir()) == []
+    assert not final.exists() and [p.name for p in final.parent.iterdir()] == [".locks"]  # no partial folder
+
+
+def test_snapshot_existing_into_a_missing_job_folder_is_an_os_error_not_a_missing_download(isolated_home, tmp_path):
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"the download is there")
+    with pytest.raises(OSError) as caught:
+        store.snapshot_existing(final, tmp_path / "no such job folder")
+    assert not isinstance(caught.value, store.DownloadMissing)
+    assert final.read_bytes() == b"the download is there"
+
+
+def test_snapshot_existing_links_before_it_releases_the_download_lock(isolated_home, tmp_path, monkeypatch):
+    # Another job takes the download lock the moment ours is released and replaces the file.
+    # The snapshot must already be taken by then: it is the file as it was under our hold.
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"first")
+    real_lock = store.file_lock
+
+    @contextlib.contextmanager
+    def then_replaced(path, shared=False):
+        with real_lock(path, shared):
+            yield
+        if path == store._download_lock(final):
+            with real_lock(path):
+                fresh = final.parent / "fresh"
+                fresh.write_bytes(b"second")
+                os.replace(fresh, final)
+
+    monkeypatch.setattr(store, "file_lock", then_replaced)
+    mine = store.snapshot_existing(final, tmp_path)
+    assert final.read_bytes() == b"second"  # the replacement did happen
+    assert mine.read_bytes() == b"first"
+
+
+def test_snapshot_existing_waits_for_a_download_in_progress(isolated_home, tmp_path):
+    # Under the download lock: a file being downloaded by another process is found once it is
+    # complete, never missing half-way and never a partial file.
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    script = tmp_path / "holder.py"
+    script.write_text(LOCK_HOLDER)
+    theirs, ours = tmp_path / "theirs", tmp_path / "ours"
+    theirs.mkdir()
+    ours.mkdir()
+    other = subprocess.Popen([sys.executable, str(script), str(final), str(theirs)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert other.stdout.readline().strip() == "FETCHING"
+        snapshot = store.snapshot_existing(final, ours)
+        assert other.wait(timeout=60) == 0
+    finally:
+        other.kill()
+    assert snapshot.read_bytes() == b"from the other process"
+
+
 # ---- run folders ----
 
 
@@ -312,7 +392,12 @@ def test_a_snapshot_is_the_same_file_and_survives_a_replacement(isolated_home, t
     assert mine.read_bytes() == b"first"
 
 
-def test_a_snapshot_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isolated_home, tmp_path, monkeypatch):
+@pytest.mark.parametrize("snapshot", [
+    lambda final, job: store.snapshot_download(final, _no_download, job),
+    store.snapshot_existing,
+], ids=["snapshot_download", "snapshot_existing"])
+def test_a_snapshot_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isolated_home, tmp_path, monkeypatch,
+                                                                             snapshot):
     final = isolated_home / "mast" / "tess" / PRODUCT
     final.parent.mkdir(parents=True)
     final.write_bytes(b"the whole file")
@@ -330,7 +415,7 @@ def test_a_snapshot_copy_that_fails_partway_leaves_nothing_in_the_job_folder(iso
     monkeypatch.setattr(store.os, "link", no_link)
     monkeypatch.setattr(store.shutil, "copyfile", partial)
     with pytest.raises(OSError, match="disk full"):
-        store.snapshot_download(final, _no_download, job)
+        snapshot(final, job)
     assert list(job.iterdir()) == []
     assert final.read_bytes() == b"the whole file"
 

@@ -16,6 +16,8 @@ dependencies = [
     "lightkurve>=2.6.0",
     "mcp>=2.3.0,<3",
     "anyio>=4",
+    # Limits the linear-algebra library to one thread per test_qpp fit (qpp_procedure.FIT_THREADS).
+    "threadpoolctl>=3.5",
 ]
 
 [project.scripts]

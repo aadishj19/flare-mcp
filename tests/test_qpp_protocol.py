@@ -1,0 +1,299 @@
+"""test_qpp through the MCP SDK's in-memory client, with real worker processes. Only the archive
+search and download of the detection run are faked; lightkurve and AFINO run for real."""
+
+import base64
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from mcp import Client
+
+from flare_mcp import executor, qpp_procedure, server
+
+FAKE_WORKER = str(Path(__file__).with_name("fake_archive_worker.py"))
+REPLY_LIMIT = 6000
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def worker_home(monkeypatch, tmp_path):
+    """Real worker processes whose HOME is an empty folder, to see whether anything lands there."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(server, "EXECUTOR", executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"]))
+    return home
+
+
+async def collect(client, job_id, timeout=900):  # generous: a slow CI runner must not fail the test
+    ends = time.monotonic() + timeout
+    while time.monotonic() < ends:
+        reply = await client.call_tool("get_job", {"job_id": job_id})
+        if reply.structured_content["state"] not in ("starting", "running"):
+            return reply
+        time.sleep(0.5)
+    raise AssertionError("job did not finish")
+
+
+@pytest.mark.anyio
+async def test_test_qpp_answers_with_a_job_and_get_job_collects_a_compact_result(worker_home, isolated_home):
+    async with Client(server.mcp) as client:
+        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+        run_id = detection.structured_content["provenance"]["run_id"]
+
+        reply = await client.call_tool("test_qpp", {"run_id": run_id, "flare": 1, "seeds": 1})
+        assert not reply.is_error, reply.content[0].text  # always a background job: it answers with a job id
+        job_id = reply.structured_content["job_id"]
+        text = reply.content[0].text
+        assert reply.structured_content["state"] in ("starting", "running")
+        assert server.NO_POLLING in text and "4 AFINO fits of about 1.5 s each" in text and "about 1 minute," in text
+        assert f"get_job(job_id='{job_id}')" in text and "Calling test_qpp again" in text
+
+        done = await collect(client, job_id)
+        data, text = done.structured_content, done.content[0].text
+        assert data["state"] == "done" and data["job_id"] == job_id
+        assert data["verdict"] == qpp_procedure.CANDIDATE
+        assert len(data["windows"]["rows"]) == 4
+        assert data["procedure"] == qpp_procedure.SHORT and data["caveat"] == qpp_procedure.CAVEAT
+        assert qpp_procedure.CAVEAT in text and "detected" not in text.lower()
+        assert len(text) < REPLY_LIMIT and len(json.dumps(data)) < REPLY_LIMIT, (len(text), len(json.dumps(data)))
+        assert "fits" not in data and "defaults_in_effect" not in json.dumps(data)
+        image = done.content[1]
+        preview = isolated_home / data["files"]["folder"] / "qpp_spectrum_window0_preview.png"
+        assert image.type == "image" and base64.b64decode(image.data) == preview.read_bytes()
+
+        again = await client.call_tool("test_qpp", {"run_id": run_id, "flare": 1, "seeds": 1})
+        assert again.structured_content["job_id"] is None  # the stored result
+        assert again.structured_content["windows"] == data["windows"]
+    assert not (worker_home / "afino_repository").exists()
+    assert not (worker_home / ".flare-mcp").exists()
+    assert sorted(p.name for p in worker_home.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_test_qpp_refusals_are_tool_errors(worker_home):
+    async with Client(server.mcp) as client:
+        slow = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 120})
+        reply = await client.call_tool("test_qpp", {"run_id": slow.structured_content["provenance"]["run_id"],
+                                                    "flare": 1})
+        assert reply.is_error and "test_qpp needs a 20 s detect_flares run" in reply.content[0].text
+        for arguments, message in (
+            ({"run_id": "0" * 16, "flare": 1}, "There is no current detect_flares run"),
+            ({"run_id": "/home/someone/x", "flare": 1}, "looks like a file path and is not shown"),
+            ({"run_id": "0" * 16, "flare": "/home/someone"}, "looks like a file path and is not shown"),
+            ({"run_id": "0" * 16, "flare": 1, "seeds": 11}, "seeds must be between 1 and 10"),
+        ):
+            reply = await client.call_tool("test_qpp", arguments)
+            assert reply.is_error and message in reply.content[0].text, reply.content[0].text
+            assert "someone" not in reply.content[0].text
+
+
+def test_the_run_time_is_a_rough_estimate_in_plain_words(monkeypatch):
+    from flare_mcp.tasks import qpp
+
+    monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "8")
+    one, check = server._run_time(qpp.TASK, {"seeds": [1]})  # 4 fits in one round: 1.5 s + 5 s
+    assert one.startswith("about 1 minute, a rough estimate") and check == "after about 1 minute"
+    assert "4 AFINO fits of about 1.5 s each, 4 at a time" in one
+    monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "1")
+    many, check = server._run_time(qpp.TASK, {"seeds": list(range(1, 101))})  # 400 rounds: 605 s
+    assert many.startswith("about 10 minutes") and "400 AFINO fits of about 1.5 s each, 1 at a time" in many
+    assert check == "after about 10 minutes"
+    # The worker count counts again: fits no longer slow each other down (one thread each).
+    assert qpp.expected_run_time_s(5, 8) == 3 * qpp.SECONDS_PER_FIT + qpp.OVERHEAD_S
+    assert qpp.expected_run_time_s(5, 1) == 20 * qpp.SECONDS_PER_FIT + qpp.OVERHEAD_S
+    assert qpp.expected_run_time_s(5, 64) == 1 * qpp.SECONDS_PER_FIT + qpp.OVERHEAD_S
+    assert "1 minutes" not in one + many
+
+
+def _job_folder(home, job_id, task, params, status, **extra):
+    folder = home / "jobs" / job_id
+    folder.mkdir(parents=True)
+    (folder / "params.json").write_text(json.dumps({"task": task, "params": params, "time_limit_s": 3600, **extra}))
+    (folder / "status.json").write_text(json.dumps(status))
+    return folder
+
+
+@pytest.mark.anyio
+async def test_a_detection_run_without_flares_says_there_is_nothing_to_test(worker_home):
+    async with Client(server.mcp) as client:
+        empty = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 9, "cadence": 20})
+        rid = empty.structured_content["provenance"]["run_id"]
+        reply = await client.call_tool("test_qpp", {"run_id": rid, "flare": 1})
+        text = reply.content[0].text
+        assert reply.is_error and f"detect_flares run {rid} found no flares, so there is no flare to test." in text
+        assert "between 1 and 0" not in text
+
+
+@pytest.mark.anyio
+async def test_the_run_time_uses_the_worker_count_the_job_was_started_with(worker_home, isolated_home, monkeypatch):
+    from flare_mcp.tasks import qpp
+
+    async with Client(server.mcp) as client:
+        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+        params = qpp.prepare(detection.structured_content["provenance"]["run_id"], 1, 10)["params"]
+        me = os.getpid()  # a live process stands in for the job's worker
+        running = {"state": "running", "pid": me, "proc_start": executor.process_start(me), "started_at": 1.0,
+                   "started_mono": time.monotonic(), "time_limit_s": 3600}
+        _job_folder(isolated_home, "d" * 16, "test_qpp", params, running, worker_processes=2)
+        monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "8")  # this server's own setting differs
+        reply = await client.call_tool("get_job", {"job_id": "d" * 16})
+        text = reply.content[0].text
+        assert reply.structured_content["state"] == "running"
+        assert "40 AFINO fits of about 1.5 s each, 2 at a time" in text, text
+    assert "worker_processes" not in params  # not part of the request, so in no id
+
+
+def test_the_task_of_a_job_is_read_again_under_the_lock_and_never_guessed(isolated_home):
+    import threading
+
+    from flare_mcp import store
+
+    folder = _job_folder(isolated_home, "a" * 16, "test_qpp", {}, {"state": "done", "finished_at": 1.0})
+    params = folder / "params.json"
+    aside = folder / "params.moved"
+    found = []
+    # A restart by another server holds the jobs lock while params.json is briefly missing.
+    with store.file_lock(isolated_home / "jobs" / ".lock"):
+        params.rename(aside)
+        reader = threading.Thread(target=lambda: found.append(server._job_task(isolated_home, "a" * 16)))
+        reader.start()
+        time.sleep(0.5)
+        aside.rename(params)
+    reader.join(10)
+    assert found == ["test_qpp"]
+    params.write_text(json.dumps({"task": "something_else", "params": {}}))
+    assert server._job_task(isolated_home, "a" * 16) is None
+    params.unlink()
+    assert server._job_task(isolated_home, "a" * 16) is None
+
+
+@pytest.mark.anyio
+async def test_get_job_says_to_run_detect_flares_again_when_the_detection_run_is_gone(worker_home, isolated_home):
+    import shutil
+
+    from flare_mcp.tasks import qpp
+
+    async with Client(server.mcp) as client:
+        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+        run_id = detection.structured_content["provenance"]["run_id"]
+        params = qpp.prepare(run_id, 1, 1)["params"]
+        _job_folder(isolated_home, "b" * 16, "test_qpp", params, {"state": "done", "finished_at": 1.0})
+        failed = {"state": "failed", "finished_at": 1.0, "error": {"code": "unexpected", "stage": "verdict",
+                                                                    "class": "ValueError"}}
+        _job_folder(isolated_home, "c" * 16, "test_qpp", params, failed)
+        shutil.rmtree(isolated_home / "runs" / run_id)
+        done = await client.call_tool("get_job", {"job_id": "b" * 16})
+        text = done.content[0].text
+        assert "Call detect_flares again, then test_qpp" in text and "computes it again" not in text
+        stopped = await client.call_tool("get_job", {"job_id": "c" * 16})
+        text = stopped.content[0].text
+        assert "Call detect_flares again, then test_qpp" in text and "starts it again" not in text
+        refused = await client.call_tool("test_qpp", {"run_id": run_id, "flare": 1, "seeds": 1})
+        assert refused.is_error and "Call detect_flares again, then test_qpp" in refused.content[0].text
+
+
+def _process_group(pgid):
+    """The live processes of process group ``pgid``, read from /proc."""
+    members = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = text[text.rindex(")") + 2:].split()
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            members.append(int(entry.name))
+    return members
+
+
+def _wait_for(condition, timeout, step=0.2):
+    ends = time.monotonic() + timeout
+    while time.monotonic() < ends:
+        value = condition()
+        if value:
+            return value
+        time.sleep(step)
+    return condition()
+
+
+def _holders(pids, path):
+    """The processes among ``pids`` that have ``path`` open, read from /proc/<pid>/fd."""
+    target = os.path.realpath(path)
+    holding = []
+    for pid in pids:
+        try:
+            links = [os.readlink(entry) for entry in Path(f"/proc/{pid}/fd").iterdir()]
+        except OSError:
+            continue
+        if target in links:
+            holding.append(pid)
+    return holding
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads process groups from /proc")
+@pytest.mark.anyio
+async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_blocks_a_restart(
+    worker_home, isolated_home, monkeypatch, tmp_path
+):
+    import signal
+
+    from flare_mcp import store
+    from flare_mcp.config import load_config
+    from flare_mcp.tasks import qpp
+
+    async with Client(server.mcp) as client:
+        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+    monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")  # no more than a small CI runner has
+    started = tmp_path / "fits-started"  # each fit process marks itself here as it enters a fit
+    started.mkdir()
+    monkeypatch.setenv("FAKE_WORKER_FIT_STARTED", str(started))
+    prepared = qpp.prepare(detection.structured_content["provenance"]["run_id"], 1, 10)  # 40 fits
+    qrid = prepared["params"]["qpp_run_id"]
+    run_lock = store.run_dir(isolated_home, qrid).parent / ".locks" / f"{qrid}.lock"
+    worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
+    groups = []
+    try:
+        qpp.submit(worker, load_config(), prepared)
+        job = isolated_home / "jobs" / prepared["job_id"]
+        assert json.loads((job / "params.json").read_text())["worker_processes"] == 2
+        status = job / "status.json"
+        pid = _wait_for(lambda: (json.loads(status.read_text()) if status.is_file() else {}).get("pid"), 120)
+        groups.append(pid)
+        # Wait until a fit process has entered a fit (not just until the fork server is up).
+        fitting = _wait_for(lambda: [int(p.name) for p in started.iterdir() if int(p.name) != pid], 120)
+        assert fitting, "no fit process ever entered a fit"
+        members = _process_group(pid)
+        assert set(fitting) & set(members), "the fit processes are not in the worker's group"
+        # The worker holds the run lock; no other process of the job does (with fork they would).
+        assert _holders([pid], run_lock) == [pid]
+        assert _holders([m for m in members if m != pid], run_lock) == []
+        os.kill(pid, signal.SIGKILL)  # only the worker, not its group
+        assert executor.read_job(isolated_home, prepared["job_id"]) is not None
+        assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
+        # The fit processes do not outlive the worker ...
+        assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
+        # ... and nothing they held stops the same job from running again and finishing.
+        view = qpp.submit(worker, load_config(), prepared)
+        assert view.state in executor.LIVE
+        groups.append(json.loads(status.read_text()).get("pid") if status.is_file() else None)
+        final = _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state
+                          not in executor.LIVE and executor.read_job(isolated_home, prepared["job_id"]), 900, 0.5)
+        assert final and final.state == "done", final
+        assert qpp.find_run(isolated_home, prepared["params"]["qpp_run_id"]) is not None
+    finally:
+        for group in groups:
+            for member in _process_group(group) if group else []:
+                try:
+                    os.kill(member, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

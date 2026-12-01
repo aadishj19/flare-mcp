@@ -51,7 +51,7 @@ async def test_list_and_call_tools():
     async with Client(server.mcp) as client:
         assert server.mcp.version == __version__
         tools = await client.list_tools()
-        assert [t.name for t in tools.tools] == ["find_observations", "detect_flares", "get_job"]
+        assert [t.name for t in tools.tools] == ["find_observations", "detect_flares", "test_qpp", "get_job"]
         assert "Downloads nothing" in tools.tools[0].description
 
         result = await client.call_tool("find_observations", {"target": "AU Mic"})
@@ -59,11 +59,11 @@ async def test_list_and_call_tools():
         data = result.structured_content
         assert set(data) == {"summary", "observations", "files", "provenance", "warnings"}
         assert data["provenance"]["tic_id"] == 441420236
-        assert [r["analysable"] for r in data["observations"]] == [True, False]
+        assert [r["analyzable"] for r in data["observations"]] == [True, False]
         lines = result.content[0].text.splitlines()
         assert lines[0] == data["summary"]
-        assert lines[1] == "sector 27, 20 s, SPOC, 2020, analysable, a.fits"
-        assert lines[2] == "sector 27, 600 s, QLP, 2020, not analysable (full-frame-image light curve from QLP), b.fits"
+        assert lines[1] == "sector 27, 20 s, SPOC, 2020, analyzable, a.fits"
+        assert lines[2] == "sector 27, 600 s, QLP, 2020, not analyzable (full-frame-image light curve from QLP), b.fits"
         assert lines[3] == f"Warning: {data['warnings'][0]}"
         assert lines[3].startswith("Warning: 'AU Mic' was matched by position only.")
         prov = data["provenance"]

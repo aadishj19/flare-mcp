@@ -2,8 +2,8 @@
 
 Figures plot library outputs only (lightkurve's light curve, AltaiPony's detrended flux,
 model, iterative median and flare table) plus the declared peak time from derived.py. One
-style for all of them: the width of one journal column, labelled axes with units, the
-Okabe and Ito colour-blind-safe palette with every colour backed by a marker or line style,
+style for all of them: the width of one journal column, labeled axes with units, the
+Okabe and Ito color-blind-safe palette with every color backed by a marker or line style,
 nothing that is only in a title, and each figure saved as a vector PDF and a PNG with the run
 id in the file metadata.
 """
@@ -22,7 +22,7 @@ from matplotlib.ticker import MaxNLocator  # noqa: E402
 MM_PER_INCH = 25.4
 # Okabe & Ito (2008)
 BLACK, ORANGE, SKY_BLUE, GREEN, BLUE, VERMILLION = "#000000", "#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00"
-GREY = "#7f7f7f"
+GRAY = "#7f7f7f"
 
 
 @dataclass(frozen=True)
@@ -108,11 +108,11 @@ def overview(
     preset = JOURNALS[journal]
     with plt.rc_context(_style(preset)):
         fig, (top, bottom) = _figure(preset, 80, 2)
-        top.plot(time, flux, ".", ms=1.5, mew=0, color=GREY, rasterized=True, label="PDCSAP flux")
+        top.plot(time, flux, ".", ms=1.5, mew=0, color=GRAY, rasterized=True, label="PDCSAP flux")
         top.plot(time, model, "-", color=BLUE, label="detrending model")
         top.set_ylabel(r"Flux (e$^-$ s$^{-1}$)")
         _label(top, "(a)")
-        bottom.plot(time, detrended, ".", ms=1.5, mew=0, color=GREY, rasterized=True, label="detrended flux")
+        bottom.plot(time, detrended, ".", ms=1.5, mew=0, color=GRAY, rasterized=True, label="detrended flux")
         bottom.plot(time, median, "--", color=BLUE, label="iterative median")
         for row in flares:
             bottom.axvspan(row["tstart"], row["tstop"], color=ORANGE, alpha=0.35, lw=0)
@@ -141,7 +141,7 @@ def closeup(
     description: str,
     journal: str = DEFAULT_JOURNAL,
 ) -> list[Path]:
-    """One flare with the data needed to reject an instrument artefact: (a) PDCSAP flux,
+    """One flare with the data needed to reject an instrument artifact: (a) PDCSAP flux,
     (b) SAP flux, (c) background, (d) quality flags, for every cadence in the file. Cadences
     the cleaning removed (``kept`` False) are drawn as crosses. The flare is shaded."""
     preset = JOURNALS[journal]
@@ -155,9 +155,9 @@ def closeup(
             (sap, r"SAP (e$^-$ s$^{-1}$)", BLUE),
             (background, r"Background (e$^-$ s$^{-1}$)", GREEN),
         )
-        for ax, (values, label, colour) in zip(axes, series):
+        for ax, (values, label, color) in zip(axes, series):
             v, k = values[near], kept[near]
-            ax.plot(t[k], v[k], "o-", ms=1.5, mew=0, color=colour, label="kept")
+            ax.plot(t[k], v[k], "o-", ms=1.5, mew=0, color=color, label="kept")
             if (~k).any():
                 ax.plot(t[~k], v[~k], "x", ms=3, color=VERMILLION, label="removed by cleaning")
             ax.set_ylabel(label)
@@ -181,3 +181,82 @@ def closeup(
             ax.axvspan(tstart, tstop, color=ORANGE, alpha=0.3, lw=0, hatch="//", label="flare" if tag == "a" else None)
             _label(ax, f"({tag})")
         return _save(fig, stem, description, preset)
+
+
+def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
+    """Draw one figure. If it fails, its files are removed and its name noted in ``failed``;
+    the caller goes on with the other figures."""
+    try:
+        return draw()
+    except Exception:
+        for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
+            path.unlink(missing_ok=True)
+        failed.append(what)
+        return []
+
+
+# Line styles of the four QPP windows (tau = 0 to 3), so they differ without color.
+_WINDOW_STYLES = ("-", "--", "-.", ":")
+
+
+def qpp_windows(
+    stem: Path,
+    *,
+    time: np.ndarray,
+    flux: np.ndarray,
+    windows: list[dict],
+    description: str,
+    preview: bool = False,
+    journal: str = DEFAULT_JOURNAL,
+) -> list[Path]:
+    """The raw PDCSAP flux around a flare, as lightkurve read it with bitmask 175, with the four
+    test_qpp windows drawn as bars above the data. ``windows`` rows carry tau, start_btjd,
+    end_btjd and verdict."""
+    preset = JOURNALS[journal]
+    first = min(w["start_btjd"] for w in windows)
+    last = max(w["end_btjd"] for w in windows)
+    pad = max((last - first) * 0.3, 10 / 1440)
+    near = (time >= first - pad) & (time <= last + pad)
+    with plt.rc_context(_style(preset)):
+        fig, ax = _figure(preset, 60, 1)
+        ax.plot(time[near], flux[near], "o-", ms=1.5, mew=0, color=BLACK, label="PDCSAP flux")
+        top = np.nanmax(flux[near]) if near.any() else 1.0
+        span = (np.nanmax(flux[near]) - np.nanmin(flux[near])) if near.any() else 1.0
+        for i, w in enumerate(windows):
+            level = top + span * 0.06 * (i + 1)
+            ax.plot([w["start_btjd"], w["end_btjd"]], [level, level], _WINDOW_STYLES[i % 4], color=BLUE,
+                    label=f"window {w['tau']}: {w['verdict']}")
+        ax.set_xlabel("Time (BTJD = BJD - 2457000)")
+        ax.set_ylabel(r"PDCSAP flux (e$^-$ s$^{-1}$)")
+        ax.xaxis.set_major_locator(MaxNLocator(4))
+        ax.ticklabel_format(axis="x", useOffset=False)
+        ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1,
+                  fontsize=preset.font_size_pt - 2)
+        return _save(fig, stem, description, preset, preview=preview)
+
+
+def qpp_spectrum(
+    stem: Path,
+    *,
+    spectrum: dict,
+    tau: int,
+    seed: int,
+    description: str,
+    preview: bool = False,
+    journal: str = DEFAULT_JOURNAL,
+) -> list[Path]:
+    """AFINO's power spectrum of one window and its three fitted models (one seed), all as AFINO
+    computes them. ``spectrum`` is detectors.afino.spectrum's output."""
+    preset = JOURNALS[journal]
+    f = spectrum["frequency_hz"]
+    with plt.rc_context(_style(preset)):
+        fig, ax = _figure(preset, 60, 1)
+        ax.loglog(f, spectrum["power"], "o", ms=2, mew=0, color=GRAY, label="AFINO power")
+        ax.loglog(f, spectrum["pow_const"], "--", color=BLUE, label="model 0 (power law)")
+        ax.loglog(f, spectrum["pow_const_gauss"], "-", color=VERMILLION, label="model 1 (with bump)")
+        ax.loglog(f, spectrum["bpow_const"], ":", color=GREEN, label="model 2 (broken power law)")
+        ax.set_xlabel("Frequency (Hz)")
+        ax.set_ylabel("Normalized Fourier power")
+        ax.text(0.02, 0.04, f"window {tau}, seed {seed}", transform=ax.transAxes, va="bottom", ha="left")
+        ax.legend(loc="upper right", fontsize=preset.font_size_pt - 2)
+        return _save(fig, stem, description, preset, preview=preview)

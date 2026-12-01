@@ -65,6 +65,10 @@ STAGES = (
     "flare table",
     "plots",
     "write run",
+    "read run",
+    "qpp windows",
+    "AFINO main_analysis",
+    "verdict",
 )
 # Every error a job can record, with the text the user sees. The fields come from the job's
 # checked parameters, never from the error itself.
@@ -84,7 +88,7 @@ ERROR_TEMPLATES = {
     ),
     "several_products": (
         "MAST lists more than one SPOC {cadence} s light curve of TIC {tic} in sector {sector}, so it is not "
-        "clear which one to analyse."
+        "clear which one to analyze."
     ),
     "bad_product_name": (
         "MAST returned a file name that is not the SPOC {cadence} s light curve of TIC {tic} in sector {sector}."
@@ -95,6 +99,14 @@ ERROR_TEMPLATES = {
     ),
     "wrong_star": "The downloaded file does not say it holds TIC {tic} in sector {sector}.",
     "library_failed": "{stage} failed on this light curve ({cls}).",
+    "run_gone": (
+        "The detect_flares run this job tests is no longer available or no longer current. Call detect_flares "
+        "again, then test_qpp on the run it returns."
+    ),
+    "data_changed": (
+        "The light-curve file changed after the detect_flares run was made, so its flare times may no longer "
+        "fit it. Call detect_flares again, then test_qpp on the run it returns."
+    ),
 }
 _CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
 
@@ -392,6 +404,31 @@ def read_job(home: Path, job_id: str) -> JobView | None:
     return view
 
 
+def launch_workers(home: Path, job_id: str) -> int | None:
+    """The worker_processes setting the job was started with, as recorded in its params.json, or
+    None when the file has none (a job started before it was recorded) or cannot be read."""
+    payload = read_json(job_dir(home, job_id) / "params.json")
+    value = payload.get("worker_processes") if isinstance(payload, dict) else None
+    return value if type(value) is int and value >= 1 else None
+
+
+def read_task(home: Path, job_id: str) -> str | None:
+    """The task recorded in the job's params.json, or None. A missing or unreadable file is read
+    again under the jobs lock, as in read_job, because a restart briefly renames the folder."""
+    folder = job_dir(home, job_id)
+
+    def recorded() -> str | None:
+        payload = read_json(folder / "params.json")
+        task = payload.get("task") if isinstance(payload, dict) else None
+        return task if isinstance(task, str) else None
+
+    task = recorded()
+    if task is None:
+        with file_lock(jobs_root(home) / ".lock", shared=True):
+            task = recorded()
+    return task
+
+
 # ---- starting jobs ----
 
 
@@ -507,7 +544,17 @@ def submit(
             folder.mkdir()  # the claim
         except FileExistsError:
             return job_view(folder, may_kill=False)
-        write_atomic(folder / "params.json", {"task": task, "params": params, "time_limit_s": config.job_time_limit_s})
+        # worker_processes: the setting this job runs with (the worker inherits this server's
+        # environment), kept so that any server can estimate the job's run time. Not in any id.
+        write_atomic(
+            folder / "params.json",
+            {
+                "task": task,
+                "params": params,
+                "time_limit_s": config.job_time_limit_s,
+                "worker_processes": config.worker_processes,
+            },
+        )
         write_atomic(
             folder / "status.json",
             {

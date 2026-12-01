@@ -139,7 +139,8 @@ def test_stdout_carries_only_json_rpc(isolated_home):
         assert init["result"]["serverInfo"]["name"] == "flare-mcp"
         assert init["result"]["serverInfo"]["version"]
         _send(proc, {"id": 2, "method": "tools/list"})
-        assert [t["name"] for t in _reply(proc, lines)["result"]["tools"]] == ["find_observations", "detect_flares", "get_job"]
+        tools = [t["name"] for t in _reply(proc, lines)["result"]["tools"]]
+        assert tools == ["find_observations", "detect_flares", "test_qpp", "get_job"]
         _call(proc, 3, target="../x")
         call = _reply(proc, lines)
         assert call["result"]["isError"] is True

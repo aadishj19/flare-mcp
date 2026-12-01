@@ -86,6 +86,12 @@ _LIMITS: dict[str, tuple[type, float, float, float]] = {
 }
 
 
+def allowed_range(field: str) -> tuple[float, float]:
+    """The lowest and highest value the setting ``field`` may ever take, whatever is configured."""
+    _, _, low, high = _LIMITS[field]
+    return low, high
+
+
 def _env_name(field: str) -> str:
     return "FLARE_MCP_" + field.upper()
 

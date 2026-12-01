@@ -220,8 +220,7 @@ The one flare that does not reproduce, TIC 125421413, has a published BIC differ
 BIC differences close to 10.5. This sensitivity near the threshold showed up elsewhere too.
 Changing the random seed moved the BIC difference by up to 7 for some windows, and including
 or dropping a single point at the edge of a window moved it by up to 3. The server therefore
-fits each window with several seeds and marks a result as marginal when the BIC difference
-is within about 3 of the threshold or the seeds disagree.
+fits each window with several seeds and marks a result as marginal when the seeds disagree.
 
 Getting the numbers to match needed one thing I had not expected. lightkurve 2.6.0 changed
 what `quality_bitmask="default"` means for TESS and now also removes cadences flagged as
@@ -288,6 +287,10 @@ These were measured on a 16-core desktop.
 | Detrending and detection, 20-second | 6 to 9 s |
 | AFINO, three models on one window | about 45 s |
 | Completeness run on one sector, 2-minute | about 10 min |
+
+The AFINO time was measured with the linear-algebra library using all cores. The server limits
+each fit to one thread, and the three models on one window then take less than a second. A QPP
+test with five seeds on four windows took about 5 seconds on 8 worker processes.
 
 ## What has not been tested
 

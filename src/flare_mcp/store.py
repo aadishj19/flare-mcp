@@ -137,15 +137,41 @@ def snapshot_download(final: Path, fetch: Callable[[Path], Path], folder: Path) 
                 os.replace(fetch(partial), final)
             finally:
                 shutil.rmtree(partial, ignore_errors=True)
-        try:
-            os.link(final, mine)
-        except OSError:
-            try:
-                shutil.copyfile(final, mine)
-            except BaseException:
-                mine.unlink(missing_ok=True)  # a partial copy would stay in the job folder
-                raise
+        _link_or_copy(final, mine)
     return mine
+
+
+class DownloadMissing(Exception):
+    """The shared download is not there. Deliberately not an OSError, so it is never confused
+    with a problem of the job folder (a missing or unwritable folder raises OSError as usual)."""
+
+
+def snapshot_existing(final: Path, folder: Path) -> Path:
+    """A private snapshot in ``folder`` of the shared download ``final``, which must already be
+    there: nothing is fetched. Taken in one hold of the file's download lock, as in
+    snapshot_download, so the file cannot be removed or replaced while it is linked. Raises
+    DownloadMissing when the file is missing (decided under the lock); any OSError is about the
+    job folder or the disk, and the caller lets it through."""
+    mine = folder / final.name
+    mine.unlink(missing_ok=True)
+    with file_lock(_download_lock(final)):
+        if not final.is_file():
+            raise DownloadMissing(final.name)
+        _link_or_copy(final, mine)
+    return mine
+
+
+def _link_or_copy(final: Path, mine: Path) -> None:
+    """Link ``final`` to ``mine``, or copy it where links are not possible. The caller holds the
+    download lock of ``final``."""
+    try:
+        os.link(final, mine)
+    except OSError:
+        try:
+            shutil.copyfile(final, mine)
+        except BaseException:
+            mine.unlink(missing_ok=True)  # a partial copy would stay in the job folder
+            raise
 
 
 def discard_download(final: Path, still_unreadable: Callable[[Path], bool]) -> bool:

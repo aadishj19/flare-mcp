@@ -111,6 +111,27 @@ def validate_threshold(value: object, name: str) -> int | None:
     return number
 
 
+MAX_FLARE_NUMBER = 100_000  # far above the flares one sector can hold
+
+
+def validate_flare_number(value: object) -> int:
+    """A flare number: the 1-based row of a run's flares.csv."""
+    number = _plain_int(value, "flare")
+    if not 1 <= number <= MAX_FLARE_NUMBER:
+        raise InvalidInput(f"flare must be a row number of the run's flare table, from 1, got {short_repr(number)}")
+    return number
+
+
+def validate_seeds(value: object, maximum: int) -> int | None:
+    """None (use the default) or a number of seeds from 1 to ``maximum``."""
+    if value is None:
+        return None
+    number = _plain_int(value, "seeds")
+    if not 1 <= number <= maximum:
+        raise InvalidInput(f"seeds must be between 1 and {maximum}, got {short_repr(number)}")
+    return number
+
+
 def validate_mission(mission: object) -> str:
     if mission not in MISSIONS:
         raise InvalidInput(f"mission must be one of {', '.join(MISSIONS)}, got {short_repr(mission)}")

@@ -8,7 +8,7 @@ from flare_mcp.tasks import observations
 from flare_mcp.validation import InvalidInput
 
 TIC = 441420236
-NEIGHBOUR = 441420237
+NEIGHBOR = 441420237
 
 
 def row(sector, cadence, author, product, target=TIC, year=2020):
@@ -29,7 +29,7 @@ FAKE_ROWS = [
     row(27, 200, "QLP", "hlsp_qlp_tess_ffi_s0027_llc.fits"),
     row(1, 120, "TASOC", "hlsp_tasoc_tess_tpf_s0001_lc.fits", year=2018),
     row(1, 120, "SPOC", "tess2018-s0001-s_lc.fits", year=2018),
-    row(27, 20, "SPOC", "neighbour-a_fast-lc.fits", target=NEIGHBOUR),
+    row(27, 20, "SPOC", "neighbor-a_fast-lc.fits", target=NEIGHBOR),
 ]
 
 
@@ -63,14 +63,14 @@ def cache_file(home, tic=TIC):
 def test_rows_filtered_classified_and_sorted(fake_mast):
     result = observations.find_observations("AU Mic")
     rows = result["observations"]
-    assert all("neighbour" not in r["product"] for r in rows)
+    assert all("neighbor" not in r["product"] for r in rows)
     assert len(rows) == 6
-    assert [(r["sector"], r["cadence_s"], r["author"]) for r in rows if r["analysable"]] == [
+    assert [(r["sector"], r["cadence_s"], r["author"]) for r in rows if r["analyzable"]] == [
         (1, 120, "SPOC"),
         (27, 20, "SPOC"),
         (27, 120, "SPOC"),
     ]
-    reasons = {r["author"]: r["reason"] for r in rows if not r["analysable"]}
+    reasons = {r["author"]: r["reason"] for r in rows if not r["analyzable"]}
     assert reasons["TESS-SPOC"] == "full-frame-image light curve from TESS-SPOC"
     assert reasons["QLP"] == "full-frame-image light curve from QLP"
     assert reasons["TASOC"] == "TASOC light curve, not SPOC"
@@ -79,8 +79,8 @@ def test_rows_filtered_classified_and_sorted(fake_mast):
     prov = result["provenance"]
     assert (prov["target"], prov["tic_id"], prov["mission"], prov["from_cache"]) == ("AU Mic", TIC, "TESS", False)
     assert result["summary"] == (
-        "TIC 441420236: 6 TESS light curves in 2 sectors, 3 of them can be analysed (SPOC 20 s or 120 s)."
-        " Sectors with an analysable light curve: 1, 27."
+        "TIC 441420236: 6 TESS light curves in 2 sectors, 3 of them can be analyzed (SPOC 20 s or 120 s)."
+        " Sectors with an analyzable light curve: 1, 27."
     )
     [warning] = result["warnings"]
     assert "matched by position only" in warning
@@ -106,7 +106,7 @@ def test_provenance_target_is_the_cleaned_name(fake_mast):
 
 
 @pytest.mark.parametrize(
-    ("author", "cadence", "product", "analysable", "reason"),
+    ("author", "cadence", "product", "analyzable", "reason"),
     [
         ("SPOC", 20, "a_fast-lc.fits", True, "SPOC 20 s light curve"),
         ("SPOC", 120, "s_lc.fits", True, "SPOC 120 s light curve"),
@@ -116,8 +116,8 @@ def test_provenance_target_is_the_cleaned_name(fake_mast):
         ("TASOC", 120, "hlsp_tasoc_tess_tpf_s0001.fits", False, "TASOC light curve, not SPOC"),
     ],
 )
-def test_classify(author, cadence, product, analysable, reason):
-    assert observations._classify(row(1, cadence, author, product)) == (analysable, reason)
+def test_classify(author, cadence, product, analyzable, reason):
+    assert observations._classify(row(1, cadence, author, product)) == (analyzable, reason)
 
 
 # ---- the cache ----
@@ -275,8 +275,8 @@ def test_skipped_rows_are_reported(fake_mast):
     assert len(result["observations"]) == 6
 
 
-def test_a_neighbours_incomplete_row_is_not_counted_as_skipped(fake_mast):
-    fake_mast["rows"] = [row(None, 20, "SPOC", "neighbour.fits", target=NEIGHBOUR)]
+def test_a_neighbors_incomplete_row_is_not_counted_as_skipped(fake_mast):
+    fake_mast["rows"] = [row(None, 20, "SPOC", "neighbor.fits", target=NEIGHBOR)]
     result = observations.find_observations("TIC 441420236")
     assert result["summary"] == "MAST returned no TESS light curves for TIC 441420236."
     assert not any("Left out" in w for w in result["warnings"])
@@ -303,7 +303,7 @@ def test_all_rows_skipped_is_not_called_an_empty_answer(fake_mast, isolated_home
     assert not cache_file(isolated_home).exists()
 
 
-@pytest.mark.parametrize("rows", [[], [row(27, 20, "SPOC", "neighbour.fits", target=NEIGHBOUR)]])
+@pytest.mark.parametrize("rows", [[], [row(27, 20, "SPOC", "neighbor.fits", target=NEIGHBOR)]])
 def test_empty_result_is_not_cached(fake_mast, isolated_home, rows):
     fake_mast["rows"] = rows
     result = observations.find_observations("TIC 441420236")
@@ -316,7 +316,7 @@ def test_empty_result_is_not_cached(fake_mast, isolated_home, rows):
     assert fake_mast["search"] == 2
 
 
-def test_only_unanalysable_rows_warn(fake_mast):
+def test_only_unanalyzable_rows_warn(fake_mast):
     fake_mast["rows"] = [row(27, 200, "QLP", "hlsp_qlp_tess_ffi_s0027_llc.fits")]
     result = observations.find_observations("TIC 441420236")
     assert any("None of these" in w for w in result["warnings"])
@@ -496,7 +496,7 @@ def test_search_mast_failure_names_only_the_error_class(lightkurve_search):
 
 
 def test_every_search_mast_call_reaches_the_archive(monkeypatch):
-    """lightkurve memoises search_lightcurve. Fake the layer below the memo, so the real
+    """lightkurve memoizes search_lightcurve. Fake the layer below the memo, so the real
     decorator is in the path, and check a repeated search is not served from it."""
     import lightkurve
     import lightkurve.search

@@ -32,7 +32,13 @@ def _detect_flares(params: dict, folder: Path) -> dict:
     return flares.run(params, folder)
 
 
-TASKS: dict[str, Callable[[dict, Path], dict]] = {"detect_flares": _detect_flares}
+def _test_qpp(params: dict, folder: Path) -> dict:
+    from flare_mcp.tasks import qpp
+
+    return qpp.run(params, folder)
+
+
+TASKS: dict[str, Callable[[dict, Path], dict]] = {"detect_flares": _detect_flares, "test_qpp": _test_qpp}
 
 
 def trim_log(path: Path, limit: int = LOG_LIMIT_BYTES) -> None:

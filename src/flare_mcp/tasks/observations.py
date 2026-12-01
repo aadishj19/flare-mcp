@@ -12,9 +12,9 @@ from flare_mcp.store import set_matplotlib_dir, write_atomic
 from flare_mcp.validation import CADENCES_S, MAX_SECTOR, validate_target
 
 MISSION = "TESS"
-ANALYSABLE_AUTHOR = "SPOC"
+ANALYZABLE_AUTHOR = "SPOC"
 MATCH_RADIUS_ARCSEC = 1.0
-# Catalogue rows that do not stand for a separate real star.
+# Catalog rows that do not stand for a separate real star.
 _REJECTED_DISPOSITIONS = {"DUPLICATE", "ARTIFACT", "SPLIT"}
 # The fields of one stored row and their exact types (bool is not accepted as int).
 _ROW_FIELDS = {"sector": int, "cadence_s": int, "year": int, "author": str, "product": str}
@@ -33,10 +33,10 @@ class ArchiveError(RuntimeError):
 
 
 def resolve_tic(name: str) -> int:
-    """Resolve a star name to one TIC id with the MAST TIC catalogue.
+    """Resolve a star name to one TIC id with the MAST TIC catalog.
 
     MAST turns the name into a position. The name is accepted only if exactly one TIC star
-    (ignoring rows the catalogue marks as duplicates, artefacts or splits) lies within
+    (ignoring rows the catalog marks as duplicates, artifacts or splits) lies within
     MATCH_RADIUS_ARCSEC of it. Anything else is refused rather than guessed.
     """
     set_matplotlib_dir()
@@ -78,7 +78,7 @@ def resolve_tic(name: str) -> int:
 def position_match_warning(name: str, tic_id: int) -> str:
     return (
         f"{name!r} was matched by position only. MAST turned the name into sky coordinates, "
-        f"and TIC {tic_id} is the only catalogue star within {MATCH_RADIUS_ARCSEC:g} arcsec of them. "
+        f"and TIC {tic_id} is the only catalog star within {MATCH_RADIUS_ARCSEC:g} arcsec of them. "
         "For a cluster or a multiple system this can be one arbitrary member, so give the TIC id "
         "directly for those."
     )
@@ -109,7 +109,7 @@ def search_mast(tic_id: int) -> list[dict]:
     set_matplotlib_dir()
     import lightkurve as lk
 
-    # lightkurve memoises search_lightcurve for the life of the process, so a repeated search
+    # lightkurve memoizes search_lightcurve for the life of the process, so a repeated search
     # would never reach MAST. The undecorated function (functools __wrapped__) always does.
     search = getattr(lk.search_lightcurve, "__wrapped__", lk.search_lightcurve)
     try:
@@ -133,9 +133,9 @@ def search_mast(tic_id: int) -> list[dict]:
 
 def _classify(row: dict) -> tuple[bool, str]:
     cadence, author = row["cadence_s"], row["author"]
-    if author == ANALYSABLE_AUTHOR and cadence in CADENCES_S:
+    if author == ANALYZABLE_AUTHOR and cadence in CADENCES_S:
         return True, f"SPOC {cadence} s light curve"
-    if author == ANALYSABLE_AUTHOR:
+    if author == ANALYZABLE_AUTHOR:
         return False, f"SPOC at {cadence} s cadence, only 20 s and 120 s are supported"
     if "_ffi_" in row["product"] or author in ("TESS-SPOC", "QLP"):
         return False, f"full-frame-image light curve from {author}"
@@ -203,7 +203,7 @@ def _read_cache(path: Path, tic_id: int, max_age: timedelta, now: datetime) -> d
 
 
 def find_observations(target: str) -> dict:
-    """List the TESS light curves of one star and mark which ones version 1 can analyse."""
+    """List the TESS light curves of one star and mark which ones version 1 can analyze."""
     config = load_config()
     parsed = validate_target(target)
     warnings: list[str] = []
@@ -221,8 +221,8 @@ def find_observations(target: str) -> dict:
     from_cache = cached is not None
     if cached is None:
         # lightkurve 2.6.0 already matches target_name exactly for "TIC <n>". This filter is a
-        # guard in case that changes, so a neighbour's light curves can never be listed. It comes
-        # first, so that a neighbour's incomplete row is not counted as skipped for this star.
+        # guard in case that changes, so a neighbor's light curves can never be listed. It comes
+        # first, so that a neighbor's incomplete row is not counted as skipped for this star.
         mine = [r for r in search_mast(tic_id) if _is_tic(r.pop("target_name"), tic_id)]
         # The same check as for cached rows, so whatever is written reads back as a cache hit.
         rows = [r for r in mine if _valid_row(r)]
@@ -252,21 +252,21 @@ def find_observations(target: str) -> dict:
 
     observations = []
     for row in cached["rows"]:
-        analysable, reason = _classify(row)
-        observations.append({**row, "analysable": analysable, "reason": reason})
-    observations.sort(key=lambda r: (r["sector"], not r["analysable"], r["cadence_s"], r["author"], r["product"]))
+        analyzable, reason = _classify(row)
+        observations.append({**row, "analyzable": analyzable, "reason": reason})
+    observations.sort(key=lambda r: (r["sector"], not r["analyzable"], r["cadence_s"], r["author"], r["product"]))
 
-    usable = [r for r in observations if r["analysable"]]
+    usable = [r for r in observations if r["analyzable"]]
     n_sectors = len({r["sector"] for r in observations})
     usable_sectors = ", ".join(str(s) for s in sorted({r["sector"] for r in usable}))
     summary = (
         f"TIC {tic_id}: {_count(len(observations), 'TESS light curve')} in {_count(n_sectors, 'sector')}, "
-        f"{len(usable)} of them can be analysed (SPOC 20 s or 120 s)."
+        f"{len(usable)} of them can be analyzed (SPOC 20 s or 120 s)."
     )
     if usable:
-        summary += f" Sectors with an analysable light curve: {usable_sectors}."
+        summary += f" Sectors with an analyzable light curve: {usable_sectors}."
     elif observations:
-        warnings.append("None of these light curves can be analysed: only SPOC 20 s and 120 s light curves are.")
+        warnings.append("None of these light curves can be analyzed: only SPOC 20 s and 120 s light curves are.")
     elif cached["skipped_rows"]:
         summary = (
             f"MAST returned {_count(cached['skipped_rows'], 'TESS light curve')} for TIC {tic_id}, but none "

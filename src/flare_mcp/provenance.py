@@ -10,7 +10,7 @@ from flare_mcp import __version__
 from flare_mcp.config import AFINO_COMMIT, ALTAIPONY_COMMIT
 from flare_mcp.validation import ID_LENGTH
 
-# Libraries whose behaviour can change a result. AltaiPony and AFINO are identified by
+# Libraries whose behavior can change a result. AltaiPony and AFINO are identified by
 # their git commit, because AltaiPony master still reports the version of its PyPI release.
 _PINNED_COMMITS = {"altaipony": ALTAIPONY_COMMIT, "afino": AFINO_COMMIT}
 # celerite2 does AltaiPony's Gaussian-process detrending; pandas and emcee are used inside it.
@@ -151,6 +151,36 @@ def job_id(
             "kind": "job",
             "tool": tool,
             "args": _require_dict(args, "args"),
+            "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
+            "flare_mcp": project_version,
+        }
+    )
+
+
+def qpp_run_id(
+    *,
+    detection_run_id: str,
+    flare: int,
+    tstart: float,
+    tstop: float,
+    data_checksum: str,
+    procedure: dict,
+    seeds: list,
+    libraries: dict | None = None,
+    project_version: str = __version__,
+) -> str:
+    """Id of one test_qpp result: the detection run, the flare and the times used for it, the
+    data file, every procedure setting, the seeds, and the library and project versions."""
+    return _digest(
+        {
+            "kind": "qpp",
+            "detection_run_id": detection_run_id,
+            "flare": flare,
+            "tstart": tstart,
+            "tstop": tstop,
+            "data_checksum": data_checksum,
+            "procedure": _require_dict(procedure, "procedure"),
+            "seeds": seeds,
             "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
             "flare_mcp": project_version,
         }
