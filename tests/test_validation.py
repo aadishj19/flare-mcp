@@ -139,6 +139,37 @@ def test_mission_and_method():
             v.validate_method(bad)
 
 
+def test_thresholds():
+    assert v.validate_threshold(None, "n1") is None
+    assert [v.validate_threshold(x, "n1") for x in (2, 10)] == [2, 10]
+    assert [v.validate_threshold(x, "n2") for x in (1, 10)] == [1, 10]
+    assert [v.validate_threshold(x, "n3") for x in (2, 30)] == [2, 30]
+    for name, bad in [("n1", 1), ("n1", 11), ("n2", 0), ("n3", 1), ("n3", 31), ("n1", 3.0), ("n2", True), ("n3", "3")]:
+        with pytest.raises(InvalidInput, match=name):
+            v.validate_threshold(bad, name)
+    with pytest.raises(InvalidInput) as caught:
+        v.validate_threshold(10**5000, "n3")
+    assert len(str(caught.value)) < 200
+
+
+@pytest.mark.parametrize(
+    ("check", "pasted"),
+    [
+        (v.validate_job_id, "/home/someuser/.flare-mcp/jobs/0123456789abcdef"),
+        (v.validate_run_id, "C:\\Users\\someuser\\run"),
+        (v.validate_target, "~someuser/star"),
+        (v.validate_target, "TIC/someuser"),
+        (v.validate_method, "/home/someuser/altaipony"),
+    ],
+)
+def test_path_like_input_is_never_echoed(check, pasted):
+    with pytest.raises(InvalidInput) as caught:
+        check(pasted)
+    message = str(caught.value)
+    assert "someuser" not in message
+    assert "looks like a file path and is not shown" in message
+
+
 @pytest.mark.parametrize("check", [v.validate_run_id, v.validate_job_id])
 def test_ids(check):
     good = "0123456789abcdef"

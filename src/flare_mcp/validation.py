@@ -34,6 +34,16 @@ def short_repr(value: object) -> str:
     return text if len(text) <= ECHO_LENGTH else text[: ECHO_LENGTH - 3] + "..."
 
 
+def _got(value: object) -> str:
+    """'got <value>' for an error message, but never a value that looks like a file path (a
+    pasted path can carry the user name) and never the contents of a list or a dict."""
+    if isinstance(value, str) and any(c in value for c in "/\\~"):
+        return "the value given looks like a file path and is not shown"
+    if value is not None and type(value) not in (str, int, float, bool):
+        return f"got a {type(value).__name__}"
+    return f"got {short_repr(value)}"
+
+
 def validate_target(target: object) -> int | str:
     """Return the TIC id as an int for ``TIC <digits>``, otherwise the cleaned star name."""
     if not isinstance(target, str):
@@ -51,12 +61,12 @@ def validate_target(target: object) -> int | str:
         return int(digits)
     if cleaned[:3].lower() == "tic":
         # Near misses such as 'TIC-5' or 'TIC 5.0' would otherwise go to the resolver as a name.
-        raise InvalidInput(f"{short_repr(cleaned)} is not a TIC id as written. Write it as 'TIC 441420236'.")
+        raise InvalidInput(f"target is not a TIC id as written ({_got(cleaned)}). Write it as 'TIC 441420236'.")
     if len(cleaned) > MAX_NAME_LENGTH:
         raise InvalidInput(f"target name is longer than {MAX_NAME_LENGTH} characters")
     if not _NAME_RE.fullmatch(cleaned) or not any(c.isalnum() for c in cleaned):
         raise InvalidInput(
-            f"target {short_repr(target)} is not accepted. Use 'TIC <digits>' or a star name made of "
+            f"target is not accepted ({_got(target)}). Use 'TIC <digits>' or a star name made of "
             "letters, digits, spaces and + - . '"
         )
     return cleaned
@@ -65,7 +75,7 @@ def validate_target(target: object) -> int | str:
 def _plain_int(value: object, name: str) -> int:
     # bool is a subclass of int, so True would otherwise pass as 1.
     if isinstance(value, bool) or not isinstance(value, int):
-        raise InvalidInput(f"{name} must be an integer, got {short_repr(value)}")
+        raise InvalidInput(f"{name} must be an integer, {_got(value)}")
     return value
 
 
@@ -83,6 +93,24 @@ def validate_cadence(cadence: object) -> int:
     return value
 
 
+# Bounds for the optional detection thresholds of detect_flares (AltaiPony find_flares).
+# N1 and N2 are in units of the noise: below 2 almost every noise point passes, above 10 only
+# the very largest flares would. N3 counts consecutive data points: 1 would accept single-point
+# spikes such as cosmic rays, and it cannot exceed max_window (60 at 20 s), so 30 is the ceiling.
+THRESHOLD_BOUNDS = {"n1": (2, 10), "n2": (1, 10), "n3": (2, 30)}
+
+
+def validate_threshold(value: object, name: str) -> int | None:
+    """None (use the default) or an integer inside THRESHOLD_BOUNDS[name]."""
+    if value is None:
+        return None
+    low, high = THRESHOLD_BOUNDS[name]
+    number = _plain_int(value, name)
+    if not low <= number <= high:
+        raise InvalidInput(f"{name} must be between {low} and {high}, got {short_repr(number)}")
+    return number
+
+
 def validate_mission(mission: object) -> str:
     if mission not in MISSIONS:
         raise InvalidInput(f"mission must be one of {', '.join(MISSIONS)}, got {short_repr(mission)}")
@@ -91,13 +119,13 @@ def validate_mission(mission: object) -> str:
 
 def validate_method(method: object) -> str:
     if method not in METHODS:
-        raise InvalidInput(f"method must be one of {', '.join(METHODS)}, got {short_repr(method)}")
+        raise InvalidInput(f"method must be one of {', '.join(METHODS)}, {_got(method)}")
     return method
 
 
 def _validate_id(value: object, name: str) -> str:
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
-        raise InvalidInput(f"{name} must be {ID_LENGTH} lowercase hex characters, got {short_repr(value)}")
+        raise InvalidInput(f"{name} must be {ID_LENGTH} lowercase hex characters, {_got(value)}")
     return value
 
 

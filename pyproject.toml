@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 flare-mcp = "flare_mcp.server:main"
+flare-mcp-worker = "flare_mcp.worker:main"
 
 [dependency-groups]
 dev = [

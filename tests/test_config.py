@@ -99,8 +99,8 @@ def test_error_echo_is_short(monkeypatch, name, value, says):
 
 
 def test_detection_defaults_are_fresh_plain_dicts():
-    assert detection_defaults(120) == {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 2, "max_window": None}
-    assert detection_defaults(20) == {"N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3}
+    assert detection_defaults(120) == {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 2, "max_window": None, "minsep": 3}
+    assert detection_defaults(20) == {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3}
     changed = detection_defaults(20)
     changed["N3"] = 2
     assert detection_defaults(20)["N3"] == 3

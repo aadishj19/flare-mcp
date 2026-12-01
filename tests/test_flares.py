@@ -1,0 +1,613 @@
+"""detect_flares on synthetic SPOC files. Only the archive search and the download are faked;
+lightkurve's reader and quality mask, AltaiPony's detrending and detection, the plots and the
+run folder are all real."""
+
+import copy
+import csv
+import functools
+import getpass
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+import pytest
+from astropy.table import Table
+
+import synthetic
+from flare_mcp import derived, store
+from flare_mcp.detectors import altaipony
+from flare_mcp.executor import TaskError
+from flare_mcp.tasks import flares, observations
+from flare_mcp.validation import InvalidInput
+
+TIC, SECTOR = 5, 3
+DAYS = {120: 4.0, 20: 1.5}
+PEAKS = {120: ((1500.7, 40.0), (1501.6, 25.0), (1502.9, 60.0)), 20: ((1500.35, 40.0), (1500.9, 30.0))}
+TWO_MINUTES = 2 / 1440
+# Twelve flares, and a flux that rises over the last four cadences, so that one detection ends on
+# the last cadence with its highest point there.
+MANY = tuple((1500.3 + 0.3 * k, 20.0 + 5 * k) for k in range(12))
+RAMP = {2876: 10.0, 2877: 20.0, 2878: 40.0, 2879: 80.0}
+
+
+@pytest.fixture(autouse=True)
+def one_closeup(monkeypatch):
+    """One close-up per run keeps these tests fast; test_the_run_folder_files draws all five."""
+    monkeypatch.setattr(flares, "MAX_CLOSEUPS", 1)
+
+
+@pytest.fixture
+def archive(monkeypatch):
+    """A fake MAST: ``files`` maps product names to write_spoc_file arguments."""
+    state = {"files": {}, "downloads": 0, "search_error": None, "download_error": None, "broken": 0}
+
+    def search(tic_id, sector):
+        if state["search_error"]:
+            raise state["search_error"]
+        rows = [
+            {
+                "author": "SPOC",
+                "exptime": float(spec["cadence"]),
+                "sequence_number": spec["sector"],
+                "target_name": str(spec["tic"]),
+                "productFilename": name,
+            }
+            for name, spec in state["files"].items()
+            if spec["sector"] == sector
+        ]
+        if not rows:
+            return Table(names=["author", "exptime", "sequence_number", "target_name", "productFilename"])
+        return Table(rows=rows)
+
+    def download(rows, folder):
+        state["downloads"] += 1
+        if state["download_error"]:
+            raise state["download_error"]
+        name = str(rows[0]["productFilename"])
+        if state["broken"]:
+            state["broken"] -= 1
+            (folder / name).write_bytes(b"SIMPLE  = T truncated")
+            return folder / name
+        spec = dict(state["files"][name])
+        spec["tic"] = spec.pop("file_tic", spec["tic"])
+        return synthetic.write_spoc_file(folder / name, **spec)
+
+    monkeypatch.setattr(flares, "_search", search)
+    monkeypatch.setattr(flares, "_download", download)
+
+    def add(cadence=120, tic=TIC, sector=SECTOR, **spec):
+        spec.setdefault("days", DAYS[cadence])
+        spec.setdefault("flares", PEAKS[cadence])
+        name = synthetic.product_name(tic, sector, cadence)
+        state["files"][name] = {"tic": tic, "sector": sector, "cadence": cadence, **spec}
+        return name
+
+    state["add"] = add
+    return state
+
+
+@pytest.fixture
+def captured(monkeypatch):
+    """The FlareLightCurve each detection returns, to compare the output with."""
+    seen = []
+    real = altaipony.detect
+
+    def spy(path, parameters):
+        flc, steps = real(path, parameters)
+        seen.append(flc)
+        return flc, steps
+
+    monkeypatch.setattr(altaipony, "detect", spy)
+    return seen
+
+
+def detect(tmp_path, cadence=120, n1=None, n2=None, n3=None, sector=SECTOR):
+    prepared = flares.prepare(f"TIC {TIC}", sector, cadence, "altaipony", n1, n2, n3)
+    folder = tmp_path / "job"
+    folder.mkdir(exist_ok=True)
+    return prepared, flares.run(prepared["params"], folder)
+
+
+def read_csv(home, result):
+    with open(home / next(f for f in result["files"] if f.endswith("flares.csv"))) as handle:
+        reader = csv.reader(handle)
+        return next(reader), list(reader)
+
+
+@pytest.mark.parametrize("cadence", [120, 20])
+def test_injected_flares_come_back(archive, isolated_home, tmp_path, cadence):
+    archive["add"](cadence)
+    prepared, result = detect(tmp_path, cadence)
+    found = result["top_flares"]
+    assert len(found) == len(PEAKS[cadence])
+    for peak, _ in PEAKS[cadence]:
+        hits = [r for r in found if r["tstart"] - TWO_MINUTES <= peak <= r["tstop"] + TWO_MINUTES]
+        assert len(hits) == 1, peak
+        assert abs(hits[0]["derived_by_flare_mcp"]["tpeak"] - peak) <= cadence / 86400
+        assert hits[0]["derived_by_flare_mcp"]["peak_snr"] > 10
+    assert [r["ed_rec"] for r in found] == sorted((r["ed_rec"] for r in found), reverse=True)
+    assert flares.valid_result(result, prepared["params"]["run_id"])
+    assert result["warnings"][0] == flares.NEIGHBOUR_WARNING
+    assert flares.LONG_FLARE_WARNING in result["warnings"]
+    assert result["notes"] == ([altaipony.N2_NOTE] if cadence == 20 else [])
+
+
+def test_the_settings_reach_the_library_calls(archive, isolated_home, tmp_path, monkeypatch):
+    import lightkurve
+    from altaipony.flarelc import FlareLightCurve
+
+    calls = {}
+
+    def spy(name, real):
+        # functools.wraps keeps the real signature visible, so the defaults flare-mcp records
+        # with inspect.signature are the library's own, and a call that passed those defaults
+        # explicitly would show up in the recorded arguments.
+        @functools.wraps(real)
+        def wrapper(*args, **kwargs):
+            calls.setdefault(name, []).append(kwargs)
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(lightkurve, "read", spy("read", lightkurve.read))
+    monkeypatch.setattr(lightkurve.LightCurve, "remove_nans", spy("remove_nans", lightkurve.LightCurve.remove_nans))
+    monkeypatch.setattr(FlareLightCurve, "detrend", spy("detrend", FlareLightCurve.detrend))
+    monkeypatch.setattr(FlareLightCurve, "find_flares", spy("find_flares", FlareLightCurve.find_flares))
+    archive["add"](120)
+    _, result = detect(tmp_path, 120, n1=4, n2=3, n3=5)
+    archive["add"](20)
+    _, result20 = detect(tmp_path, 20)
+
+    masked = {"quality_bitmask": 17087, "flux_column": "pdcsap_flux"}
+    unmasked = {"quality_bitmask": "none", "flux_column": "pdcsap_flux"}
+    # The quality mask is an explicit integer, never the string "default"; the second read of
+    # each run is the diagnostic one for the close-ups.
+    assert calls["read"] == [masked, unmasked, masked, unmasked]
+    assert calls["remove_nans"] == [{"column": "flux"}, {"column": "flux_err"}] * 2
+    assert calls["detrend"] == [{"gp_bin_factor": 10}, {"gp_bin_factor": 10}]
+    assert calls["find_flares"] == [
+        {"N1": 4, "N2": 3, "N3": 5, "max_window": None, "minsep": 3},
+        {"N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3},
+    ]
+    steps = result["provenance"]["steps"]
+    assert [(s["call"], s["arguments"], s["diagnostic"]) for s in steps] == [
+        ("lightkurve.read", masked, False),
+        ("LightCurve.remove_nans", {"column": "flux"}, False),
+        ("LightCurve.remove_nans", {"column": "flux_err"}, False),
+        ("altaipony.lcio.to_flare_lightcurve", {}, False),
+        ("FlareLightCurve.detrend", {"gp_bin_factor": 10}, False),
+        ("FlareLightCurve.find_flares", calls["find_flares"][0], False),
+        ("lightkurve.read", unmasked, True),
+    ]
+    assert result["provenance"]["parameters"]["clean"] == {**masked, "remove_nans": ["flux", "flux_err"]}
+    assert [s["library"] for s in result20["provenance"]["steps"]] == ["lightkurve"] * 3 + ["altaipony"] * 3 + [
+        "lightkurve"
+    ]
+
+
+def test_the_library_defaults_in_effect_are_recorded(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    _, result = detect(tmp_path, 120)
+    archive["add"](20)
+    _, result20 = detect(tmp_path, 20)
+    steps = {s["call"]: s["defaults_in_effect"] for s in result["provenance"]["steps"] if not s["diagnostic"]}
+    assert steps["lightkurve.read"] == {"lightkurve.io.tess.read_tess_lightcurve": {"time_format": "btjd"}}
+    custom = steps["FlareLightCurve.detrend"]["altaipony.detrending.custom_detrending"]
+    assert custom["maxgap"] == 10 and custom["gp_optimize"] is True and "gp_bin_factor" not in custom
+    find = steps["FlareLightCurve.find_flares"]
+    assert find["altaipony.flarelc.FlareLightCurve.find_flares"] == {"fake": False, "maxgap": 0.09, "median_iterations": 4}
+    assert find["altaipony.altai.find_flares"]["merge_sigma"] == 0.25
+    assert "max_window" not in find["altaipony.altai.find_flares"]  # passed, so not a default
+    assert find["altaipony.altai.find_flares_in_cont_obs_period"]["beta_window"] == 720
+    find20 = next(s for s in result20["provenance"]["steps"] if s["call"] == "FlareLightCurve.find_flares")
+    # With max_window set, AltaiPony works beta_window out from beta_window_days instead.
+    assert "beta_window" not in find20["defaults_in_effect"]["altaipony.altai.find_flares_in_cont_obs_period"]
+
+
+def test_the_quality_mask_removes_flagged_cadences(archive, isolated_home, tmp_path):
+    # A two-cadence spike, as a cosmic ray or an artefact would be. Flagged as an impulsive
+    # outlier (bit value 512, in the mask) it is removed; flagged with bit value 4096 (not in
+    # the mask) it stays and is detected.
+    spike = {2000: 60.0, 2001: 50.0}
+    archive["add"](120, flares=(), spikes=spike, quality={i: 512 for i in spike})
+    _, masked = detect(tmp_path, 120)
+    assert masked["top_flares"] == []
+    assert masked["provenance"]["steps"][0]["cadences_out"] == 2880 - 2
+    assert masked["warnings"] == [flares.NEIGHBOUR_WARNING]
+
+    # The same light curve as another sector's file, so it is a new download and a new run.
+    archive["add"](120, sector=SECTOR + 1, flares=(), spikes=spike, quality={i: 4096 for i in spike})
+    _, kept = detect(tmp_path, 120, sector=SECTOR + 1)
+    assert kept["provenance"]["steps"][0]["cadences_out"] == 2880
+    assert len(kept["top_flares"]) == 1
+    assert kept["top_flares"][0]["derived_by_flare_mcp"]["n_cadences"] <= 3
+    assert any("span 3 cadences or fewer (flare 1)" in w for w in kept["warnings"])
+
+
+def test_n2_cannot_be_set_where_altaipony_ignores_it():
+    with pytest.raises(InvalidInput, match="n2 cannot be set at 20 s cadence. There max_window is 60"):
+        flares.prepare(f"TIC {TIC}", SECTOR, 20, "altaipony", None, 3, None)
+    with pytest.raises(InvalidInput, match="n2 cannot be set"):
+        flares.prepare(f"TIC {TIC}", SECTOR, 20, "altaipony", None, 2, None)  # even the default value
+    assert flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, 3, None)["params"]["parameters"][
+        "find_flares"
+    ]["N2"] == 3
+    assert altaipony.effective_parameters(20)["find_flares"]["N2"] == 2  # still passed as scored
+
+
+def test_the_flare_table_comes_through_complete_and_unchanged(archive, isolated_home, tmp_path, captured):
+    archive["add"](120, flares=MANY, spikes=RAMP)
+    _, result = detect(tmp_path, 120)
+    table = captured[-1].flares
+    header, rows = read_csv(isolated_home, result)
+    assert header == list(table.columns) + [f"derived_{n}" for n in derived.DEFINITIONS]
+    assert "total_n_valid_data_points" in header
+    assert len(rows) == len(table) > 10
+    for i, row in enumerate(rows):  # same order as AltaiPony's table
+        for j, name in enumerate(table.columns):
+            value = table[name].iloc[i]
+            value = getattr(value, "value", value)
+            assert float(row[j]) == float(np.asarray(value)), (i, name)  # exact, no rounding
+    # At most ten in the answer; all of them in the file.
+    assert len(result["top_flares"]) == 10
+    assert [r["flare"] for r in result["top_flares"]] != sorted(r["flare"] for r in result["top_flares"])
+
+
+def test_the_derived_numbers_match_an_independent_computation(archive, isolated_home, tmp_path, captured):
+    archive["add"](120, flares=MANY, spikes=RAMP)
+    _, result = detect(tmp_path, 120)
+    flc = captured[-1]
+    t = np.asarray(flc.time.value, dtype=float)
+    f = np.asarray(flc.detrended_flux.value, dtype=float)
+    e = np.asarray(flc.detrended_flux_err.value, dtype=float)
+    m = np.asarray(getattr(flc.it_med, "value", flc.it_med), dtype=float)
+    _, rows = read_csv(isolated_home, result)
+    columns = list(flc.flares.columns)
+    ended_on_last = False
+    for row in rows:
+        first, last = int(row[columns.index("istart")]), int(row[columns.index("istop")])
+        span = list(range(first, last + 1))
+        best = max(span, key=lambda i: f[i])
+        assert float(row[-3]) == t[best]  # tpeak
+        assert float(row[-2]) == max((f[i] - m[i]) / e[i] for i in span)  # peak_snr
+        assert int(row[-1]) == last - first + 1  # n_cadences
+        if last == len(t) - 1:
+            ended_on_last = best == last
+    assert ended_on_last  # a flare ends on the last cadence and peaks there
+
+
+def test_a_repeated_request_reuses_the_run_and_a_change_gives_a_new_one(archive, isolated_home, tmp_path, monkeypatch):
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    assert flares.find_run(isolated_home, rid) == result
+    again = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)
+    assert (again["params"]["run_id"], again["job_id"]) == (rid, prepared["job_id"])
+    # A default given explicitly is the same request.
+    assert flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", 3, 2, 2)["params"]["run_id"] == rid
+    # A changed threshold, cadence or library version is a new run and a new job.
+    changed = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, 3)
+    assert changed["params"]["run_id"] != rid and changed["job_id"] != prepared["job_id"]
+    assert flares.prepare(f"TIC {TIC}", SECTOR, 20, "altaipony", None, None, None)["params"]["run_id"] != rid
+    real = flares.library_versions()
+    upgraded = copy.deepcopy(real)
+    upgraded["lightkurve"]["version"] = "9.9.9"
+    monkeypatch.setattr(flares, "library_versions", lambda: upgraded)
+    assert flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)["params"]["run_id"] != rid
+    assert archive["downloads"] == 1
+
+
+def test_a_name_request_shares_the_run_but_keeps_its_own_job_and_warning(archive, isolated_home, monkeypatch):
+    monkeypatch.setattr(observations, "resolve_tic", lambda name: TIC)
+    by_tic = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)
+    by_name = flares.prepare("AU Mic", SECTOR, 120, "altaipony", None, None, None)
+    assert by_name["params"]["run_id"] == by_tic["params"]["run_id"]
+    assert by_name["job_id"] != by_tic["job_id"]
+    assert flares.request_warnings(by_tic["params"]) == []
+    assert flares.request_warnings(by_name["params"]) == [observations.position_match_warning("AU Mic", TIC)]
+
+
+def test_a_run_is_not_reused_once_its_data_file_or_any_listed_file_is_gone(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    data = isolated_home / result["provenance"]["data_file"]
+    assert result["provenance"]["data_checksum"] == "sha256:" + store.sha256_file(data)
+    data.write_bytes(data.read_bytes() + b"re-released")
+    assert flares.find_run(isolated_home, rid) is None
+    data.unlink()
+    assert flares.find_run(isolated_home, rid) is None
+    _, fresh = detect(tmp_path, 120)  # downloads afresh and replaces the old run under the same id
+    assert archive["downloads"] == 2
+    assert flares.find_run(isolated_home, rid) == fresh
+    (isolated_home / next(f for f in fresh["files"] if f.endswith("overview.png"))).unlink()
+    assert flares.find_run(isolated_home, rid) is None
+    detect(tmp_path, 120)
+    assert flares.find_run(isolated_home, rid) is not None
+
+
+def test_the_run_folder_files(archive, isolated_home, tmp_path, monkeypatch):
+    from matplotlib.image import imread
+
+    monkeypatch.setattr(flares, "MAX_CLOSEUPS", 5)
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    names = [f.removeprefix(f"runs/{rid}/") for f in result["files"]]
+    closeups = sorted(n for n in names if n.startswith("closeup"))
+    assert closeups == sorted(f"closeup_flare{r['flare']}.{ext}" for r in result["top_flares"] for ext in ("pdf", "png"))
+    assert sorted(p.name for p in (isolated_home / "runs" / rid).iterdir()) == sorted(names)
+    for stem in ("overview", closeups[0].removesuffix(".pdf")):
+        png = imread(isolated_home / "runs" / rid / f"{stem}.png")
+        assert abs(png.shape[1] - round(88 / 25.4 * 300)) <= 2  # one A&A column at 300 dpi
+        assert (png[..., :3] < 0.9).mean() > 0.01  # not blank
+        pdf = (isolated_home / "runs" / rid / f"{stem}.pdf").read_bytes()
+        assert pdf.startswith(b"%PDF") and len(pdf) > 10_000
+        assert rid.encode() in pdf  # the run id is in the file metadata
+    preview = imread(isolated_home / "runs" / rid / "overview_preview.png")
+    assert max(preview.shape[:2]) <= 1000 and abs(preview.shape[1] - round(88 / 25.4 * 150)) <= 2
+    note =(isolated_home / "runs" / rid / "flares_columns.txt").read_text()
+    for definition in derived.DEFINITIONS.values():
+        assert definition["expression"] in note
+    stored = json.loads((isolated_home / "runs" / rid / "provenance.json").read_text())
+    assert stored == result["provenance"]
+    assert [p.name for p in (isolated_home / "runs").iterdir() if p.name.startswith(".") and p.name != ".locks"] == []
+
+
+def test_a_figure_that_fails_does_not_cost_the_run(archive, isolated_home, tmp_path, monkeypatch):
+    from flare_mcp import plots
+
+    real = plots.closeup
+    failing = []
+
+    def sometimes(stem, **kwargs):
+        if not failing:
+            failing.append(stem.name)
+            stem.with_suffix(".pdf").write_bytes(b"half")  # as if it broke half-way
+            raise ValueError("/home/someone/fonts")
+        return real(stem, **kwargs)
+
+    monkeypatch.setattr(plots, "closeup", sometimes)
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    flare = failing[0].removeprefix("closeup_flare")
+    expected = f"These plots could not be drawn, so they are missing from the files: the close-up of flare {flare}."
+    assert expected in result["warnings"]
+    assert not any(f"closeup_flare{flare}." in f for f in result["files"])
+    assert flares.find_run(isolated_home, prepared["params"]["run_id"]) == result
+    assert not (isolated_home / "runs" / prepared["params"]["run_id"] / f"{failing[0]}.pdf").exists()
+    assert "someone" not in json.dumps(result)
+
+
+def test_an_unreadable_cached_file_is_fetched_again_once(archive, isolated_home, tmp_path):
+    name = archive["add"](120)
+    cached = isolated_home / "mast" / "tess" / name
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"SIMPLE  = T and then nothing")  # a truncated file left in place
+    _, result = detect(tmp_path, 120)
+    assert archive["downloads"] == 1
+    assert len(result["top_flares"]) == 3
+
+
+def test_two_jobs_repairing_one_broken_file_download_it_once(archive, isolated_home, tmp_path, monkeypatch):
+    # Job B reads the broken cached file first and fails; job A then fails too, removes the
+    # file and downloads a good copy; only then does B get round to removing "its" broken file.
+    name = archive["add"](120)
+    cached = isolated_home / "mast" / "tess" / name
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"SIMPLE  = T and then nothing")
+    real = altaipony.detect
+    b_failed, first_try = threading.Event(), {"A": True, "B": True}
+
+    def staged(path, parameters):
+        who = threading.current_thread().name
+        if who == "A" and first_try["A"]:
+            b_failed.wait(10)
+        try:
+            return real(path, parameters)
+        except altaipony.Unreadable:
+            if who == "B" and first_try["B"]:
+                b_failed.set()
+                ends = time.monotonic() + 20
+                while not (archive["downloads"] and cached.is_file()) and time.monotonic() < ends:
+                    time.sleep(0.05)  # until A has repaired the file
+            raise
+        finally:
+            first_try[who] = False
+
+    monkeypatch.setattr(altaipony, "detect", staged)
+    results, errors = {}, []
+
+    def job(who, n1):
+        try:
+            prepared = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", n1, None, None)
+            folder = tmp_path / who
+            folder.mkdir()
+            results[who] = flares.run(prepared["params"], folder)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=job, args=(who, n1), name=who) for who, n1 in (("B", 3), ("A", 4))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and set(results) == {"A", "B"}
+    assert archive["downloads"] == 1  # B did not remove the copy A had just downloaded
+
+
+def test_a_reader_never_finds_a_current_run_missing_while_it_is_rebuilt(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    snapshot = tmp_path / "snapshot"
+    shutil.copytree(isolated_home / "runs" / rid, snapshot)
+    script = tmp_path / "rebuild.py"
+    script.write_text(
+        "import shutil, sys, time\n"
+        "from pathlib import Path\n"
+        "from flare_mcp import store\n"
+        "home, rid, snapshot = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])\n"
+        "ends, count = time.monotonic() + 2, 0\n"
+        "while time.monotonic() < ends:\n"
+        "    with store.building_run(home, rid) as (build, _):\n"
+        "        shutil.copytree(snapshot, build, dirs_exist_ok=True)\n"
+        "    count += 1\n"
+        "print(count)\n"
+    )
+    rebuilder = subprocess.Popen(
+        [sys.executable, str(script), str(isolated_home), rid, str(snapshot)], stdout=subprocess.PIPE, text=True
+    )
+    reads = 0
+    while rebuilder.poll() is None:
+        assert flares.find_run(isolated_home, rid) is not None
+        reads += 1
+    assert int(rebuilder.communicate()[0]) > 20 and reads > 20
+
+
+def test_a_file_that_stays_unreadable_fails_after_one_more_download(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    archive["broken"] = 2
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.record() == {"code": "library_failed", "stage": "lightkurve.read", "class": caught.value.cls}
+    assert archive["downloads"] == 2
+
+
+def test_no_absolute_path_or_user_name_in_a_result(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    _, result = detect(tmp_path, 120)
+    text = json.dumps(result)
+    assert str(isolated_home) not in text
+    assert "/home/" not in text and "/tmp/" not in text
+    assert getpass.getuser() not in text
+    assert all(not f.startswith("/") for f in result["files"])
+
+
+@pytest.mark.parametrize(
+    ("setup", "code"),
+    [
+        (lambda a: a["add"](20), "no_product"),  # only a 20 s light curve exists
+        (lambda a: a["add"](120, tic=TIC + 1), "no_product"),  # a neighbour's is never chosen
+        (lambda a: (a["add"](120), a["files"].update({"tess2020999999999-s0003-0000000000000005-0189-s_lc.fits":
+                                                       a["files"][synthetic.product_name(TIC, SECTOR, 120)]})),
+         "several_products"),
+        (lambda a: a["add"](120, file_tic=TIC + 1), "wrong_star"),
+    ],
+)
+def test_clear_failures(archive, isolated_home, tmp_path, setup, code):
+    setup(archive)
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.code == code
+    runs = isolated_home / "runs"
+    assert not runs.exists() or [p.name for p in runs.iterdir() if p.name != ".locks"] == []
+
+
+def test_archive_errors_are_told_apart_from_missing_data(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    archive["search_error"] = ConnectionError("/home/me/.astropy said no")
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.record() == {"code": "search_failed", "stage": "search", "class": "ConnectionError"}
+    archive["search_error"] = None
+    archive["download_error"] = TimeoutError("/home/me")
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.record() == {"code": "download_failed", "stage": "download", "class": "TimeoutError"}
+    assert not (isolated_home / "mast" / "tess" / synthetic.product_name(TIC, SECTOR, 120)).exists()
+
+
+def test_params_other_than_prepare_builds_never_reach_a_library(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    params = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)["params"]
+    sneaky = copy.deepcopy(params)
+    sneaky["parameters"]["find_flares"]["sigma"] = 1
+    other_mask = copy.deepcopy(params)
+    other_mask["parameters"]["clean"]["quality_bitmask"] = "default"
+    as_float = copy.deepcopy(params)
+    as_float["parameters"]["find_flares"]["N1"] = 3.0
+    n2_at_20 = flares.prepare(f"TIC {TIC}", SECTOR, 20, "altaipony", None, None, None)["params"]
+    n2_at_20 = copy.deepcopy(n2_at_20)
+    n2_at_20["parameters"]["find_flares"]["N2"] = 3
+    bad_name = {**params, "target_name": "../etc"}
+    for bad in (sneaky, other_mask, as_float, n2_at_20, bad_name, {**params, "run_id": "0" * 16},
+                {**params, "tic_id": True}, {}):
+        with pytest.raises(TaskError) as caught:
+            flares.run(bad, tmp_path)
+        assert caught.value.code == "params_invalid"
+    assert archive["downloads"] == 0
+    assert flares.checked_params(copy.deepcopy(params)) == params
+
+
+def test_a_damaged_result_is_never_served(archive, isolated_home, tmp_path):
+    archive["add"](120)
+    prepared, good = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+
+    def broken(change):
+        result = copy.deepcopy(good)
+        change(result)
+        return result
+
+    cases = [
+        lambda r: r.update(extra=1),
+        lambda r: r.pop("notes"),
+        lambda r: r["top_flares"][0].update(ed_rec=float("nan")),
+        lambda r: r["top_flares"][0].update(istart=-1),
+        lambda r: r["top_flares"][0].pop("tstart"),
+        lambda r: r["top_flares"][0].update(other=[1]),
+        lambda r: r["top_flares"][0]["derived_by_flare_mcp"].update(peak_snr="high"),
+        lambda r: r["files"].append("/etc/passwd"),
+        lambda r: r["files"].append(f"runs/{rid}/../../x.csv"),
+        lambda r: r["files"].append("runs/ffffffffffffffff/flares.csv"),
+        lambda r: r["provenance"].update(run_id="f" * 16),
+        lambda r: r["provenance"].update(data_checksum="md5:abc"),
+        lambda r: r.update(summary="\ud800"),
+        lambda r: r["warnings"].append(5),
+        lambda r: r["derived_by_flare_mcp"]["peak_snr"].update(expression="made up"),
+        lambda r: r.update(top_flares=r["top_flares"] * 11),
+        lambda r: r["provenance"]["steps"].append("read"),
+        lambda r: r["provenance"]["steps"][0].pop("call"),
+        lambda r: r["provenance"]["steps"][0].update(diagnostic="no"),
+        lambda r: r["provenance"]["libraries"].update(numpy="2.5"),
+        lambda r: r["provenance"]["libraries"]["numpy"].update(version=[1]),
+    ]
+    assert flares.valid_result(good, rid)
+    for change in cases:
+        assert not flares.valid_result(broken(change), rid)
+    assert not flares.valid_result(good, "../" + rid)
+    result_file = isolated_home / "runs" / rid / "result.json"
+    # Valid JSON of the wrong shape, with the data file and every listed file still in place.
+    result_file.write_text(json.dumps({**good, "summary": 5}))
+    assert flares.find_run(isolated_home, rid) is None
+    result_file.write_text('{"summary": ')
+    assert flares.find_run(isolated_home, rid) is None
+
+
+def test_effective_parameters_hold_every_setting():
+    assert altaipony.effective_parameters(120) == {
+        "clean": {"quality_bitmask": 17087, "flux_column": "pdcsap_flux", "remove_nans": ["flux", "flux_err"]},
+        "detrend": {"gp_bin_factor": 10},
+        "find_flares": {"N1": 3, "N2": 2, "N3": 2, "max_window": None, "minsep": 3},
+    }
+    assert altaipony.effective_parameters(20, n3=4)["find_flares"] == {
+        "N1": 3,
+        "N2": 2,
+        "N3": 4,
+        "max_window": 60,
+        "minsep": 3,
+    }
+
+
+def test_the_bitmask_is_lightkurve_2_6_default():
+    # The number the scored settings used. If lightkurve changes its default again, this
+    # test says so; the server keeps using 17087 either way.
+    from lightkurve.utils import TessQualityFlags
+
+    assert set(altaipony.QUALITY_BITMASK.values()) == {17087}
+    assert TessQualityFlags.DEFAULT_BITMASK == 17087
