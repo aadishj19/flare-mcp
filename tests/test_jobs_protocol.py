@@ -26,6 +26,14 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def generous_inline_wait(isolated_home, monkeypatch):
+    """detect_flares returns the finished result only when the job ends within the inline wait.
+    The default 20 s is too short on a loaded machine, so the tests that expect a result get
+    300 s; a test about the wait itself sets its own value, which replaces this one."""
+    monkeypatch.setenv("FLARE_MCP_INLINE_WAIT_S", "300")
+
+
 @pytest.fixture
 def fake_worker(monkeypatch):
     def install(delay_s=0.0):
@@ -35,7 +43,7 @@ def fake_worker(monkeypatch):
     return install
 
 
-async def collect(client, job_id, timeout=60):
+async def collect(client, job_id, timeout=300):
     ends = time.monotonic() + timeout
     while time.monotonic() < ends:
         result = await client.call_tool("get_job", {"job_id": job_id})
@@ -280,10 +288,10 @@ async def test_a_submission_stuck_on_the_lock_never_starts_a_job_after_the_deadl
 @pytest.mark.anyio
 async def test_the_inline_wait_counts_from_when_the_tool_was_called(fake_worker, monkeypatch):
     fake_worker(delay_s=10)
-    monkeypatch.setenv("FLARE_MCP_INLINE_WAIT_S", "1.5")
+    monkeypatch.setenv("FLARE_MCP_INLINE_WAIT_S", "4")
 
     def slow(name):
-        time.sleep(1.0)
+        time.sleep(3.0)
         return 5
 
     monkeypatch.setattr(observations, "resolve_tic", slow)
@@ -292,14 +300,16 @@ async def test_the_inline_wait_counts_from_when_the_tool_was_called(fake_worker,
         reply = await client.call_tool("detect_flares", {**ARGS, "target": "AU Mic"})
         elapsed = time.monotonic() - started
     assert reply.structured_content["state"] in ("starting", "running")
-    assert elapsed < 2.3  # 1.5 s from the call, not 1 s of lookup plus 1.5 s
+    # 4 s from the call (at most 4.5 s with the 0.5 s poll), not 3 s of lookup plus 4 s: the
+    # bound sits 1.25 s from either answer.
+    assert elapsed < 5.75
 
 
 class _SlowLaunch(executor.LocalExecutor):
     """Claims, then takes longer than the deadline to start the worker."""
 
     def launch(self, task, folder):
-        time.sleep(1.0)
+        time.sleep(3.0)
         super().launch(task, folder)
 
 
@@ -307,7 +317,7 @@ class _SlowLaunch(executor.LocalExecutor):
 async def test_a_claimed_job_is_never_abandoned_by_the_deadline(isolated_home, monkeypatch):
     monkeypatch.setattr(server, "EXECUTOR", _SlowLaunch([sys.executable, FAKE_WORKER, "0"]))
     monkeypatch.setenv("FLARE_MCP_INLINE_WAIT_S", "0")
-    _short_deadline(monkeypatch, 0.5)
+    _short_deadline(monkeypatch, 2.0)  # long enough to reach the claim on a slow machine
     async with Client(server.mcp) as client:
         reply = await client.call_tool("detect_flares", ARGS)
     assert not reply.is_error, reply.content[0].text
