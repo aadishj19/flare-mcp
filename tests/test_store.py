@@ -105,7 +105,11 @@ def test_data_file(isolated_home):
 # ---- downloads: one at a time, and only complete files ----
 
 
-def test_fetch_once_moves_a_complete_file_into_place(isolated_home):
+def _no_download(folder):
+    raise AssertionError("the file is in place: nothing should be downloaded")
+
+
+def test_snapshot_download_moves_a_complete_file_into_place_and_links_it(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
     seen = []
 
@@ -116,14 +120,16 @@ def test_fetch_once_moves_a_complete_file_into_place(isolated_home):
         out.write_bytes(b"data")
         return out
 
-    assert store.fetch_once(final, fetch) is True
+    mine = store.snapshot_download(final, fetch, tmp_path)
     assert final.read_bytes() == b"data"
+    assert mine == tmp_path / PRODUCT and mine.read_bytes() == b"data"
+    assert os.stat(mine).st_ino == os.stat(final).st_ino  # a hard link, not a copy
     assert not seen[0].exists()  # the partial folder is removed
-    assert store.fetch_once(final, fetch) is False  # already there: no second download
+    store.snapshot_download(final, fetch, tmp_path)  # already there: no second download
     assert len(seen) == 1
 
 
-def test_a_failed_download_leaves_nothing_behind(isolated_home):
+def test_a_failed_download_leaves_nothing_behind(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
 
     def fetch(folder):
@@ -131,12 +137,13 @@ def test_a_failed_download_leaves_nothing_behind(isolated_home):
         raise ConnectionError
 
     with pytest.raises(ConnectionError):
-        store.fetch_once(final, fetch)
+        store.snapshot_download(final, fetch, tmp_path)
     assert not final.exists()
     assert [p.name for p in final.parent.iterdir()] == [".locks"]
+    assert not (tmp_path / PRODUCT).exists()
 
 
-def test_two_threads_download_once(isolated_home):
+def test_two_threads_download_once(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
     calls = []
 
@@ -146,25 +153,29 @@ def test_two_threads_download_once(isolated_home):
         (folder / PRODUCT).write_bytes(b"data")
         return folder / PRODUCT
 
-    threads = [threading.Thread(target=store.fetch_once, args=(final, slow_fetch)) for _ in range(2)]
+    jobs = [tmp_path / "a", tmp_path / "b"]
+    for job in jobs:
+        job.mkdir()
+    threads = [threading.Thread(target=store.snapshot_download, args=(final, slow_fetch, job)) for job in jobs]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     assert calls == [1]
+    assert [(job / PRODUCT).read_bytes() for job in jobs] == [b"data", b"data"]
 
 
 LOCK_HOLDER = """
 import sys, time
 from pathlib import Path
 from flare_mcp import store
-final = Path(sys.argv[1])
+final, job = Path(sys.argv[1]), Path(sys.argv[2])
 def fetch(folder):
     print("FETCHING", flush=True)
     time.sleep(1.5)
     (folder / final.name).write_bytes(b"from the other process")
     return folder / final.name
-store.fetch_once(final, fetch)
+store.snapshot_download(final, fetch, job)
 """
 
 
@@ -172,16 +183,19 @@ def test_the_download_lock_holds_across_processes(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
     script = tmp_path / "holder.py"
     script.write_text(LOCK_HOLDER)
-    other = subprocess.Popen([sys.executable, str(script), str(final)], stdout=subprocess.PIPE, text=True)
+    theirs, ours = tmp_path / "theirs", tmp_path / "ours"
+    theirs.mkdir()
+    ours.mkdir()
+    other = subprocess.Popen([sys.executable, str(script), str(final), str(theirs)], stdout=subprocess.PIPE, text=True)
     try:
         assert other.stdout.readline().strip() == "FETCHING"  # the other process holds the lock
         mine = []
-        fetched = store.fetch_once(final, lambda folder: mine.append(1) or folder / "never")
+        snapshot = store.snapshot_download(final, lambda folder: mine.append(1) or folder / "never", ours)
         assert other.wait(timeout=30) == 0
     finally:
         other.kill()
-    assert (fetched, mine) == (False, [])  # waited for the other process, then found its file
-    assert final.read_bytes() == b"from the other process"
+    assert mine == []  # waited for the other process, then found its file
+    assert final.read_bytes() == snapshot.read_bytes() == b"from the other process"
 
 
 # ---- run folders ----
@@ -248,7 +262,7 @@ def test_leftovers_of_a_killed_build_are_removed_by_the_next(isolated_home, with
     assert (runs / GOOD_ID / "result.json").read_text() == "{}"
 
 
-def test_a_partial_download_of_a_killed_worker_is_removed_by_the_next(isolated_home):
+def test_a_partial_download_of_a_killed_worker_is_removed_by_the_next(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
     partial = final.parent / f".partial-{PRODUCT}"
     partial.mkdir(parents=True)
@@ -259,9 +273,23 @@ def test_a_partial_download_of_a_killed_worker_is_removed_by_the_next(isolated_h
         (folder / PRODUCT).write_bytes(b"whole")
         return folder / PRODUCT
 
-    assert store.fetch_once(final, fetch)
+    store.snapshot_download(final, fetch, tmp_path)
     assert final.read_bytes() == b"whole"
     assert _visible(final.parent) == [PRODUCT]
+
+
+def test_a_partial_folder_left_next_to_a_complete_file_is_removed_without_a_download(isolated_home, tmp_path):
+    # A worker killed after the rename but before its own cleanup leaves both behind.
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"whole")
+    partial = final.parent / f".partial-{PRODUCT}"
+    partial.mkdir()
+    (partial / "stray").write_bytes(b"left behind")
+    mine = store.snapshot_download(final, _no_download, tmp_path)
+    assert not partial.exists()
+    assert _visible(final.parent) == [PRODUCT]
+    assert mine.read_bytes() == b"whole"
 
 
 def test_discard_download_removes_only_a_file_that_is_still_broken(isolated_home):
@@ -274,17 +302,17 @@ def test_discard_download_removes_only_a_file_that_is_still_broken(isolated_home
     assert not final.exists()
 
 
-def test_private_copy_is_the_same_file_and_survives_a_replacement(isolated_home, tmp_path):
+def test_a_snapshot_is_the_same_file_and_survives_a_replacement(isolated_home, tmp_path):
     final = isolated_home / "mast" / "tess" / PRODUCT
     final.parent.mkdir(parents=True)
     final.write_bytes(b"first")
-    mine = store.private_copy(final, tmp_path)
+    mine = store.snapshot_download(final, _no_download, tmp_path)
     store.discard_download(final, lambda path: True)
     final.write_bytes(b"second")
     assert mine.read_bytes() == b"first"
 
 
-def test_a_private_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isolated_home, tmp_path, monkeypatch):
+def test_a_snapshot_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isolated_home, tmp_path, monkeypatch):
     final = isolated_home / "mast" / "tess" / PRODUCT
     final.parent.mkdir(parents=True)
     final.write_bytes(b"the whole file")
@@ -302,7 +330,7 @@ def test_a_private_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isol
     monkeypatch.setattr(store.os, "link", no_link)
     monkeypatch.setattr(store.shutil, "copyfile", partial)
     with pytest.raises(OSError, match="disk full"):
-        store.private_copy(final, job)
+        store.snapshot_download(final, _no_download, job)
     assert list(job.iterdir()) == []
     assert final.read_bytes() == b"the whole file"
 

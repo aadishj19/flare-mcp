@@ -71,7 +71,7 @@ def fetch(params, folder):
         (partial / PRODUCT).write_bytes(b"x" * 1000)
         time.sleep(params["sleep"])
         return partial / PRODUCT
-    store.fetch_once(HOME / "mast" / "tess" / PRODUCT, slow)
+    store.snapshot_download(HOME / "mast" / "tess" / PRODUCT, slow, Path(folder))
     return {}
 
 def build(params, folder):

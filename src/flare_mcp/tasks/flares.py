@@ -564,10 +564,11 @@ def _count(n: int, noun: str) -> str:
 
 
 def _detect(home: Path, folder: Path, tic_id: int, sector: int, cadence: int, parameters: dict):
-    """Find, download and run the detection on a private link to the downloaded file (see
-    store.private_copy). A file lightkurve cannot read is removed under its download lock, if it
-    is still unreadable there, and fetched once more. Returns the product name, the private
-    file and AltaiPony's output. The private file is removed on every exception; on success
+    """Find, download and run the detection on a private link to the downloaded file, taken in
+    the same hold of the download lock as the download (store.snapshot_download). A file
+    lightkurve cannot read is removed under its download lock, if it is still unreadable there,
+    and fetched once more. Returns the product name, the private file and AltaiPony's output.
+    The private file is removed on every exception; on success
     run() removes it after the build. A worker killed outright (its time limit, or a kill from
     outside) leaves it in the job folder until that job is started again. It is normally a hard
     link, which store.disk_use_bytes counts once together with the download; it takes its full
@@ -577,8 +578,7 @@ def _detect(home: Path, folder: Path, tic_id: int, sector: int, cadence: int, pa
     path = store.data_file(home, product)
     for attempt in range(2):
         set_stage("download")
-        store.fetch_once(path, lambda partial: _fetch(rows, product, partial))
-        mine = store.private_copy(path, folder)
+        mine = store.snapshot_download(path, lambda partial: _fetch(rows, product, partial), folder)
         try:
             flc, steps = altaipony.detect(mine, parameters)
             return product, mine, flc, steps

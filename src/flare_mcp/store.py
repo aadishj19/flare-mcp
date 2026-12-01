@@ -112,25 +112,40 @@ def _download_lock(final: Path) -> Path:
     return final.parent / ".locks" / (final.name + ".lock")
 
 
-def fetch_once(final: Path, fetch: Callable[[Path], Path]) -> bool:
-    """Make sure ``final`` exists, calling ``fetch`` at most once across all processes.
+def snapshot_download(final: Path, fetch: Callable[[Path], Path], folder: Path) -> Path:
+    """Make sure the shared download ``final`` exists and take a private snapshot of it in
+    ``folder``: a hard link (a copy where links are not possible), returned. Both steps run in
+    one hold of the file's download lock, the lock that discard_download also takes, so no other
+    job can remove or replace the file between them. Reading, checksumming and plotting all use
+    the snapshot, so they see one file even if the shared one is replaced afterwards.
 
-    ``fetch(folder)`` downloads into an empty folder next to ``final`` and returns the path of
-    the finished file, which is then renamed to ``final``. A lock per file name means a second
-    caller waits and then finds the file in place. The folder has a fixed name, so what a
-    killed download left behind is removed by the next one. Returns True if this call fetched.
+    ``fetch(partial)`` is called only if ``final`` is missing, so at most once across all
+    processes: it downloads into an empty folder next to ``final`` and returns the finished
+    file, which is then renamed to ``final``. That folder has a fixed name, so what a killed
+    download left behind is removed by the next one.
     """
+    mine = folder / final.name
+    mine.unlink(missing_ok=True)
     with file_lock(_download_lock(final)):
-        if final.is_file():
-            return False
+        # Cleared even when the file is there: a worker killed after the rename below but before
+        # its own cleanup leaves the folder next to a complete file. Only the lock holder uses it.
         partial = final.parent / f".partial-{final.name}"
         shutil.rmtree(partial, ignore_errors=True)
-        partial.mkdir()
+        if not final.is_file():
+            partial.mkdir()
+            try:
+                os.replace(fetch(partial), final)
+            finally:
+                shutil.rmtree(partial, ignore_errors=True)
         try:
-            os.replace(fetch(partial), final)
-        finally:
-            shutil.rmtree(partial, ignore_errors=True)
-        return True
+            os.link(final, mine)
+        except OSError:
+            try:
+                shutil.copyfile(final, mine)
+            except BaseException:
+                mine.unlink(missing_ok=True)  # a partial copy would stay in the job folder
+                raise
+    return mine
 
 
 def discard_download(final: Path, still_unreadable: Callable[[Path], bool]) -> bool:
@@ -142,24 +157,6 @@ def discard_download(final: Path, still_unreadable: Callable[[Path], bool]) -> b
             return False
         final.unlink(missing_ok=True)
         return True
-
-
-def private_copy(final: Path, folder: Path) -> Path:
-    """A hard link to ``final`` in ``folder`` (a copy where links are not possible), taken under
-    the download lock. Reading, checksumming and plotting all use it, so they see one file even
-    if another job replaces the shared one meanwhile."""
-    mine = folder / final.name
-    mine.unlink(missing_ok=True)
-    with file_lock(_download_lock(final)):
-        try:
-            os.link(final, mine)
-        except OSError:
-            try:
-                shutil.copyfile(final, mine)
-            except BaseException:
-                mine.unlink(missing_ok=True)  # a partial copy would stay in the job folder
-                raise
-    return mine
 
 
 def sha256_file(path: Path) -> str:

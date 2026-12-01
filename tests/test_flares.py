@@ -2,6 +2,7 @@
 lightkurve's reader and quality mask, AltaiPony's detrending and detection, the plots and the
 run folder are all real."""
 
+import contextlib
 import copy
 import csv
 import functools
@@ -438,6 +439,96 @@ def test_two_jobs_repairing_one_broken_file_download_it_once(archive, isolated_h
         thread.join()
     assert errors == [] and set(results) == {"A", "B"}
     assert archive["downloads"] == 1  # B did not remove the copy A had just downloaded
+
+
+def test_a_repair_between_making_sure_of_the_file_and_snapshotting_it_cannot_fail_a_job(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    # Two jobs with different settings share one broken cached file. B has read it and failed.
+    # A makes sure the file is there and lets go of the download lock; B's repair then removes
+    # the file before A takes its snapshot. When those were two holds of the lock, A's snapshot
+    # failed with FileNotFoundError; in one hold, A's snapshot is the broken file, which A then
+    # repairs like any unreadable file. B is held after its discard until A's first snapshot
+    # call has returned or raised, so B cannot repair the file first and hide the failure.
+    name = archive["add"](120)
+    cached = isolated_home / "mast" / "tess" / name
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"SIMPLE  = T and then nothing")
+    real_detect, real_lock = altaipony.detect, store.file_lock
+    real_discard, real_snapshot = store.discard_download, store.snapshot_download
+    b_reading, a_let_go, b_discarded, a_snapshot_done = (threading.Event() for _ in range(4))
+    b_first, timeouts = [True], []
+
+    def wait_for(event, what):
+        if not event.wait(10):
+            timeouts.append(what)
+            raise AssertionError(f"timed out waiting for {what}")
+
+    def is_download_lock(path):
+        return path.parent.name == ".locks" and path.name == f"{name}.lock"
+
+    def staged(path, parameters):
+        if threading.current_thread().name == "B" and b_first[0]:
+            b_first[0] = False
+            b_reading.set()
+            try:
+                return real_detect(path, parameters)
+            except altaipony.Unreadable:
+                wait_for(a_let_go, "A to let go of the lock")  # only then does B remove the file
+                raise
+        return real_detect(path, parameters)
+
+    @contextlib.contextmanager
+    def watched_lock(path, shared=False):
+        who = threading.current_thread().name
+        if who == "B" and is_download_lock(path) and b_discarded.is_set():
+            wait_for(a_snapshot_done, "A's snapshot")  # B's retry waits for A's snapshot
+        with real_lock(path, shared):
+            yield
+        if who == "A" and is_download_lock(path) and not a_let_go.is_set():
+            a_let_go.set()
+            wait_for(b_discarded, "B's discard")  # A goes on only after B has removed the file
+
+    def discard(final, still_unreadable):
+        removed = real_discard(final, still_unreadable)
+        if threading.current_thread().name == "B":
+            b_discarded.set()
+        return removed
+
+    def snapshot(final, fetch, folder):
+        try:
+            return real_snapshot(final, fetch, folder)
+        finally:
+            if threading.current_thread().name == "A":
+                a_snapshot_done.set()  # on success and on failure alike
+
+    monkeypatch.setattr(altaipony, "detect", staged)
+    monkeypatch.setattr(store, "file_lock", watched_lock)
+    monkeypatch.setattr(store, "discard_download", discard)
+    monkeypatch.setattr(store, "snapshot_download", snapshot)
+    results, errors = {}, []
+
+    def job(who, n1):
+        try:
+            if who == "A":
+                wait_for(b_reading, "B to read the file")
+            prepared = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", n1, None, None)
+            folder = tmp_path / who
+            folder.mkdir()
+            results[who] = flares.run(prepared["params"], folder)
+        except Exception as exc:  # noqa: BLE001
+            errors.append((who, exc))
+
+    threads = [threading.Thread(target=job, args=(who, n1), name=who) for who, n1 in (("B", 3), ("A", 4))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert timeouts == []
+    assert a_let_go.is_set() and b_discarded.is_set() and a_snapshot_done.is_set()  # it did happen
+    assert errors == [] and set(results) == {"A", "B"}
+    assert archive["downloads"] == 1  # one repair download, shared by both jobs
+    assert all(list((tmp_path / who).iterdir()) == [] for who in ("A", "B"))
 
 
 def test_a_reader_never_finds_a_current_run_missing_while_it_is_rebuilt(archive, isolated_home, tmp_path):
