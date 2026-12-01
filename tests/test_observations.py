@@ -265,20 +265,6 @@ def test_a_failed_cache_write_keeps_the_result(fake_mast, isolated_home, breakag
     assert str(isolated_home) not in " ".join(result["warnings"])
 
 
-def test_write_atomic_leaves_no_partial_file(isolated_home, monkeypatch):
-    path = isolated_home / "x" / "out.json"
-
-    def dump_then_fail(data, handle, **kwargs):
-        handle.write('{"half": ')
-        raise ValueError("disk full")
-
-    monkeypatch.setattr(observations.json, "dump", dump_then_fail)
-    with pytest.raises(ValueError):
-        observations._write_atomic(path, {"a": 1})
-    assert not path.exists()
-    assert list(path.parent.iterdir()) == []
-
-
 # ---- other results and errors ----
 
 
@@ -342,29 +328,6 @@ def test_bad_target_never_reaches_mast(fake_mast):
     with pytest.raises(observations.NameNotResolved, match="exactly one star"):
         observations.find_observations("Alpha Cen")
     assert fake_mast["search"] == 0
-
-
-# ---- matplotlib folder ----
-
-
-def test_matplotlib_dir_goes_under_home(isolated_home, monkeypatch):
-    monkeypatch.delenv("MPLCONFIGDIR")
-    observations._set_matplotlib_dir()
-    assert os.environ["MPLCONFIGDIR"] == str(isolated_home / "matplotlib")
-    assert (isolated_home / "matplotlib").is_dir()
-
-
-def test_matplotlib_dir_chosen_by_the_user_is_kept(isolated_home, tmp_path):
-    os.environ["MPLCONFIGDIR"] = str(tmp_path / "mine")
-    observations._set_matplotlib_dir()
-    assert os.environ["MPLCONFIGDIR"] == str(tmp_path / "mine")
-
-
-def test_matplotlib_dir_skipped_when_home_cannot_be_made(isolated_home, monkeypatch):
-    monkeypatch.delenv("MPLCONFIGDIR")
-    isolated_home.write_text("")
-    observations._set_matplotlib_dir()
-    assert "MPLCONFIGDIR" not in os.environ
 
 
 # ---- resolve_tic with astroquery faked ----

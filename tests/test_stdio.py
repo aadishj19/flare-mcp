@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -138,7 +139,7 @@ def test_stdout_carries_only_json_rpc(isolated_home):
         assert init["result"]["serverInfo"]["name"] == "flare-mcp"
         assert init["result"]["serverInfo"]["version"]
         _send(proc, {"id": 2, "method": "tools/list"})
-        assert [t["name"] for t in _reply(proc, lines)["result"]["tools"]] == ["find_observations"]
+        assert [t["name"] for t in _reply(proc, lines)["result"]["tools"]] == ["find_observations", "detect_flares", "get_job"]
         _call(proc, 3, target="../x")
         call = _reply(proc, lines)
         assert call["result"]["isError"] is True
@@ -223,6 +224,104 @@ def test_a_stuck_archive_call_neither_holds_the_process_nor_writes_to_stdout(tmp
     junk = [line for line in lines if line.strip() and not line.startswith('{"jsonrpc"')]
     assert (exited_promptly, junk) == (True, [])
     assert proc.returncode == 0
+
+
+# The real server, with jobs run by the real worker in which only MAST is faked.
+JOB_SERVER = """
+import sys
+from flare_mcp import executor, server
+server.EXECUTOR = executor.LocalExecutor([sys.executable, {worker!r}, sys.argv[1]])
+server.main()
+"""
+DETECT = {"name": "detect_flares", "arguments": {"target": "TIC 5", "sector": 3, "cadence": 120}}
+
+
+def _start_job_server(tmp_path, home, delay_s):
+    from pathlib import Path
+
+    script = tmp_path / "job_server.py"
+    worker = str(Path(__file__).with_name("fake_archive_worker.py"))
+    script.write_text(JOB_SERVER.format(worker=worker))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLARE_MCP_")}
+    env.update({"FLARE_MCP_HOME": str(home), "FLARE_MCP_INLINE_WAIT_S": "1"})
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(delay_s)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        text=True,
+        start_new_session=True,  # its own process group, which the test kills like a client would
+    )
+    proc.watchdog = threading.Timer(90, proc.kill)
+    proc.watchdog.start()
+    return proc
+
+
+def _get_job_until_done(proc, lines, job_id, first_id):
+    for request_id in range(first_id, first_id + 200):
+        _send(proc, {"id": request_id, "method": "tools/call", "params": {"name": "get_job", "arguments": {"job_id": job_id}}})
+        reply = _reply(proc, lines)["result"]
+        if reply["structuredContent"]["state"] not in ("starting", "running"):
+            return reply
+        time.sleep(0.3)
+    raise AssertionError("job did not finish")
+
+
+def test_a_detect_job_outlives_the_inline_wait_and_get_job_collects_it(tmp_path, isolated_home):
+    proc = _start_job_server(tmp_path, isolated_home, delay_s=3)
+    lines: list[str] = []
+    try:
+        _initialize(proc, lines)
+        _send(proc, {"id": 2, "method": "tools/call", "params": DETECT})
+        first = _reply(proc, lines)["result"]
+        assert first["isError"] is False
+        job_id = first["structuredContent"]["job_id"]
+        assert first["structuredContent"]["state"] in ("starting", "running")
+        assert f"get_job(job_id='{job_id}')" in first["content"][0]["text"]
+        assert "Do not call get_job in a loop" in first["content"][0]["text"]
+        done = _get_job_until_done(proc, lines, job_id, 3)
+        assert done["structuredContent"]["state"] == "done"
+        assert len(done["structuredContent"]["top_flares"]["rows"]) == 3
+        assert [c["type"] for c in done["content"]] == ["text", "image"]
+        _finish(proc, lines)
+    finally:
+        _stop(proc)
+    _assert_all_json_rpc(lines)
+
+
+def test_a_job_survives_its_client_and_a_new_server_finds_it(tmp_path, isolated_home):
+    import signal
+
+    proc = _start_job_server(tmp_path, isolated_home, delay_s=3)
+    lines: list[str] = []
+    try:
+        _initialize(proc, lines)
+        _send(proc, {"id": 2, "method": "tools/call", "params": DETECT})
+        job_id = _reply(proc, lines)["result"]["structuredContent"]["job_id"]
+        # The client goes away and takes the server's whole process group with it.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    finally:
+        _stop(proc)
+
+    proc = _start_job_server(tmp_path, isolated_home, delay_s=0)
+    lines = []
+    try:
+        _initialize(proc, lines)
+        done = _get_job_until_done(proc, lines, job_id, 2)
+        assert done["structuredContent"]["state"] == "done"
+        # The same request now finds the stored run, without a job.
+        _send(proc, {"id": 500, "method": "tools/call", "params": DETECT})
+        again = _reply(proc, lines)["result"]["structuredContent"]
+        assert (again["state"], again["job_id"]) == ("done", None)
+        assert again["provenance"] == done["structuredContent"]["provenance"]
+        _finish(proc, lines)
+    finally:
+        _stop(proc)
+    _assert_all_json_rpc(lines)
+    workers = (isolated_home / "jobs" / job_id / "log.txt").read_text()
+    assert "Traceback" not in workers
 
 
 def test_bad_setting_stops_the_server_at_startup(isolated_home):

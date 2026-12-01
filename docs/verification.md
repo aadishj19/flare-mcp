@@ -1,11 +1,13 @@
 # Checking the libraries before building on them
 
-This server does not compute anything itself. Flare detection is done by
+The science in this server is computed by published libraries. Flare detection is done by
 [AltaiPony](https://github.com/ekaterinailin/AltaiPony) (Ilin 2021; Ilin et al. 2021) and
 the QPP analysis by [AFINO](https://github.com/aringlis/afino_release_version) (Inglis et
-al. 2015, 2016). Light curves are read with lightkurve (Lightkurve Collaboration 2018).
-Before writing the server I wanted to know how both behave on real TESS (Ricker et al. 2015)
-data, and whether the job handling I had in mind works with the MCP Python SDK. These are my notes on what was run and what came out. The
+al. 2015, 2016). Light curves are read with lightkurve (Lightkurve Collaboration 2018). The
+few numbers the server derives from their output are declared as its own in every result,
+with the formula for each. Before writing the server I wanted to know how both libraries
+behave on real TESS (Ricker et al. 2015) data, and whether the job handling I had in mind
+works with the MCP Python SDK. These are my notes on what was run and what came out. The
 scripts are in `spikes/`.
 
 Two rules applied throughout. The pass mark for a test was written down before the test was
@@ -46,35 +48,35 @@ in the TESS Input Catalog (TIC; Stassun et al. 2019).
 ## Flare detection at 2-minute cadence
 
 The question here was simply whether AltaiPony recovers flares that someone else has already
-catalogued. Günther et al. (2020) list individual flares for stars in sectors 1
+cataloged. Günther et al. (2020) list individual flares for stars in sectors 1
 and 2 and did not use AltaiPony, so their table is an independent reference.
 
-Settings were tuned on TIC 140045538 in sector 1, which has 92 flares in the catalogue.
+Settings were tuned on TIC 140045538 in sector 1, which has 92 flares in the catalog.
 `v2_tune.py` tried 36 combinations of the detrending and detection parameters there. The
-chosen combination was then run once on AU Mic in sector 1, which has 46 catalogue flares
-(`v2_score.py`). A catalogue flare counts as recovered if its peak time falls inside a
+chosen combination was then run once on AU Mic in sector 1, which has 46 catalog flares
+(`v2_score.py`). A catalog flare counts as recovered if its peak time falls inside a
 detected flare, with two minutes of slack on either side. The pass mark was 80% recovery and
-no more than two detections per day that are absent from the catalogue.
+no more than two detections per day that are absent from the catalog.
 
 | | TIC 140045538 (tuning) | AU Mic (scored once) |
 |---|---|---|
-| Catalogue flares recovered | 86 of 92 | 45 of 46 |
-| Detections not in the catalogue | 0.71 per day | 0.94 per day |
+| Catalog flares recovered | 86 of 92 | 45 of 46 |
+| Detections not in the catalog | 0.71 per day | 0.94 per day |
 
 The settings are `detrend(gp_bin_factor=10)` followed by
 `find_flares(N1=3, N2=2, N3=2, max_window=None)` on PDCSAP flux. `N1`, `N2` and `N3` are
 the thresholds of the detection criteria of Chang et al. (2015), which AltaiPony implements.
 
 Some caution is needed with these numbers. About half of the AU Mic detections are not in
-the catalogue. On the tuning star six of the eighteen such detections were inspected. Two were
-clear flares that the catalogue lacks, some were two-point bumps barely above the noise, and
+the catalog. On the tuning star six of the eighteen such detections were inspected. Two were
+clear flares that the catalog lacks, some were two-point bumps barely above the noise, and
 one was a three-hour event that had merged two small spikes. So a detection that is missing
-from the catalogue is not necessarily false, but some of them are doubtful. The chosen
+from the catalog is not necessarily false, but some of them are doubtful. The chosen
 settings are also looser than AltaiPony's defaults, which recovered 90% on the tuning star
 with far fewer of these extra detections.
 
 Two other things came up. AltaiPony merges the peaks of a complex flare into one event, so
-the 46 catalogue flares on AU Mic correspond to 27 detections. And one large flare on the
+the 46 catalog flares on AU Mic correspond to 27 detections. And one large flare on the
 tuning star was missed because it sits in a stretch of fewer than ten points between data
 gaps, where AltaiPony does not estimate the noise and therefore cannot detect anything.
 
@@ -95,7 +97,7 @@ observed at both cadences, and the three stars with the most flares in the Joshi
 those 57 light curves. Scoring was done once, with `v3_score.py`, on AU Mic in sector 95 and
 on the next five stars in the list (TIC 167551757, 47579336, 150359500, 358176584 and
 25118964), 55 light curves in all. The pass marks were that 80% of the 2-minute detections
-on AU Mic are also found at 20 seconds, and that 80% of the catalogue flares on the five
+on AU Mic are also found at 20 seconds, and that 80% of the catalog flares on the five
 stars are recovered.
 
 Counting extra detections is harder at 20 seconds, because the faster cadence really does
@@ -112,7 +114,7 @@ and lightkurve's default quality mask.
 | | Rule's choice | Stricter |
 |---|---|---|
 | AU Mic sector 95, 2-minute detections found at 20 s | 45 of 47 | 43 of 47 |
-| Catalogue flares recovered on the five stars | 134 of 134 | 134 of 134 |
+| Catalog flares recovered on the five stars | 134 of 134 | 134 of 134 |
 | False alarms in the flipped curves, all 55 light curves | 189 | 34 |
 | Worst single light curve | 0.67 per day | 0.49 per day |
 | Flares reported on AU Mic sector 95 | 91 | 65 |
@@ -121,7 +123,7 @@ Both pass. The server uses the stricter one. It loses two of the 47 flares on AU
 has between five and six times fewer false alarms. On the tuning data the difference was
 larger, 149 against 9.
 
-The catalogue comparison did not help to choose between settings. All 119 catalogue flares
+The catalog comparison did not help to choose between settings. All 119 catalog flares
 on the tuning stars were recovered by nearly every combination in the grid, and all 134 on
 the test stars by both sets above. The Joshi et al. (2025) list only keeps large and clear
 flares, and these eight are the most active stars in it, so this is an easy test. The
@@ -170,7 +172,7 @@ flare survives it, but only about 57% for the longest ones. Those flares are sti
 but their equivalent durations come out too low.
 
 This was done on one star at 2-minute cadence. The flare model was sampled at the time
-stamps and not integrated over the exposure, which slightly favours the shortest flares.
+stamps and not integrated over the exposure, which slightly favors the shortest flares.
 
 ## Calling AFINO
 
@@ -186,7 +188,7 @@ returns the fit as a dictionary without printing or writing anything. With a fix
 seed the output is identical between runs.
 
 A few details matter when doing this. AFINO expects times in seconds, while TESS light
-curves are in days. Its `prep_series` already normalises the flux and applies a Hanning
+curves are in days. Its `prep_series` already normalizes the flux and applies a Hanning
 window. The `low_frequency_cutoff` argument keeps the frequencies below the cutoff, which is
 the opposite of what its comment says, so I leave it unset. Importing AFINO also pulls in
 matplotlib, which writes a font cache to the home directory unless `MPLCONFIGDIR` is set.
@@ -199,7 +201,7 @@ flares.
 
 The procedure of that analysis is as follows. The windows are described in the paper, and
 the remaining details come from its code and its first author. For each flare, tau is half the flare duration.
-Four windows are analysed, namely the flare itself and the same window with its end extended
+Four windows are analyzed, namely the flare itself and the same window with its end extended
 by one, two and three tau. The start is never moved. The PDCSAP flux in each window goes to
 AFINO with its three standard models and default limits, without detrending. The reported
 result is the shortest window that gives a detection.
@@ -227,9 +229,9 @@ impulsive outliers. The published values only reproduce with the default of vers
 2.5, which is bitmask 175. Some of the cadences that the new default removes lie within the
 first minute of a flare. The server sets the bitmask explicitly for this reason.
 
-The original analysis standardised the flux in each window before passing it to AFINO. This turns out to
+The original analysis standardized the flux in each window before passing it to AFINO. This turns out to
 be unnecessary, since the power spectrum is identical with the raw flux. It can also fail.
-In one window the mean of the standardised flux was exactly zero and AFINO divided by it.
+In one window the mean of the standardized flux was exactly zero and AFINO divided by it.
 
 In most of the fits at least one parameter ended on a limit, and in 33 of the 84 windows of
 the first group it was the width of the Gaussian. Seven of those flares are listed with a
@@ -295,7 +297,7 @@ on the flares of Joshi et al. (2025) that have no QPP, so the reproduction above
 that the published detections come back as detections.
 
 That reproduction takes the start time and duration of each flare from the published table.
-The 20-second test shows that AltaiPony finds the catalogue flares on eight of the most
+The 20-second test shows that AltaiPony finds the catalog flares on eight of the most
 active stars, 253 flares out of 3878. Fainter and quieter stars were not tried, and the
 flare properties (amplitude, duration, equivalent duration) were not compared.
 

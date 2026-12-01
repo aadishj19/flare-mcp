@@ -51,7 +51,7 @@ async def test_list_and_call_tools():
     async with Client(server.mcp) as client:
         assert server.mcp.version == __version__
         tools = await client.list_tools()
-        assert [t.name for t in tools.tools] == ["find_observations"]
+        assert [t.name for t in tools.tools] == ["find_observations", "detect_flares", "get_job"]
         assert "Downloads nothing" in tools.tools[0].description
 
         result = await client.call_tool("find_observations", {"target": "AU Mic"})
@@ -78,7 +78,11 @@ async def test_list_and_call_tools():
 @pytest.mark.parametrize(
     ("bad", "message"),
     [
-        ("../../etc/passwd", "target '../../etc/passwd' is not accepted. Use 'TIC <digits>' or a star name"),
+        (
+            "../../etc/passwd",
+            "target is not accepted (the value given looks like a file path and is not shown). Use 'TIC <digits>'",
+        ),
+        ("Alpha;Cen", "target is not accepted (got 'Alpha;Cen'). Use 'TIC <digits>' or a star name"),
         ("TIC 0", "'TIC 0' is not a valid TIC id"),
         ("", "target is empty. Give a TIC id such as 'TIC 441420236' or a star name."),
         ("TIC " + "1" * 5000, "target is longer than 100 characters"),

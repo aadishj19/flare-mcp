@@ -20,10 +20,13 @@ ALTAIPONY_COMMIT = "7acd5af1210425cb935b359873f29d9303f65e4f"
 AFINO_REPO = "https://github.com/aringlis/afino_release_version"
 AFINO_COMMIT = "6aceac9518fc8056052807e666da9d0c8bebb010"
 
-# Frozen in Phase 0 (docs/verification.md), keyed by cadence in seconds.
+# Frozen in Phase 0 (docs/verification.md), keyed by cadence in seconds. gp_bin_factor goes to
+# FlareLightCurve.detrend, the rest to FlareLightCurve.find_flares. Every value is written out,
+# even where it equals AltaiPony's own default (minsep=3 at 2 minutes), so the record is complete.
+# N3, minsep, max_window and gp_bin_factor count data points, not minutes.
 _DETECTION_DEFAULTS = {
-    120: {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 2, "max_window": None},
-    20: {"N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3},
+    120: {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 2, "max_window": None, "minsep": 3},
+    20: {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3},
 }
 
 _INTEGER_RE = re.compile(r"[0-9]+")
@@ -113,7 +116,9 @@ def _read_home() -> Path:
             return Path.home() / ".flare-mcp"
         path = Path(raw).expanduser()
     except RuntimeError as exc:  # the home folder of the user cannot be determined
-        raise ConfigError(f"FLARE_MCP_HOME could not be expanded ({type(exc).__name__}), got {short_repr(raw)}") from None
+        raise ConfigError(
+            f"FLARE_MCP_HOME could not be expanded ({type(exc).__name__}), got {short_repr(raw)}"
+        ) from None
     if not path.is_absolute():
         raise ConfigError(f"FLARE_MCP_HOME must be an absolute path, got {short_repr(raw)}")
     return path
