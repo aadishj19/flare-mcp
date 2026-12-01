@@ -284,6 +284,29 @@ def test_private_copy_is_the_same_file_and_survives_a_replacement(isolated_home,
     assert mine.read_bytes() == b"first"
 
 
+def test_a_private_copy_that_fails_partway_leaves_nothing_in_the_job_folder(isolated_home, tmp_path, monkeypatch):
+    final = isolated_home / "mast" / "tess" / PRODUCT
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"the whole file")
+    job = tmp_path / "job"
+    job.mkdir()
+
+    def no_link(src, dst):
+        raise OSError("hard links not supported here")
+
+    def partial(src, dst):
+        with open(dst, "wb") as handle:
+            handle.write(b"the wh")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store.os, "link", no_link)
+    monkeypatch.setattr(store.shutil, "copyfile", partial)
+    with pytest.raises(OSError, match="disk full"):
+        store.private_copy(final, job)
+    assert list(job.iterdir()) == []
+    assert final.read_bytes() == b"the whole file"
+
+
 REBUILDER = """
 import sys, time
 from pathlib import Path
@@ -331,3 +354,46 @@ def test_disk_cap(isolated_home):
     assert "FLARE_MCP_MAX_DISK_GB" in message and "0.02 GB" in message
     assert str(isolated_home) not in message
     json.dumps(message)
+
+
+def test_disk_use_counts_a_hard_linked_file_once_and_separate_files_each(isolated_home):
+    (isolated_home / "a").mkdir(parents=True)
+    (isolated_home / "b").mkdir()
+    (isolated_home / "a" / "one").write_bytes(b"x" * 1000)
+    os.link(isolated_home / "a" / "one", isolated_home / "b" / "one")  # one file, two names
+    assert store.disk_use_bytes(isolated_home) == 1000
+    (isolated_home / "b" / "two").write_bytes(b"x" * 1000)  # a separate file of the same size
+    assert store.disk_use_bytes(isolated_home) == 2000
+
+
+def test_a_link_removed_during_the_scan_is_not_counted_twice(isolated_home, monkeypatch):
+    # The scan counts one name while two exist; the worker then removes that name, so the other
+    # one has a link count of 1 when the scan reaches it.
+    (isolated_home / "a").mkdir(parents=True)
+    (isolated_home / "b").mkdir()
+    (isolated_home / "a" / "one").write_bytes(b"x" * 1000)
+    os.link(isolated_home / "a" / "one", isolated_home / "b" / "one")
+    real_lstat, removed = os.lstat, []
+
+    def lstat_then_remove(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if not removed and os.path.basename(path) == "one":
+            assert info.st_nlink == 2
+            os.unlink(path)
+            removed.append(path)
+        return info
+
+    monkeypatch.setattr(store.os, "lstat", lstat_then_remove)
+    assert store.disk_use_bytes(isolated_home) == 1000
+    assert len(removed) == 1
+
+
+def test_a_killed_workers_leftover_link_does_not_push_the_home_over_the_cap(isolated_home):
+    # A worker killed outright leaves its private link to the download in its job folder.
+    download = isolated_home / "mast" / "tess" / PRODUCT
+    download.parent.mkdir(parents=True)
+    download.write_bytes(b"x" * 1_000_000)
+    job = store.job_dir(isolated_home, GOOD_ID)
+    job.mkdir(parents=True)
+    os.link(download, job / PRODUCT)
+    store.check_disk(isolated_home, 0.0015)  # 1 MB on disk is under 1.5 MB, though named twice

@@ -154,7 +154,11 @@ def private_copy(final: Path, folder: Path) -> Path:
         try:
             os.link(final, mine)
         except OSError:
-            shutil.copyfile(final, mine)
+            try:
+                shutil.copyfile(final, mine)
+            except BaseException:
+                mine.unlink(missing_ok=True)  # a partial copy would stay in the job folder
+                raise
     return mine
 
 
@@ -206,13 +210,22 @@ def building_run(home: Path, run_id: str, current: Callable[[], object] | None =
 
 
 def disk_use_bytes(home: Path) -> int:
-    total = 0
+    """The size of the files under ``home``, counting a file with several hard links once (a
+    killed worker's private link to a download takes no extra disk space)."""
+    total, seen = 0, set()
     for folder, _dirs, files in os.walk(home):
         for name in files:
             try:
-                total += os.lstat(os.path.join(folder, name)).st_size
+                info = os.lstat(os.path.join(folder, name))
             except OSError:  # removed while counting
-                pass
+                continue
+            # Every file, whatever its link count: a link removed during the scan leaves the
+            # other name with a count of 1 by the time the scan reaches it.
+            inode = (info.st_dev, info.st_ino)
+            if inode in seen:
+                continue
+            seen.add(inode)
+            total += info.st_size
     return total
 
 

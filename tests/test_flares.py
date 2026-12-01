@@ -476,6 +476,55 @@ def test_a_file_that_stays_unreadable_fails_after_one_more_download(archive, iso
         detect(tmp_path, 120)
     assert caught.value.record() == {"code": "library_failed", "stage": "lightkurve.read", "class": caught.value.cls}
     assert archive["downloads"] == 2
+    assert list((tmp_path / "job").iterdir()) == []  # no private copy left after the second failure
+
+
+@pytest.mark.parametrize("failure", ["detrend", "other"])
+def test_a_failed_detection_leaves_no_copy_of_the_data_file_in_the_job_folder(
+    archive, isolated_home, tmp_path, monkeypatch, failure
+):
+    # A failed job's folder must not keep its private file: where hard links are not possible it
+    # is a full copy of the download.
+    from altaipony.flarelc import FlareLightCurve
+
+    name = archive["add"](120)
+    real, seen = altaipony.detect, []
+
+    def staged(path, parameters):
+        seen.append(path.is_file())
+        if failure == "other":
+            raise RuntimeError("an error that is not a TaskError")
+        return real(path, parameters)
+
+    def broken_detrend(self, *args, **kwargs):
+        raise ValueError("detrending failed")
+
+    monkeypatch.setattr(altaipony, "detect", staged)
+    monkeypatch.setattr(FlareLightCurve, "detrend", broken_detrend)  # reached only in the detrend case
+    with pytest.raises(TaskError if failure == "detrend" else RuntimeError) as caught:
+        detect(tmp_path, 120)
+    if failure == "detrend":
+        assert not isinstance(caught.value, altaipony.Unreadable)
+        assert caught.value.record()["stage"] == "FlareLightCurve.detrend"
+    assert seen == [True]  # the private file was there while detection ran, and there was no retry
+    assert list((tmp_path / "job").iterdir()) == []
+    assert (isolated_home / "mast" / "tess" / name).is_file()  # the shared download stays
+
+
+def test_a_successful_run_leaves_no_copy_of_the_data_file_in_the_job_folder(archive, isolated_home, tmp_path, monkeypatch):
+    name = archive["add"](120)
+    real, seen = altaipony.detect, []
+
+    def spy(path, parameters):
+        seen.append(path)
+        return real(path, parameters)
+
+    monkeypatch.setattr(altaipony, "detect", spy)
+    prepared, result = detect(tmp_path, 120)
+    assert seen == [tmp_path / "job" / name]  # detection ran on the private file
+    assert len(result["top_flares"]) == 3
+    assert flares.find_run(isolated_home, prepared["params"]["run_id"]) == result
+    assert list((tmp_path / "job").iterdir()) == []
 
 
 def test_no_absolute_path_or_user_name_in_a_result(archive, isolated_home, tmp_path):

@@ -567,7 +567,12 @@ def _detect(home: Path, folder: Path, tic_id: int, sector: int, cadence: int, pa
     """Find, download and run the detection on a private link to the downloaded file (see
     store.private_copy). A file lightkurve cannot read is removed under its download lock, if it
     is still unreadable there, and fetched once more. Returns the product name, the private
-    file and AltaiPony's output."""
+    file and AltaiPony's output. The private file is removed on every exception; on success
+    run() removes it after the build. A worker killed outright (its time limit, or a kill from
+    outside) leaves it in the job folder until that job is started again. It is normally a hard
+    link, which store.disk_use_bytes counts once together with the download; it takes its full
+    size when the download has since been removed or replaced, or where hard links are
+    impossible and it is a copy."""
     product, rows = _find_product(tic_id, sector, cadence)
     path = store.data_file(home, product)
     for attempt in range(2):
@@ -582,6 +587,9 @@ def _detect(home: Path, folder: Path, tic_id: int, sector: int, cadence: int, pa
             if attempt:
                 raise
             store.discard_download(path, altaipony.unreadable)
+        except BaseException:
+            mine.unlink(missing_ok=True)
+            raise
     raise AssertionError("unreachable")
 
 
