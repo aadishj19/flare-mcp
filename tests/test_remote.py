@@ -10,10 +10,10 @@ pytestmark = pytest.mark.remote
 def test_au_mic():
     result = observations.find_observations("AU Mic")
     assert result["provenance"]["tic_id"] == 441420236
-    analysable = {(r["sector"], r["cadence_s"]) for r in result["observations"] if r["analysable"]}
-    assert {(1, 120), (27, 20), (27, 120)} <= analysable
-    assert all(r["author"] == "SPOC" for r in result["observations"] if r["analysable"])
-    assert any(not r["analysable"] for r in result["observations"])
+    analyzable = {(r["sector"], r["cadence_s"]) for r in result["observations"] if r["analyzable"]}
+    assert {(1, 120), (27, 20), (27, 120)} <= analyzable
+    assert all(r["author"] == "SPOC" for r in result["observations"] if r["analyzable"])
+    assert any(not r["analyzable"] for r in result["observations"])
     print(result["summary"])
 
 

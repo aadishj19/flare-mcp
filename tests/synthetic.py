@@ -1,6 +1,6 @@
 """Synthetic TESS SPOC light-curve files, so tests fake only the download.
 
-The file has the layout lightkurve recognises as an official TESS light curve, so the real
+The file has the layout lightkurve recognizes as an official TESS light curve, so the real
 reader, quality mask, cleaning, AltaiPony detrending and detection all run on it.
 """
 

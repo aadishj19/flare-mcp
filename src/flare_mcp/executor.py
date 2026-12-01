@@ -84,7 +84,7 @@ ERROR_TEMPLATES = {
     ),
     "several_products": (
         "MAST lists more than one SPOC {cadence} s light curve of TIC {tic} in sector {sector}, so it is not "
-        "clear which one to analyse."
+        "clear which one to analyze."
     ),
     "bad_product_name": (
         "MAST returned a file name that is not the SPOC {cadence} s light curve of TIC {tic} in sector {sector}."

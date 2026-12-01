@@ -51,8 +51,8 @@ MAX_CLOSEUPS = 5
 # cadences, the more cautious reading for 2 minutes, where the document gives no number.
 SHORT_CADENCES = 3
 
-NEIGHBOUR_WARNING = (
-    "A flare from a neighbouring star in the same photometric aperture is not ruled out: flare-mcp "
+NEIGHBOR_WARNING = (
+    "A flare from a neighboring star in the same photometric aperture is not ruled out: flare-mcp "
     "does not check which star in the aperture flared."
 )
 LONG_FLARE_WARNING = (
@@ -351,7 +351,7 @@ def _search(tic_id: int, sector: int):
     store.set_matplotlib_dir()
     import lightkurve as lk
 
-    # Not the memoised search: see observations.search_mast.
+    # Not the memoized search: see observations.search_mast.
     search = getattr(lk.search_lightcurve, "__wrapped__", lk.search_lightcurve)
     return search(f"TIC {tic_id}", mission=MISSION, sector=sector).table
 
@@ -638,7 +638,7 @@ def _build(home: Path, build: Path, params: dict, product: str, path: Path, flc:
     top = sorted(flare_rows, key=lambda r: (r["ed_rec"] is None, -(r["ed_rec"] or 0.0), r["flare"]))[:MAX_TOP_FLARES]
     raw, raw_step = altaipony.read_unmasked(path)
 
-    warnings = [NEIGHBOUR_WARNING]
+    warnings = [NEIGHBOR_WARNING]
     short = [r["flare"] for r in flare_rows if r["derived_by_flare_mcp"]["n_cadences"] <= SHORT_CADENCES]
     if short:
         warnings.append(

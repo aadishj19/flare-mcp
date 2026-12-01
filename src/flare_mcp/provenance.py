@@ -10,7 +10,7 @@ from flare_mcp import __version__
 from flare_mcp.config import AFINO_COMMIT, ALTAIPONY_COMMIT
 from flare_mcp.validation import ID_LENGTH
 
-# Libraries whose behaviour can change a result. AltaiPony and AFINO are identified by
+# Libraries whose behavior can change a result. AltaiPony and AFINO are identified by
 # their git commit, because AltaiPony master still reports the version of its PyPI release.
 _PINNED_COMMITS = {"altaipony": ALTAIPONY_COMMIT, "afino": AFINO_COMMIT}
 # celerite2 does AltaiPony's Gaussian-process detrending; pandas and emcee are used inside it.

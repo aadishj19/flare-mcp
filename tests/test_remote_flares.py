@@ -49,7 +49,7 @@ def test_au_mic_sector_1_at_2_minutes(isolated_home, tmp_path):
     spike_route = int((np.isfinite(t) & np.isfinite(f) & np.isfinite(e)).sum())
 
     print(f"AU Mic S1 120 s: {n_flares} flares, {cadences} cadences (Phase 0 route: {spike_route})")
-    # Phase 0: 17687 valid cadences and 50 detections (27 matching catalogue flares plus
+    # Phase 0: 17687 valid cadences and 50 detections (27 matching catalog flares plus
     # 0.94 extra detections per day over 24.57 days), spikes/out/v2_heldout_result.json.
     assert cadences == spike_route == 17687
     assert n_flares == 50

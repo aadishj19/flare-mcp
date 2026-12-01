@@ -132,7 +132,7 @@ def test_injected_flares_come_back(archive, isolated_home, tmp_path, cadence):
         assert hits[0]["derived_by_flare_mcp"]["peak_snr"] > 10
     assert [r["ed_rec"] for r in found] == sorted((r["ed_rec"] for r in found), reverse=True)
     assert flares.valid_result(result, prepared["params"]["run_id"])
-    assert result["warnings"][0] == flares.NEIGHBOUR_WARNING
+    assert result["warnings"][0] == flares.NEIGHBOR_WARNING
     assert flares.LONG_FLARE_WARNING in result["warnings"]
     assert result["notes"] == ([altaipony.N2_NOTE] if cadence == 20 else [])
 
@@ -210,7 +210,7 @@ def test_the_library_defaults_in_effect_are_recorded(archive, isolated_home, tmp
 
 
 def test_the_quality_mask_removes_flagged_cadences(archive, isolated_home, tmp_path):
-    # A two-cadence spike, as a cosmic ray or an artefact would be. Flagged as an impulsive
+    # A two-cadence spike, as a cosmic ray or an artifact would be. Flagged as an impulsive
     # outlier (bit value 512, in the mask) it is removed; flagged with bit value 4096 (not in
     # the mask) it stays and is detected.
     spike = {2000: 60.0, 2001: 50.0}
@@ -218,7 +218,7 @@ def test_the_quality_mask_removes_flagged_cadences(archive, isolated_home, tmp_p
     _, masked = detect(tmp_path, 120)
     assert masked["top_flares"] == []
     assert masked["provenance"]["steps"][0]["cadences_out"] == 2880 - 2
-    assert masked["warnings"] == [flares.NEIGHBOUR_WARNING]
+    assert masked["warnings"] == [flares.NEIGHBOR_WARNING]
 
     # The same light curve as another sector's file, so it is a new download and a new run.
     archive["add"](120, sector=SECTOR + 1, flares=(), spikes=spike, quality={i: 4096 for i in spike})
@@ -632,7 +632,7 @@ def test_no_absolute_path_or_user_name_in_a_result(archive, isolated_home, tmp_p
     ("setup", "code"),
     [
         (lambda a: a["add"](20), "no_product"),  # only a 20 s light curve exists
-        (lambda a: a["add"](120, tic=TIC + 1), "no_product"),  # a neighbour's is never chosen
+        (lambda a: a["add"](120, tic=TIC + 1), "no_product"),  # a neighbor's is never chosen
         (lambda a: (a["add"](120), a["files"].update({"tess2020999999999-s0003-0000000000000005-0189-s_lc.fits":
                                                        a["files"][synthetic.product_name(TIC, SECTOR, 120)]})),
          "several_products"),

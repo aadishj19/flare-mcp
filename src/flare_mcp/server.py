@@ -77,7 +77,7 @@ def _as_text(result: dict) -> str:
     """The whole result as plain text, so a client that ignores structured data loses nothing."""
     lines = [result["summary"]]
     for row in result["observations"]:
-        status = "analysable" if row["analysable"] else f"not analysable ({row['reason']})"
+        status = "analyzable" if row["analyzable"] else f"not analyzable ({row['reason']})"
         lines.append(
             f"sector {row['sector']}, {row['cadence_s']} s, {row['author']}, {row['year']}, "
             f"{status}, {row['product']}"
@@ -102,12 +102,12 @@ async def find_observations(target: _TEXT) -> CallToolResult:
     MAST and accepted only if exactly one TIC star lies within 1 arcsec of them; otherwise the
     call fails and you should ask the user for the TIC id. The match is by position only, so
     for a cluster or a multiple system ask for the TIC id. Only light curves of that one star
-    are listed, never those of neighbouring stars.
+    are listed, never those of neighboring stars.
 
     Each row gives the sector, the cadence in seconds, the pipeline that made the light curve
-    (author), the year, the product file name, and whether this server can analyse it with a
-    reason. Only SPOC light curves at 20 s and 120 s cadence can be analysed. Full-frame-image
-    products and other pipelines are listed but marked not analysable. Kepler and K2 data are
+    (author), the year, the product file name, and whether this server can analyze it with a
+    reason. Only SPOC light curves at 20 s and 120 s cadence can be analyzed. Full-frame-image
+    products and other pipelines are listed but marked not analyzable. Kepler and K2 data are
     not listed.
 
     A fresh archive search takes 11 to 12 s, and looking up a star name adds to that. Searches
@@ -343,7 +343,7 @@ async def detect_flares(
     target: a TIC id such as 'TIC 441420236' or a star name such as 'AU Mic', as for
     find_observations. sector: the TESS sector. cadence: 120 or 20 (seconds); call
     find_observations first to see which sectors and cadences exist. Only SPOC light curves
-    are analysed. method: only 'altaipony'.
+    are analyzed. method: only 'altaipony'.
 
     Which library does what: lightkurve reads the SPOC file, removes cadences with the quality
     flags of quality_bitmask 17087 and drops cadences without flux or without a flux
@@ -358,7 +358,7 @@ async def detect_flares(
 
     n1, n2, n3: optional detection thresholds passed to AltaiPony's find_flares (N1 and N2 in
     units of the noise, 2 to 10 and 1 to 10; N3 the number of consecutive points, 2 to 30).
-    Leave them out to use the settings that were checked against published flare catalogues:
+    Leave them out to use the settings that were checked against published flare catalogs:
     N1=3, N2=2, N3=2 at 120 s and N1=3, N2=2, N3=3 at 20 s. At 20 s a maximum window
     (max_window=60) is set, and with a maximum window AltaiPony does not use N2, so n2 cannot
     be given at 20 s. A changed value gives a new run.
@@ -371,7 +371,7 @@ async def detect_flares(
     and quality flags for each of the 5 largest flares) and provenance.json, the full record
     with the library defaults in effect for every call and every library version. The text
     block shows the numbers rounded for reading; flares.csv holds them at full precision. Read
-    the warnings: a flare from a neighbouring star in the same aperture is not ruled out.
+    the warnings: a flare from a neighboring star in the same aperture is not ruled out.
 
     Run time: the first call for a sector searches the archive (11 to 12 s), downloads the
     light curve (2 MB at 120 s, 11.5 MB at 20 s) and detects (4 to 9 s). A finished run is
