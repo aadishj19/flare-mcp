@@ -241,6 +241,24 @@ def running(pid, start, started_mono, limit=1.0):
     }
 
 
+UPTIME_S = 30 * 86400.0
+
+
+@pytest.fixture
+def late_clock(monkeypatch):
+    """Run as if the machine had been up for 30 days.
+
+    time.monotonic() counts from boot on Linux. On a machine that booted less than N seconds ago,
+    such as a fresh CI runner, a stamp written as "N seconds ago" is negative, so the record is
+    invalid, and a stamp of 0.0 is not yet N seconds old. The patched clock is the real one plus
+    a fixed offset, so it still advances in real time, and the test and the executor read the
+    same clock. Only tests in which no other process writes a monotonic stamp use it: a worker
+    would stamp its record with the real clock. A `sleep` process stamps nothing, so it is fine.
+    """
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + UPTIME_S)
+
+
 @pytest.fixture
 def sleeper():
     """A real process in its own session that stands in for a worker."""
@@ -250,16 +268,16 @@ def sleeper():
     proc.wait()
 
 
-def test_a_live_worker_is_never_dead_however_long_it_runs(isolated_home, monkeypatch, sleeper):
+def test_a_live_worker_is_never_dead_however_long_it_runs(isolated_home, monkeypatch, late_clock, sleeper):
     monkeypatch.setattr(executor, "KILL_AFTER_S", 1e9)
     pid, start = sleeper
-    at_boot = 0.0  # as long ago as a monotonic reading allows
+    at_boot = 0.0  # as long ago as a monotonic reading allows: 30 days with late_clock
     view = executor.job_view(write_status(isolated_home, JOB_A, running(pid, start, at_boot)))
     assert view.state == "running"
     assert executor.pid_alive(pid, start)
 
 
-def test_a_live_worker_past_its_limit_is_killed_and_then_timed_out(isolated_home, sleeper):
+def test_a_live_worker_past_its_limit_is_killed_and_then_timed_out(isolated_home, late_clock, sleeper):
     pid, start = sleeper
     long_ago = time.monotonic() - 1 - executor.KILL_AFTER_S - 1
     view = executor.job_view(write_status(isolated_home, JOB_A, running(pid, start, long_ago)))
@@ -282,7 +300,7 @@ class _SleeperExecutor(executor.Executor):
         store.write_atomic(folder / "status.json", running(proc.pid, start, time.monotonic(), 100))
 
 
-def test_a_job_restarted_while_its_old_worker_is_killed_is_not_marked_timed_out(isolated_home):
+def test_a_job_restarted_while_its_old_worker_is_killed_is_not_marked_timed_out(isolated_home, late_clock):
     import threading
 
     for trial in range(15):
@@ -311,6 +329,7 @@ def test_a_job_restarted_while_its_old_worker_is_killed_is_not_marked_timed_out(
         for thread in threads:
             thread.join()
         try:
+            assert len(launcher.procs) == 2, trial  # the old worker was killed and the job restarted
             status = status_of(isolated_home, job)
             assert (status["state"], status["pid"]) == ("running", launcher.procs[-1].pid), trial
         finally:
@@ -350,7 +369,7 @@ def test_a_gone_worker_without_a_time_limit_record_is_dead(isolated_home):
     assert view.state == "dead"
 
 
-def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home):
+def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home, late_clock):
     me, start = os.getpid(), executor.process_start(os.getpid())
     assert start is not None  # Linux: /proc is there
     now = time.monotonic()
@@ -440,7 +459,7 @@ def test_a_new_worker_that_reuses_the_pid_is_not_removed_with_the_old_one(monkey
     assert executor._CHILDREN.get(NO_SUCH_PID) is new
 
 
-def test_a_job_whose_worker_never_started_ends_as_dead(isolated_home):
+def test_a_job_whose_worker_never_started_ends_as_dead(isolated_home, late_clock):
     now = time.monotonic()
     status = {"state": "starting", "submitted_at": time.time(), "submitted_mono": now, "time_limit_s": 100}
     assert executor.job_view(write_status(isolated_home, JOB_A, status)).state == "starting"
