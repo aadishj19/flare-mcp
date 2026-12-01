@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -358,6 +359,85 @@ def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home):
     # Without a start time to compare, a live pid far past the limit is not taken for the worker.
     old = now - 100 - executor.UNVERIFIED_GRACE_S - 1
     assert executor.job_view(write_status(isolated_home, JOB_C, running(me, None, old, 100))).state == "dead"
+
+
+def _in_threads(*targets):
+    """Run each target in its own thread; return the exceptions they raised."""
+    errors = []
+
+    def guarded(target):
+        try:
+            target()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=guarded, args=(target,)) for target in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return errors
+
+
+NO_SUCH_PID = 2**31 - 1  # no such process: the answer must come from the registered child
+
+
+def test_two_threads_checking_one_finished_worker_both_get_false(monkeypatch):
+    # The first poll() waits up to 1 s for a second one. Without the lock both threads take the
+    # worker before either removes it, and the second removal raised KeyError; with it the second
+    # thread finds the worker already removed.
+    both_polled = threading.Barrier(2, timeout=1)
+
+    class Finished:
+        def poll(self):
+            try:
+                both_polled.wait()
+            except threading.BrokenBarrierError:  # the other thread is held by the lock
+                pass
+            return 0
+
+    monkeypatch.setitem(executor._CHILDREN, NO_SUCH_PID, Finished())
+    answers = []
+
+    def check():
+        answers.append(executor.pid_alive(NO_SUCH_PID, None))
+
+    assert _in_threads(check, check) == []
+    assert answers == [False, False]
+    assert NO_SUCH_PID not in executor._CHILDREN
+
+
+def test_a_new_worker_that_reuses_the_pid_is_not_removed_with_the_old_one(monkeypatch):
+    # The old worker is found finished; while it is polled, a new worker with the same pid is
+    # registered, as LocalExecutor.launch does. The old worker's removal must not take the new one.
+    polling, replaced = threading.Event(), threading.Event()
+
+    class Finished:
+        def poll(self):
+            polling.set()
+            replaced.wait(1)  # without the lock the replacement lands here
+            return 0
+
+    class Running:
+        def poll(self):
+            return None
+
+    new = Running()
+    monkeypatch.setitem(executor._CHILDREN, NO_SUCH_PID, Finished())
+    answers = []
+
+    def check():
+        answers.append(executor.pid_alive(NO_SUCH_PID, None))
+
+    def register():
+        polling.wait(10)
+        with executor._CHILDREN_LOCK:
+            executor._CHILDREN[NO_SUCH_PID] = new
+        replaced.set()
+
+    assert _in_threads(check, register) == []
+    assert answers == [False]
+    assert executor._CHILDREN.get(NO_SUCH_PID) is new
 
 
 def test_a_job_whose_worker_never_started_ends_as_dead(isolated_home):

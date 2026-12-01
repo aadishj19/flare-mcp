@@ -28,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -164,8 +165,11 @@ def describe(error: dict | None, params: dict | None, job_id: str) -> str:
 # ---- process checks ----
 
 # Workers started by this process. Polling them reaps a finished worker, which would otherwise
-# stay a zombie that os.kill(pid, 0) reports as alive.
+# stay a zombie that os.kill(pid, 0) reports as alive. Every read and write of _CHILDREN holds
+# _CHILDREN_LOCK, never across anything slower than a poll(): once a worker is reaped its pid can
+# be reused by the next worker, so a lookup and the removal it leads to must not be split.
 _CHILDREN: dict[int, subprocess.Popen] = {}
+_CHILDREN_LOCK = threading.Lock()
 
 
 def _proc_stat(pid: int) -> tuple[str, int] | None:
@@ -188,10 +192,11 @@ def process_start(pid: int) -> int | None:
 
 def pid_alive(pid: int, start: int | None) -> bool:
     """True if ``pid`` is a live process that started at ``start`` (when that can be checked)."""
-    child = _CHILDREN.get(pid)
-    if child is not None and child.poll() is not None:
-        del _CHILDREN[pid]
-        return False
+    with _CHILDREN_LOCK:
+        child = _CHILDREN.get(pid)
+        if child is not None and child.poll() is not None:
+            del _CHILDREN[pid]  # still ``child``: the lock is held from the lookup to here
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -408,7 +413,9 @@ class LocalExecutor(Executor):
         self.command = list(command) if command else [sys.executable, "-P", "-m", "flare_mcp.worker"]
 
     def launch(self, task: str, folder: Path) -> None:
-        for pid in list(_CHILDREN):  # reap workers that have finished
+        with _CHILDREN_LOCK:
+            children = list(_CHILDREN)
+        for pid in children:  # reap workers that have finished
             pid_alive(pid, None)
         with open(folder / "log.txt", "ab") as log:
             proc = subprocess.Popen(
@@ -419,15 +426,20 @@ class LocalExecutor(Executor):
                 start_new_session=True,  # own session: closing the client does not kill the job
                 close_fds=True,
             )
-        _CHILDREN[proc.pid] = proc
+        with _CHILDREN_LOCK:
+            _CHILDREN[proc.pid] = proc
         try:
             write_atomic(folder / "launch.json", {"pid": proc.pid, "proc_start": process_start(proc.pid)})
         except BaseException:
             # Without its launch record the job would look dead and be started a second time
             # while this worker runs on, so this worker is stopped and reaped first.
             _signal_kill(proc.pid)
-            proc.wait()
-            _CHILDREN.pop(proc.pid, None)
+            proc.wait()  # not under the lock: it waits on a process
+            with _CHILDREN_LOCK:
+                # Only this worker's entry: another thread may have reaped and removed it, and its
+                # pid may already belong to a newer worker.
+                if _CHILDREN.get(proc.pid) is proc:
+                    del _CHILDREN[proc.pid]
             raise
 
 
