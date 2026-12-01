@@ -3,8 +3,8 @@
 Run as ``python fake_archive_worker.py <seconds> <task> <job folder>``: the search waits
 <seconds> first, so a test can make a job outlive the inline wait. Sector 99 has no light curve;
 sector 7 has twelve flares at 120 s; sector 8 has seventy-five flares and many short spikes at
-20 s; sector 9 has no flares. Every detection run is counted in detections.txt in
-FLARE_MCP_HOME.
+20 s; sector 9 has no flares; sector 10 has one flare with a 60 s oscillation. Every detection run
+is counted in detections.txt in FLARE_MCP_HOME.
 """
 
 import os
@@ -19,7 +19,7 @@ from flare_mcp import worker
 from flare_mcp.detectors import altaipony
 from flare_mcp.tasks import flares
 
-DELAY_S = float(sys.argv.pop(1))
+DELAY_S = 0.0  # set from the arguments below, when run as the worker
 DAYS = {120: 4.0, 20: 1.5}
 PEAKS = {120: ((1500.7, 40.0), (1501.6, 25.0), (1502.9, 60.0)), 20: ((1500.35, 40.0), (1500.9, 30.0))}
 MANY = tuple((1500.3 + 0.3 * k, 20.0 + 5 * k) for k in range(12))
@@ -57,6 +57,8 @@ def download(rows, folder):
         spec = {"days": 4.0, "flares": BUSY, "spikes": SPIKES}
     if sector == 9:
         spec["flares"] = ()
+    if sector == 10:  # one flare with a 60 s oscillation, for test_qpp
+        spec = {"days": 1.0, "flares": ((1500.4, 40.0),), "oscillation": (60.0, 0.15)}
     return synthetic.write_spoc_file(folder / name, tic=tic, sector=sector, cadence=cadence, **spec)
 
 
@@ -66,7 +68,27 @@ def counted_detect(path, parameters, real=altaipony.detect):
     return real(path, parameters)
 
 
-flares._search = search
-flares._download = download
-altaipony.detect = counted_detect
-sys.exit(worker.main())
+# With FIT_STARTED set to a folder, every AFINO fit first writes a file named after its process id
+# there, so a test can tell that a fit is under way. This runs at import, outside the guard below,
+# because test_qpp's fit processes import this module again (see the guard) and that is where the
+# fits run.
+FIT_STARTED = os.environ.get("FAKE_WORKER_FIT_STARTED")
+if FIT_STARTED:
+    from flare_mcp.detectors import afino
+
+    def marked_fit(*args, real=afino.fit, **kwargs):
+        (Path(FIT_STARTED) / str(os.getpid())).touch()
+        return real(*args, **kwargs)
+
+    afino.fit = marked_fit
+
+
+# Guarded: test_qpp's fit processes come from a fork server, which imports the main module of the
+# worker again (as every multiprocessing start method but fork does). Only the worker itself
+# reads the arguments and fakes the archive.
+if __name__ == "__main__":
+    DELAY_S = float(sys.argv.pop(1))
+    flares._search = search
+    flares._download = download
+    altaipony.detect = counted_detect
+    sys.exit(worker.main())

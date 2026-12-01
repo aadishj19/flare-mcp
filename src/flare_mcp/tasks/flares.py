@@ -137,6 +137,27 @@ def is_current(result: dict, home: Path) -> bool:
         return False
 
 
+def made_with_installed_libraries(result: dict, rid: str) -> bool:
+    """True if ``rid`` is the run id that the run's own request gives under the libraries and
+    flare-mcp version installed now: the check checked_params applies to a detect_flares job,
+    so a run get_job would treat as out of date is out of date here too."""
+    prov = result["provenance"]
+    request = {
+        "mission": prov["mission"],
+        "tic_id": prov["tic_id"],
+        "sector": prov["sector"],
+        "cadence": prov["cadence_s"],
+        "parameters": prov["parameters"],
+        "target_name": None,  # not part of the run id
+        "run_id": rid,
+    }
+    try:
+        checked_params(request)
+    except TaskError:
+        return False
+    return True
+
+
 def _read_run(home: Path, rid: str) -> dict | None:
     result = store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"])
     if valid_result(result, rid) and is_current(result, home):

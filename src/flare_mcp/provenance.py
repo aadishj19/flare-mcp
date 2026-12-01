@@ -157,6 +157,36 @@ def job_id(
     )
 
 
+def qpp_run_id(
+    *,
+    detection_run_id: str,
+    flare: int,
+    tstart: float,
+    tstop: float,
+    data_checksum: str,
+    procedure: dict,
+    seeds: list,
+    libraries: dict | None = None,
+    project_version: str = __version__,
+) -> str:
+    """Id of one test_qpp result: the detection run, the flare and the times used for it, the
+    data file, every procedure setting, the seeds, and the library and project versions."""
+    return _digest(
+        {
+            "kind": "qpp",
+            "detection_run_id": detection_run_id,
+            "flare": flare,
+            "tstart": tstart,
+            "tstop": tstop,
+            "data_checksum": data_checksum,
+            "procedure": _require_dict(procedure, "procedure"),
+            "seeds": seeds,
+            "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
+            "flare_mcp": project_version,
+        }
+    )
+
+
 def home_relative(path: Path, home: Path) -> str:
     """Path as stored in provenance: relative to FLARE_MCP_HOME, so it holds no username."""
     return Path(path).resolve().relative_to(Path(home).resolve()).as_posix()

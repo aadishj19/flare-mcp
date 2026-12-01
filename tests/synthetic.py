@@ -34,16 +34,23 @@ def write_spoc_file(
     spikes: dict | None = None,
     quality: dict | None = None,
     seed: int = 1,
+    oscillation: tuple | None = None,
 ):
     """Write a light curve with a slow modulation, white noise and the given flares
     ((peak time in BTJD, amplitude in e-/s), each with an instant rise and an exponential
-    decay). ``spikes`` adds a value to single cadences by index, ``quality`` sets QUALITY bits."""
+    decay). ``spikes`` adds a value to single cadences by index, ``quality`` sets QUALITY bits.
+    ``oscillation`` = (period in s, fraction of the flare amplitude) adds a sinusoid that starts
+    at each flare's peak and decays with it."""
     rng = np.random.default_rng(seed)
     t = times(cadence, days)
     flux = LEVEL * (1 + 0.01 * np.sin(2 * np.pi * (t - START_BTJD) / 1.3)) + rng.normal(0, NOISE, t.size)
     for peak, amplitude in flares:
         after = t >= peak
-        flux[after] += amplitude * np.exp(-(t[after] - peak) / DECAY_DAYS)
+        decay = np.exp(-(t[after] - peak) / DECAY_DAYS)
+        flux[after] += amplitude * decay
+        if oscillation is not None:
+            period_s, fraction = oscillation
+            flux[after] += fraction * amplitude * decay * np.sin(2 * np.pi * (t[after] - peak) * 86400 / period_s)
     for index, value in (spikes or {}).items():
         flux[index] += value
     flags = np.zeros(t.size, dtype=np.int32)
