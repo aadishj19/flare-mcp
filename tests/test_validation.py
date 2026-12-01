@@ -1,0 +1,162 @@
+import pytest
+
+from flare_mcp import validation as v
+from flare_mcp.validation import InvalidInput
+
+NBSP = chr(0xA0)  # no-break space
+EN_DASH = chr(0x2013)
+CURLY_APOSTROPHE = chr(0x2019)
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("TIC 441420236", 441420236),
+        ("tic441420236", 441420236),
+        ("  TIC   441420236 ", 441420236),
+        ("TIC 10005000540", 10005000540),  # 11 digits, a real TIC 8 id (NGC 104 at MAST)
+        ("AU Mic", "AU Mic"),
+        ("  AU   Mic ", "AU Mic"),
+        # Python counts a no-break space as whitespace, so it is collapsed like any other.
+        ("AU" + NBSP + "Mic", "AU Mic"),
+        ("BD+20 1790", "BD+20 1790"),
+        ("TOI-700", "TOI-700"),
+        ("Gl 65.A", "Gl 65.A"),
+        ("Barnard's Star", "Barnard's Star"),
+    ],
+)
+def test_target_accepted(given, expected):
+    assert v.validate_target(given) == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "TIC 0",
+        "TIC 123456789012",
+        "../etc/passwd",
+        "AU Mic; rm -rf ~",
+        "star/name",
+        "$(whoami)",
+        "a" * 41,
+        "+-.",
+        "AU Mic" + EN_DASH + "b",
+        "Barnard" + CURLY_APOSTROPHE + "s Star",
+        'Barnard"s Star',
+        "V* AU Mic",
+        123,
+        None,
+        True,
+    ],
+)
+def test_target_rejected(bad):
+    with pytest.raises(InvalidInput):
+        v.validate_target(bad)
+
+
+@pytest.mark.parametrize("huge", ["TIC " + "1" * 200000, "A" * 200000, " " * 101 + "AU Mic"])
+def test_long_input_is_refused_before_any_pattern_and_not_echoed(huge):
+    with pytest.raises(InvalidInput) as caught:
+        v.validate_target(huge)
+    assert "longer than 100 characters" in str(caught.value)
+    assert len(str(caught.value)) < 100
+
+
+def test_error_messages_echo_at_most_60_characters_of_input():
+    for call, value in [
+        (v.validate_target, "x/" * 45),
+        (v.validate_target, "TIC " + "9" * 90),
+        (v.validate_run_id, "a" * 5000),
+        (v.validate_sector, 10**5000),
+        (v.validate_mission, "K" * 5000),
+    ]:
+        with pytest.raises(InvalidInput) as caught:
+            call(value)
+        assert len(str(caught.value)) < 200
+    assert len(v.short_repr("z" * 1000)) == v.ECHO_LENGTH
+
+
+@pytest.mark.parametrize(
+    "near_miss",
+    ["TIC-441420236", "TIC 441420236.", "TIC +5", "TIC 5.0", "TIC", "TICTIC 5", "tic 5 b", "Tic Toc"],
+)
+def test_near_miss_tic_ids_are_refused_not_sent_as_names(near_miss):
+    with pytest.raises(InvalidInput, match="Write it as 'TIC 441420236'"):
+        v.validate_target(near_miss)
+
+
+def test_dotless_i_does_not_make_a_tic_id():
+    # Without re.ASCII, IGNORECASE lets the dotless i (U+0131) match "I".
+    with pytest.raises(InvalidInput):
+        v.validate_target("T" + chr(0x131) + "C 5")
+
+
+def test_short_repr_survives_any_repr_failure():
+    deep: list = []
+    for _ in range(100000):
+        deep = [deep]
+    assert v.short_repr(deep) == "a list that cannot be shown"
+
+    class Broken:
+        def __repr__(self):
+            raise KeyError("boom")
+
+    assert v.short_repr(Broken()) == "a Broken that cannot be shown"
+    with pytest.raises(InvalidInput, match="cannot be shown"):
+        v.validate_mission(deep)
+
+
+def test_rejection_message_lists_the_apostrophe():
+    with pytest.raises(InvalidInput, match="letters, digits, spaces and \\+ - \\. '"):
+        v.validate_target("V* AU Mic")
+
+
+def test_sector():
+    assert v.validate_sector(27) == 27
+    for bad in (0, -1, 1000, True, False, 27.0, "27", None):
+        with pytest.raises(InvalidInput):
+            v.validate_sector(bad)
+
+
+def test_cadence():
+    assert v.validate_cadence(20) == 20
+    assert v.validate_cadence(120) == 120
+    for bad in (60, 200, 1800, 0, True, 20.0, "20"):
+        with pytest.raises(InvalidInput):
+            v.validate_cadence(bad)
+
+
+def test_mission_and_method():
+    assert v.validate_mission("TESS") == "TESS"
+    assert v.validate_method("altaipony") == "altaipony"
+    for bad in ("Kepler", "K2", "tess", "", None):
+        with pytest.raises(InvalidInput):
+            v.validate_mission(bad)
+    for bad in ("stella", "AltaiPony", "", None):
+        with pytest.raises(InvalidInput):
+            v.validate_method(bad)
+
+
+@pytest.mark.parametrize("check", [v.validate_run_id, v.validate_job_id])
+def test_ids(check):
+    good = "0123456789abcdef"
+    assert check(good) == good
+    for bad in (
+        "../0123456789abc",
+        "0123456789abcde/",
+        "/tmp/0123456789a",
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdef\n",
+        " 0123456789abcdef",
+        "..",
+        "",
+        0x0123456789ABCDEF,
+        None,
+        True,
+    ):
+        with pytest.raises(InvalidInput):
+            check(bad)
