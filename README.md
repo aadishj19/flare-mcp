@@ -4,13 +4,13 @@ flare-mcp is an MCP server being built so that you can study stellar flares and
 quasi-periodic pulsations (QPPs) in TESS light curves by asking an AI assistant, without
 writing the analysis pipeline yourself and without the assistant making up the numbers. Every
 number is computed by a published library (AltaiPony, AFINO, lightkurve), except a few that
-the server works out from a library's output and labels as its own. The first two steps are
-in place: give the assistant a star and it lists the TESS light curves that exist for it, and
-it can then search one of them for flares.
+the server works out from a library's output and labels as its own. The first three steps
+are in place: give the assistant a star and it lists the TESS light curves that exist for it,
+it can search one of them for flares, and it can test one of those flares for a QPP.
 
 Before any server code was written, the libraries were checked on real TESS data, and those
 checks are written up in [`docs/verification.md`](docs/verification.md). The tools so far are
-`find_observations`, `detect_flares` and `get_job`. The QPP test and completeness estimates are
+`find_observations`, `detect_flares`, `test_qpp` and `get_job`. Completeness estimates are
 planned but not written yet.
 
 `find_observations` takes a TIC id such as `TIC 441420236` or a star name such as `AU Mic`,
@@ -57,6 +57,37 @@ own computer and keeps going if the assistant is closed. It uses none of your AI
 it runs, so the cheap way is to ask for the result once, later, rather than have the
 assistant check again and again. Asking again for the same light curve with the same settings
 returns the stored result.
+
+`test_qpp` takes one flare of a 20-second `detect_flares` run and tests it for a stationary
+QPP with AFINO. To reach short periods, the 20-second cadence is required. At 2-minute cadence
+the shortest resolvable period is 240 seconds, while the bump model of AFINO stops near 300
+seconds, so a 2-minute run is refused. lightkurve rereads the light curve of the detection
+run with quality bitmask 175 (the default mask of lightkurve 2.0 to 2.5), and the raw PDCSAP
+flux goes to AFINO without detrending. AFINO then fits its three models to the power spectrum
+of each window: a power law, a power law with a Gaussian bump and a broken power law.
+
+The procedure around the fits is not part of AFINO, and every result declares it. The four
+windows follow Joshi et al. (2025): the flare itself, and the same window with its end
+extended by one, two and three times half the flare duration. The start and stop of the flare
+are the ones AltaiPony found, so the windows may differ from those of a study with its own
+flare catalog. One fit passes when the bump model is better than both other models by more
+than 10 in BIC, following Inglis et al. (2016), and its period lies within the range the
+window can resolve. Since AFINO starts each fit from random guesses, every window is fitted
+with five seeds by default. The window is a stationary QPP candidate when every seed passes,
+marginal when only some do and inconclusive when none does. A window with fewer than 13
+cadences, with a missing cadence or not covered by the light curve is not fitted, and it is
+reported as having insufficient data.
+
+The result gives the verdict of the flare, and the period and the width of the spectral peak
+for the shortest window with that verdict. An inconclusive flare has no period to report. The
+result also lists the BIC differences and the goodness-of-fit probability that AFINO reports
+for each fit. Inglis et al. (2016) do not classify a model whose probability is below 0.01.
+The server reports that probability and warns when it is low, but it does not apply the rule.
+The false-alarm rate of this procedure was not measured here. Hence, a candidate is not a
+confirmed QPP. Each fit runs with one thread of the linear-algebra library, so the result
+does not depend on the number of processor cores. `test_qpp` runs as a background job, and a
+repeated request returns the stored result. With five seeds, a job took about 5 seconds on 8
+worker processes for each of the two flares it was checked on.
 
 ## Installing
 
@@ -107,12 +138,12 @@ The test scripts were written with AI assistance and checked by the author.
 
 ## Libraries and data
 
-Flare detection uses AltaiPony (Ilin 2021; Ilin et al. 2021) and the QPP test will use
-AFINO (Inglis et al. 2015, 2016). The archive is searched with lightkurve (Lightkurve
-Collaboration 2018), and the light curves are also read with it. The data are TESS
-(Ricker et al. 2015) light curves from the SPOC pipeline (Jenkins et al. 2016), and stars are
-identified by their number in the TESS Input Catalog (Stassun et al. 2019). The full
-references are in `docs/verification.md`.
+Flare detection uses AltaiPony (Ilin 2021; Ilin et al. 2021) and the QPP test uses AFINO
+(Inglis et al. 2015, 2016), with the windows of Joshi et al. (2025). The archive is searched
+with lightkurve (Lightkurve Collaboration 2018), and the light curves are also read with it.
+The data are TESS (Ricker et al. 2015) light curves from the SPOC pipeline (Jenkins et al.
+2016), and stars are identified by their number in the TESS Input Catalog (Stassun et al.
+2019). The full references are in `docs/verification.md`.
 
 ## License
 
