@@ -2,14 +2,13 @@
 
 import json
 import math
-import os
-import tempfile
 from datetime import datetime, timedelta, timezone
 from importlib import metadata
 from pathlib import Path
 
 from flare_mcp import __version__
 from flare_mcp.config import load_config
+from flare_mcp.store import set_matplotlib_dir, write_atomic
 from flare_mcp.validation import CADENCES_S, MAX_SECTOR, validate_target
 
 MISSION = "TESS"
@@ -33,23 +32,6 @@ class ArchiveError(RuntimeError):
     """MAST could not be reached or gave an answer that could not be read."""
 
 
-def _set_matplotlib_dir() -> None:
-    """Keep matplotlib's config and font cache inside FLARE_MCP_HOME, unless the user chose a folder.
-
-    lightkurve and astroquery import matplotlib, which otherwise writes under ~/.config and
-    ~/.cache. Must run before their first import. If the folder cannot be made, matplotlib
-    is left to its own default.
-    """
-    if os.environ.get("MPLCONFIGDIR"):  # matplotlib also treats an empty value as unset
-        return
-    folder = load_config().home / "matplotlib"
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return
-    os.environ["MPLCONFIGDIR"] = str(folder)
-
-
 def resolve_tic(name: str) -> int:
     """Resolve a star name to one TIC id with the MAST TIC catalogue.
 
@@ -57,7 +39,7 @@ def resolve_tic(name: str) -> int:
     (ignoring rows the catalogue marks as duplicates, artefacts or splits) lies within
     MATCH_RADIUS_ARCSEC of it. Anything else is refused rather than guessed.
     """
-    _set_matplotlib_dir()
+    set_matplotlib_dir()
     from astroquery.exceptions import RemoteServiceError, ResolverError
     from astroquery.exceptions import TimeoutError as QueryTimeout
     from astroquery.mast import Catalogs
@@ -93,6 +75,15 @@ def resolve_tic(name: str) -> int:
     return ids[0]
 
 
+def position_match_warning(name: str, tic_id: int) -> str:
+    return (
+        f"{name!r} was matched by position only. MAST turned the name into sky coordinates, "
+        f"and TIC {tic_id} is the only catalogue star within {MATCH_RADIUS_ARCSEC:g} arcsec of them. "
+        "For a cluster or a multiple system this can be one arbitrary member, so give the TIC id "
+        "directly for those."
+    )
+
+
 def _number(value: object) -> float | None:
     """A finite number from a table cell, or None for a masked or non-numeric cell."""
     import numpy as np
@@ -115,7 +106,7 @@ def search_mast(tic_id: int) -> list[dict]:
     """All TESS light-curve products lightkurve finds for ``TIC <tic_id>``, as plain rows with
     their ``target_name``. Not yet checked: sector, cadence or year is None where the archive
     gave no usable number."""
-    _set_matplotlib_dir()
+    set_matplotlib_dir()
     import lightkurve as lk
 
     # lightkurve memoises search_lightcurve for the life of the process, so a repeated search
@@ -211,19 +202,6 @@ def _read_cache(path: Path, tic_id: int, max_age: timedelta, now: datetime) -> d
     return cached if usable else None
 
 
-def _write_atomic(path: Path, data: dict) -> None:
-    """Write JSON to a temporary file and rename it into place, so no partial file is ever seen."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle, indent=1)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
 def find_observations(target: str) -> dict:
     """List the TESS light curves of one star and mark which ones version 1 can analyse."""
     config = load_config()
@@ -235,12 +213,7 @@ def find_observations(target: str) -> dict:
     else:
         cleaned_target = parsed
         tic_id = resolve_tic(parsed)
-        warnings.append(
-            f"{parsed!r} was matched by position only. MAST turned the name into sky coordinates, "
-            f"and TIC {tic_id} is the only catalogue star within {MATCH_RADIUS_ARCSEC:g} arcsec of them. "
-            "For a cluster or a multiple system this can be one arbitrary member, so give the TIC id "
-            "directly for those."
-        )
+        warnings.append(position_match_warning(parsed, tic_id))
 
     now = datetime.now(timezone.utc)
     cache_file = _cache_path(config.home, tic_id)
@@ -265,7 +238,7 @@ def find_observations(target: str) -> dict:
         # not trusted for days: it is not cached.
         if config.search_cache_days > 0 and rows:
             try:
-                _write_atomic(cache_file, cached)
+                write_atomic(cache_file, cached)
             except OSError:
                 warnings.append(
                     "The search could not be saved in the local cache, so the next call will search MAST again."
