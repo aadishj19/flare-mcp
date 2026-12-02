@@ -741,6 +741,7 @@ def test_a_damaged_result_is_never_served(templates, isolated_home):
     for change in (
         lambda r: r.update(verdict="detected"),
         lambda r: r.update(period_s=float("nan")),
+        lambda r: r.update(period_s=10**400),  # JSON holds it; math.isfinite raises OverflowError on it
         lambda r: r["windows"].pop(),
         lambda r: r["declaration"].update(windows="made up"),
         lambda r: r.update(caveat=""),

@@ -182,8 +182,8 @@ def test_every_placed_peak_keeps_every_rule():
             assert p._rejection(peak, bounds, 120, peaks[:i] + peaks[i + 1:]) is None
 
 
-def test_an_unplaceable_slot_is_kept_and_every_later_slot_is_still_drawn(monkeypatch):
-    t = 1500.0 + np.arange(int(3 * DAY / 120)) * CAD  # three days: room for at most four peaks a day apart
+def _count_peak_draws(monkeypatch):
+    """The list that gets one entry per scalar draw (a peak time) of draw_round."""
     scalar_draws = []
     real = np.random.default_rng
 
@@ -197,6 +197,33 @@ def test_an_unplaceable_slot_is_kept_and_every_later_slot_is_still_drawn(monkeyp
             return self.rng.uniform(low, high, size)
 
     monkeypatch.setattr(np.random, "default_rng", Counting)
+    return scalar_draws
+
+
+def test_a_peak_on_the_first_time_stamp_of_a_period_is_inside_it():
+    t, periods, _ = _placement_grid()
+    assert _reason(float(t[1448]), t, periods) is None
+
+
+def test_a_peak_exactly_one_cadence_from_the_nearest_time_stamp_is_accepted():
+    t = np.array([0.0, 0.01, 0.02])  # a hole of 7 cadences after the first time stamp
+    peak = 120 / DAY  # one cadence after t[0], exactly as the rule computes it
+    assert abs(peak - t[0]) == 120 / DAY and abs(peak - t[1]) > 120 / DAY
+    assert _reason(peak, t, [(0, 3)]) is None
+    assert _reason(np.nextafter(peak, 1.0), t, [(0, 3)]) == "more than one cadence from a time stamp"
+
+
+def test_a_slot_that_is_never_placed_takes_exactly_the_maximum_number_of_draws(monkeypatch):
+    scalar_draws = _count_peak_draws(monkeypatch)
+    t = 1500.0 + np.arange(100) * CAD
+    records = p.draw_round(0, 120, 1e-3, t, [], [])  # in no period: every draw is rejected
+    assert not any(r["placed"] for r in records)
+    assert len(scalar_draws) == p.FLARES_PER_ROUND * p.MAX_TRIES
+
+
+def test_an_unplaceable_slot_is_kept_and_every_later_slot_is_still_drawn(monkeypatch):
+    t = 1500.0 + np.arange(int(3 * DAY / 120)) * CAD  # three days: room for at most four peaks a day apart
+    scalar_draws = _count_peak_draws(monkeypatch)
     records = p.draw_round(0, 120, 1e-3, t, [(0, t.size)], [])
     unplaced = [r for r in records if not r["placed"]]
     assert len(records) == 10 and 1 <= len(unplaced) < 10
@@ -233,6 +260,13 @@ def test_overlapping_padded_intervals_are_counted_once():
     assert type(p.excluded_share(t, [(0.1, 0.2)])) is float
 
 
+def test_the_excluded_share_counts_both_padded_ends():
+    tstart, tstop = 1500.5, 1500.6
+    lo, hi = tstart - p.REAL_FLARE_PAD_D, tstop + p.REAL_FLARE_PAD_D  # as the rule computes them
+    t = np.array([np.nextafter(lo, 0.0), lo, tstart, tstop, hi, np.nextafter(hi, 2000.0)])
+    assert p.excluded_share(t, [(tstart, tstop)]) == 4 / 6
+
+
 # ---- scatter ----
 
 
@@ -242,6 +276,13 @@ def test_the_scatter_of_white_noise_is_its_sigma_over_the_median():
     flux[::50] = np.nan  # non-finite values are dropped
     assert p.scatter(flux) == pytest.approx(1e-4, rel=0.05)
     assert type(p.scatter(flux)) is float
+
+
+def test_the_scatter_by_hand():
+    # Differences 2, -1, 2, 87: median 2, absolute deviations about it 0, 3, 0, 85, their median 1.5.
+    # The flux has median 12 (its mean is 29.2).
+    assert p.scatter(np.array([10.0, 12.0, 11.0, 13.0, 100.0])) == pytest.approx(1.4826 * 1.5 / math.sqrt(2) / 12,
+                                                                                 rel=1e-15)
 
 
 def test_the_scatter_never_raises_on_unusable_flux():
@@ -383,20 +424,36 @@ def test_the_numbers_in_the_text_come_from_the_constants():
     assert f"up to {p.MAX_TRIES} peak times" in d20["placement"]
     assert "one nominal cadence (20 s)" in d20["placement"] and "one nominal cadence (120 s)" in d120["placement"]
     assert "tstart - 0.05 to tstop + 0.05" in d20["placement"] and "less than 1 d from a peak" in d20["placement"]
+    assert "excluded_cadence_share is the number of cleaned cadences whose time stamp lies within 0.05 d" in (
+        d20["placement"])
     assert "FWHM edges 1/3, 2, 7, 20, 60 min" in d20["table"] and "FWHM edges 2, 7, 20, 60 min" in d120["table"]
     assert "edges 1, 2.3, 5, 10, 30" in d20["table"]
     assert 'confidence_level=0.68269, interval="wilson"' in d20["table"]
     assert "peak < tstart <= peak + 20 s" in d20["late_start"]
     assert "one thread of the linear-algebra library" in d20["threads"]
     assert "1/3-60 min" in p.short(20)["draws"] and "2-60 min" in p.short(120)["draws"]
+    # The bounds as the rules apply them (the placement tests): a peak exactly 0.05 d from a detected
+    # flare is rejected, one exactly 1 d from another peak of the same round accepted.
+    for cadence in (20, 120):
+        assert "over 0.05 d from detected flares, 1 d apart in a round" in p.short(cadence)["placement"]
 
 
 def test_the_caveat_covers_its_five_points_and_stays_short():
     assert len(p.CAVEAT) <= 600
     for part in ("away from detected flares", "largest sample at 0.51 to 0.95 of ampl", "much smaller",
                  "max_sampled", "counts a detection that starts after the peak as a miss",
-                 "inflated next to a hole", "chance overlap"):
+                 "left sum", "too large or too small", "without the part of the flare outside the period",
+                 "chance overlap"):
         assert part in p.CAVEAT, part
+    assert "inflated" not in p.CAVEAT + p.declaration(20)["ed_inj"]  # a hole can also make it too small
+    # The sum leaves out both ends of a flare that runs past its period, not only the end.
+    assert "before the period's first time stamp or after its last is left out" in p.declaration(20)["ed_inj"]
+
+
+def test_a_fwhm_bin_below_a_minute_is_labeled_in_seconds():
+    assert [p.fwhm_label(lo, hi) for lo, hi in zip(p.FWHM_EDGES_MIN[20], p.FWHM_EDGES_MIN[20][1:])] == [
+        "FWHM 20 s-2 min", "FWHM 2-7 min", "FWHM 7-20 min", "FWHM 20-60 min"]
+    assert p.fwhm_label(0.3333, 2.0) == "FWHM 20 s-2 min"  # the edge as a reply rounds it
 
 
 def test_the_module_says_where_the_full_text_and_the_short_lines_go():

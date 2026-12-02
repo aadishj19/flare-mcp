@@ -349,7 +349,8 @@ def valid_result(result: object, qrid: str) -> bool:
             and type(prov.get("flare")) is int
         )
         return bool(ok) and bool(json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8"))
-    except (ValueError, TypeError, RecursionError, KeyError, AttributeError):
+    # OverflowError: math.isfinite of an integer too large for a float, which JSON can hold.
+    except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError):
         return False
 
 

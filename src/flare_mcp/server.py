@@ -709,7 +709,8 @@ async def test_qpp(run_id: _TEXT, flare: _INT, seeds: _OPTIONAL_INT = None) -> C
     if view is not None and view.state in executor.LIVE:
         return _waiting(job, view, [], qpp.TASK, prepared["params"])
     if view is not None and view.state == "done":
-        return _gone(job, [], qpp.TASK)
+        problem = await anyio.to_thread.run_sync(qpp.params_problem, config.home, job)
+        return _gone(job, [], qpp.TASK, problem)
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], qpp.TASK)[0])
 
 
@@ -723,6 +724,18 @@ _BOUNDS = {
 
 def _significant(value: float | None) -> float | None:
     return None if value is None else float(f"{value:.4g}")
+
+
+# The most characters of a library version, commit or flare-mcp version a completeness reply shows,
+# to keep it under 6000 characters. A local build's version can be longer: it is cut to this length,
+# ending in "...", and provenance.json holds it in full.
+_VERSION_SHOWN_MAX = 64
+
+
+def _shown_version(value: object) -> object:
+    if isinstance(value, str) and len(value) > _VERSION_SHOWN_MAX:
+        return value[: _VERSION_SHOWN_MAX - 3] + "..."
+    return value
 
 
 def _recovery_table(cells: list[dict]) -> dict:
@@ -747,11 +760,14 @@ def _recovery_table(cells: list[dict]) -> dict:
 def _completeness_compact(result: dict, job_id: str | None) -> dict:
     """The completeness reply: the stored result without the full declaration and the long
     provenance, which stay in result.json and provenance.json. Per-flare rows are only in
-    injections.csv. To keep the reply under 6000 characters, it lists only the calls that were
-    given arguments; provenance.json lists every call."""
+    injections.csv. To keep the reply under 6000 characters, it lists only the detection's calls
+    that were given arguments (a detection step records cadences_out, an injection step does not):
+    the injection calls' arguments are settings of the procedure, which its lines state.
+    provenance.json lists every call; the files give its path, so there is no full_record."""
     prov = result["provenance"]
     libraries = prov["libraries"]
-    calls = [f"{s['call']}({_arguments(s['arguments'])})" for s in prov["steps"] if s["arguments"]]
+    calls = [f"{s['call']}({_arguments(s['arguments'])})" for s in prov["steps"]
+             if s["arguments"] and "cadences_out" in s]
     return {
         "summary": result["summary"],
         "counts": result["counts"],
@@ -777,11 +793,10 @@ def _completeness_compact(result: dict, job_id: str | None) -> dict:
             "rounds": prov["rounds"],
             "base_seed": prov["parameters"]["procedure"]["base_seed"],
             "calls": calls,
-            "altaipony_commit": libraries.get("altaipony", {}).get("commit"),
-            "lightkurve_version": libraries.get("lightkurve", {}).get("version"),
-            "astropy_version": libraries.get("astropy", {}).get("version"),
-            "flare_mcp_version": prov["flare_mcp_version"],
-            "full_record": f"runs/{prov['run_id']}/provenance.json",
+            "altaipony_commit": _shown_version(libraries.get("altaipony", {}).get("commit")),
+            "lightkurve_version": _shown_version(libraries.get("lightkurve", {}).get("version")),
+            "astropy_version": _shown_version(libraries.get("astropy", {}).get("version")),
+            "flare_mcp_version": _shown_version(prov["flare_mcp_version"]),
         },
         "job_id": job_id,
         "state": "done",
@@ -789,25 +804,26 @@ def _completeness_compact(result: dict, job_id: str | None) -> dict:
 
 
 def _completeness_text(reply: dict) -> str:
-    """The compact reply as short text, one line per FWHM bin. Fractions are rounded for reading;
-    recovery.csv has them at full precision with their intervals."""
+    """The compact reply as short text, one line per FWHM bin. Fractions are computed from the counts
+    and rounded for reading; recovery.csv has them at full precision with their intervals."""
     lines = [reply["summary"]]
     table = reply["table"]
     cells = [dict(zip(table["columns"], values)) for values in table["rows"]]
-    fwhm = [f"FWHM {lo:.3g}-{hi:.3g} min" for lo, hi in table["fwhm_bins_min"]]
+    fwhm = [completeness_procedure.fwhm_label(lo, hi) for lo, hi in table["fwhm_bins_min"]]
     amplitudes = ", ".join(f"{lo:g}-{hi:g}" for lo, hi in table["ampl_over_scatter_bins"])
     lines.append(f"Fraction recovered (recovered/injected) in the amplitude/scatter bins {amplitudes}:")
     for i, name in enumerate(fwhm):
         shown = [
-            f"{c['fraction']:.2f} ({c['recovered']}/{c['injected']})" if c["injected"] else "- (0/0)"
+            f"{c['recovered'] / c['injected']:.2f} ({c['recovered']}/{c['injected']})" if c["injected"] else "- (0/0)"
             for c in cells
             if c["fwhm_bin"] == i
         ]
         lines.append(f"{name}: {', '.join(shown)}")
-    level = reply["flux_level"]
+    level, pad = reply["flux_level"], completeness_procedure.REAL_FLARE_PAD_D
     lines.append(
-        f"Scatter {reply['scatter']:.4g} of the flux, flux level {level['value']:.6g} {level['unit']}, "
-        f"{reply['excluded_cadence_share']:.1%} of the cadences near a detected flare and given no synthetic flare."
+        f"Scatter {reply['scatter']:.4g} of the flux, flux level {level['value']:.6g} {level['unit']}. "
+        f"{reply['excluded_cadence_share']:.1%} of the cleaned cadences lie within {pad:g} d of a detected flare "
+        f"(from tstart - {pad:g} d to tstop + {pad:g} d), where no synthetic peak is placed."
     )
     late = [
         f"{name}: {', '.join(str(c['detection_starts_after_peak']) for c in cells if c['fwhm_bin'] == i)}"
@@ -836,10 +852,11 @@ def _completeness_text(reply: dict) -> str:
     )
     files = reply["files"]
     lines.append(f"Files in {files['folder']} of the flare-mcp data folder: {', '.join(files['names'])}.")
+    figures = "; the publishable figures are the PDF and PNG files" if any(
+        name.endswith(".pdf") for name in files["names"]) else ""
     lines.append(
         "injections.csv has every synthetic flare and recovery.csv the table at full precision with the interval "
-        f"of each fraction; the publishable figures are the PDF and PNG files. The full record, with every call, "
-        f"is in {prov['full_record']}."
+        f"of each fraction{figures}. The full record, with every call, is in {files['folder']}provenance.json."
     )
     return "\n".join(lines)
 
@@ -867,8 +884,9 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     run_id: the run id a detect_flares call returned, at 20 s or 120 s cadence. The run must be
     current: one made with other library versions, or whose light-curve file has changed, is
     refused, so call detect_flares again. rounds: optional, how many rounds (48 by default, at
-    most 100 unless configured otherwise). Each round adds 10 synthetic flares to one copy of the
-    light curve and runs the detection on that copy.
+    most 100 unless configured otherwise). Each round adds up to 10 synthetic flares to one copy of
+    the light curve and runs the detection on that copy; a short light curve can take fewer, and a
+    round in which none could be placed runs no detection.
 
     Which library does what: lightkurve reads the same data file the detection run used, with
     quality bitmask 17087, and drops cadences without flux or without a flux uncertainty, as
@@ -880,7 +898,8 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     duration of each synthetic flare, and match_flares decides which ones were recovered. astropy's
     binom_conf_interval gives the Wilson interval of each fraction (confidence level 0.68269,
     about one standard deviation). Before any flare is added, the detection runs once without
-    injections and must give the run's own flare table, or the job fails.
+    injections, and its flare start and stop times must be those of the run's flare table, in the
+    same order, or the job fails.
 
     flare-mcp's own steps are declared in every result: the scatter (1.4826 times the median
     absolute deviation of the first differences of the detrended flux, divided by sqrt(2) and by
@@ -895,32 +914,36 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     does not change the fractions. Each pass of detrending and search runs with one thread of the
     linear-algebra library.
 
-    Caveats: recovery is measured away from detected flares; the reply gives the share of
-    cadences excluded. A synthetic flare is one template sampled at the time stamps: a flare about
-    one cadence long has its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and
-    much less beside a hole in the data (max_sampled in injections.csv). The injected equivalent
-    duration is AltaiPony's sum over the samples and is too large next to a hole in the data. A
-    recovery at the smallest amplitudes can be a chance overlap.
+    Caveats: recovery is measured away from detected flares; the reply gives the share of the
+    cleaned cadences within 0.05 d of a detected flare, where no synthetic peak is placed. A
+    synthetic flare is one template sampled at the time stamps: a flare about one cadence long has
+    its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and it can be much less
+    beside a hole in the data (max_sampled in injections.csv). The injected equivalent duration is
+    AltaiPony's left sum over the samples of the continuous period that holds the peak: the sum
+    covers only the time stamps of that period, so the part of a flare before the period's first
+    time stamp or after its last is left out, and next to a hole in the data it can be too large or
+    too small. A recovery at the smallest amplitudes can be a chance overlap.
 
     The reply is kept short: a summary, the counts (requested, placed, unplaced, scored,
     recovered, failed rounds), the scatter, the flux level, the excluded share, the table (the
     bounds of each bin once, then one row per FWHM bin and amplitude bin with the indexes of its
     two bins, its counts, and the fraction, its interval and the median injected equivalent
     duration rounded to 4 significant digits), one line per step, the caveat, warnings, a
-    compact provenance (data file and checksum, the library calls that were given arguments, the
-    library versions, the run ids) and the paths of the files, relative to the flare-mcp data
-    folder: injections.csv (every synthetic flare, placed or not, with what the detection found
-    for it), recovery.csv (the table at full precision), the recovery plot and provenance.json
-    (the full record, with every call and every step in full). A cell with fewer than 10 scored
-    flares gets a warning.
+    compact provenance (data file and checksum, the detection's library calls that were given
+    arguments, the library versions, the run ids) and the paths of the files, relative to the
+    flare-mcp data folder: injections.csv (every synthetic flare, placed or not, with what the
+    detection found for it), recovery.csv (the table at full precision), the recovery plot and
+    provenance.json (the full record, with every call and every step in full). When some flares
+    were scored, a warning names the cells with fewer than 10 scored flares; when none was scored,
+    a warning says that every cell is empty.
 
-    Always a background job: one pass of detrending and search per round, several at a time,
-    about 6 s for each batch at 120 s and 17 s at 20 s, plus the run without injections and the
-    plot (a rough estimate); the reply gives the job id and the expected run time. The job runs by
-    itself on this machine and keeps running if the client is closed. Do not call get_job in a
-    loop: check once after the expected run time, or let the user come back to it later. A
-    repeated call returns a stored result at once, also one in which some rounds failed (its
-    warnings say so).
+    Always a background job: at most one pass of detrending and search per round (a round with no
+    placed flare runs none), several at a time, about 6 s for each batch at 120 s and 17 s at 20 s,
+    plus the run without injections and the plot (a rough estimate); the reply gives the job id and
+    the expected run time. The job runs by itself on this machine and keeps running if the client is
+    closed. Do not call get_job in a loop: check once after the expected run time, or let the user
+    come back to it later. A repeated call returns a stored result at once, also one in which some
+    rounds failed (its warnings say so).
     """
     try:
         config = load_config()
@@ -937,7 +960,8 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     if view is not None and view.state in executor.LIVE:
         return _waiting(job, view, [], completeness.TASK, prepared["params"])
     if view is not None and view.state == "done":
-        return _gone(job, [], completeness.TASK)
+        problem = await anyio.to_thread.run_sync(completeness.params_problem, config.home, job)
+        return _gone(job, [], completeness.TASK, problem)
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], completeness.TASK)[0])
 
 

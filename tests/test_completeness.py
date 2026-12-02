@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import time
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -21,7 +22,7 @@ from astropy.table import Table
 
 import synthetic
 from flare_mcp import completeness_procedure as procedure
-from flare_mcp import executor, store
+from flare_mcp import executor, provenance, store
 from flare_mcp.detectors import altaipony
 from flare_mcp.executor import TaskError
 from flare_mcp.tasks import completeness, flares
@@ -49,7 +50,12 @@ def _quality():
     return {i: IMPULSIVE_OUTLIER for part in (BREAK, HOLE, *GAPS) for i in part}
 
 
-def _archive(mp):
+def _archive(mp, days=DAYS, flares_in=FLARES, quality=None, spikes=None):
+    """The fake archive: by default the module's light curve, otherwise one of ``days`` with the
+    flares ``flares_in`` and no gaps."""
+    if (days, flares_in) == (DAYS, FLARES):
+        quality, spikes = _quality(), {NAN_AT: np.nan}
+
     def search(tic_id, sector):
         name = synthetic.product_name(TIC, sector, CADENCE)
         return Table(rows=[{"author": "SPOC", "exptime": float(CADENCE), "sequence_number": sector,
@@ -58,8 +64,8 @@ def _archive(mp):
     def download(rows, folder):
         name = str(rows[0]["productFilename"])
         return synthetic.write_spoc_file(folder / name, tic=TIC, sector=int(rows[0]["sequence_number"]),
-                                         cadence=CADENCE, days=DAYS, flares=FLARES, quality=_quality(),
-                                         spikes={NAN_AT: np.nan})
+                                         cadence=CADENCE, days=days, flares=flares_in, quality=quality,
+                                         spikes=spikes)
 
     mp.setattr(flares, "_search", search)
     mp.setattr(flares, "_download", download)
@@ -102,6 +108,7 @@ def light_curve(templates):
         "time": np.asarray(flc.time.value, dtype=float),
         "periods": [(int(lo), int(hi)) for lo, hi in baseline.cont_windows],
         "detections": [(r["tstart"], r["tstop"]) for r in altaipony.flare_table(baseline)[1]],
+        "detrended": baseline.detrended_flux,
         "parameters": params["parameters"],
         "level": templates["result"]["flux_level"],
         "scatter": templates["result"]["scatter"],
@@ -233,6 +240,42 @@ def test_the_injected_flux_is_the_float64_sum_in_the_dtype_read_and_reaches_detr
         assert len(seen) == 1 and seen[0].dtype.str == ">f4" and seen[0].tobytes() == expected.tobytes()
 
 
+def test_the_sum_is_rounded_once_to_the_dtype_read(light_curve):
+    """At a sample where adding in float32 rounds twice (the flux added rounded to float32, then the
+    sum), the injected flux is the float64 sum rounded once."""
+    from altaipony.fakeflares import flare_model
+
+    flc, t = light_curve["flc"], light_curve["time"]
+    i, fwhm_d, ampl = 200, 10 / 1440, 0.01
+    raw = np.float32(getattr(flc.flux, "unmasked", flc.flux).value[i])
+    half = float(np.spacing(raw)) / 2
+    # Just above or below half a float32 step, by less than float32 resolves at that size and more than
+    # float64 resolves at the flux (4 of its steps), so that float32(raw + x) and float32(raw) +
+    # float32(x) (a tie, rounded to the even neighbor) differ.
+    odd = int(np.array([raw], dtype="<f4").view("<i4")[0]) & 1
+    x = half - half * 2**-26 if odd else half + half * 2**-26
+    template = flare_model("mendoza2022", t, float(t[i]), fwhm_d, ampl)
+    level = x / template[i]
+    once = np.float32(float(raw) + template[i] * level)
+    twice = raw + np.float32(template[i] * level)
+    assert once != twice
+    injected, _ = altaipony.inject(flc, [{"slot": 0, "peak_time": float(t[i]), "fwhm_d": fwhm_d, "ampl": ampl}],
+                                   level, [(0, len(t))])
+    assert getattr(injected.flux, "unmasked", injected.flux).value[i] == once
+
+
+def test_the_flux_level_is_altaiponys_clipped_median(light_curve, tmp_path):
+    from altaipony.utils import clipped_stats
+
+    # A few strong outliers, all high: the plain median moves with them, the clipped one does not.
+    path = synthetic.write_spoc_file(tmp_path / synthetic.product_name(TIC, SECTOR, CADENCE), tic=TIC, sector=SECTOR,
+                                     cadence=CADENCE, days=2.0, spikes={i: 5000.0 for i in range(100, 400, 10)})
+    flc, _ = altaipony.prepare(path, light_curve["parameters"])
+    raw = np.asarray(flc.flux.value, dtype=float)
+    assert np.nanmedian(raw) != clipped_stats(raw)[0]
+    assert altaipony.flux_level(flc) == float(clipped_stats(raw)[0])
+
+
 def _left_sum(t, template):
     # AltaiPony's sum, written out: each value times the time to the next stamp, in seconds, with
     # the days turned into seconds in the same order of operations, so the sums agree exactly.
@@ -260,6 +303,19 @@ def test_ed_inj_is_summed_over_the_period_that_holds_the_peak(light_curve):
     assert abs(_left_sum(t, whole) - made[1]["ed_inj_s"]) > 0.1 * made[1]["ed_inj_s"]
 
 
+def test_max_sampled_is_taken_over_the_whole_grid(light_curve):
+    from altaipony.fakeflares import flare_model
+
+    # The template peaks a little before tpeak (by 0.003 FWHM, here 2 cadences for a 1-day FWHM): with
+    # the peak on the first time stamp of a period, the largest sample is in the cadences before it.
+    flc, t = light_curve["flc"], light_curve["time"]
+    flare = {"slot": 0, "peak_time": float(t[1000]), "fwhm_d": 1.0, "ampl": 0.01}
+    template = flare_model("mendoza2022", t, flare["peak_time"], 1.0, 0.01)
+    assert template.max() > template[1000:].max()
+    _, made = altaipony.inject(flc, [flare], 1000.0, [(0, 1000), (1000, PERIODS[0][1])])
+    assert made[0]["max_sampled"] == float(template.max())
+
+
 def _loaded(light_curve):
     return {"flc": light_curve["flc"], "parameters": light_curve["parameters"], "level": light_curve["level"],
             "periods": light_curve["periods"], "cadence": CADENCE}
@@ -279,7 +335,7 @@ def test_zero_amplitude_flares_away_from_every_detection_are_not_recovered(light
                                  altaipony.MATCH_FLARES}
 
 
-def test_a_raise_outside_the_search_is_recorded_as_the_injection_rounds_stage(light_curve, monkeypatch):
+def test_a_raise_outside_the_search_is_recorded_as_the_injection_rounds_stage(light_curve, monkeypatch, capsys):
     monkeypatch.setattr(completeness, "_LOADED", _loaded(light_curve))
     placed = _flares_at(light_curve["time"], (500,), 0.01, 10 / 1440)
 
@@ -297,6 +353,97 @@ def test_a_raise_outside_the_search_is_recorded_as_the_injection_rounds_stage(li
     monkeypatch.setattr(altaipony, "inject", out_of_memory)
     with pytest.raises(MemoryError):
         completeness._pass((3, placed))
+
+    def wrapped_disk_error(*args, **kwargs):
+        try:
+            raise OSError("/home/someone/private")
+        except OSError:
+            raise ValueError("while writing") from None  # the OSError is only the context
+
+    monkeypatch.setattr(altaipony, "inject", wrapped_disk_error)
+    with pytest.raises(ValueError):
+        completeness._pass((3, placed))
+    log = capsys.readouterr().out
+    assert log.splitlines() == ["estimate_completeness: round 3 stopped the job: MemoryError",
+                                "estimate_completeness: round 3 stopped the job: ValueError <- OSError"]
+
+
+def test_a_machine_error_after_the_search_fails_the_job_at_the_injection_rounds_stage(light_curve, monkeypatch):
+    # In this process, as with one worker; a pool process reports it at the stage the worker is in.
+    monkeypatch.setattr(completeness, "_LOADED", _loaded(light_curve))
+
+    def out_of_memory(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(altaipony, "match", out_of_memory)
+    with pytest.raises(MemoryError):
+        completeness._pass((0, _flares_at(light_curve["time"], (500,), 0.01, 10 / 1440)))
+    assert executor.current_stage() == "injection rounds"
+
+
+def test_the_chain_of_an_exception_is_followed_to_its_end_and_a_loop_ends_it():
+    looped, other = ValueError("a"), KeyError("b")
+    looped.__context__, other.__context__ = other, looped
+    # Without the check against looking at an exception twice, the walk stops at CHAIN_LINKS_MAX and
+    # answers yes, so this fails at once instead of filling the memory.
+    assert completeness._machine_failure(looped) == []
+    deep = ValueError("c")
+    deep.__cause__ = TypeError("d")
+    deep.__cause__.__context__ = MemoryError()
+    assert completeness._machine_failure(deep) == ["ValueError", "TypeError", "MemoryError"]
+
+
+def test_a_machine_error_inside_an_exception_group_counts_and_a_chain_past_the_bound_does_too():
+    assert completeness._machine_failure(ExceptionGroup("a", [ValueError("b"), MemoryError()])) == [
+        "ExceptionGroup", "MemoryError"]
+    nested = ValueError("c")
+    nested.__cause__ = ExceptionGroup("d", [KeyError("e"), ExceptionGroup("f", [OSError("/home/someone/private")])])
+    assert completeness._machine_failure(nested) == ["ValueError", "ExceptionGroup", "ExceptionGroup", "OSError"]
+    assert completeness._machine_failure(ExceptionGroup("g", [ValueError("h")])) == []
+
+    def chain(length):
+        first = link = ValueError("0")
+        for i in range(1, length):
+            link.__context__ = KeyError(str(i))
+            link = link.__context__
+        return first
+
+    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX)) == []
+    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX + 1)) == [
+        "ValueError", f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
+
+
+def test_a_wide_exception_group_is_looked_at_only_up_to_the_bound():
+    # 100,000 references to one ValueError: each counts, though it is followed only once, and the
+    # members are taken from the group one at a time, never all queued.
+    error = ValueError("a")
+    touched = 0
+
+    class Counted(ExceptionGroup):
+        @property
+        def exceptions(self):
+            nonlocal touched
+            for _ in range(100_000):
+                touched += 1
+                yield error
+
+    cautious = [f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
+    assert completeness._machine_failure(Counted("wide", [error])) == ["Counted", *cautious]
+    assert touched <= completeness.CHAIN_LINKS_MAX
+    wide = ExceptionGroup("wide", [error] * 100_000)
+    tracemalloc.start()
+    try:
+        assert completeness._machine_failure(wide) == ["ExceptionGroup", *cautious]
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 200_000, peak
+
+
+def test_a_failed_rounds_class_name_is_kept_to_what_a_job_record_allows():
+    assert completeness._class_name("ValueError") == "ValueError"
+    assert completeness._class_name("E" * 300) == "E" * 80
+    assert completeness._class_name("Ошибка") == completeness._class_name("<lambda>") == "Exception"
 
 
 def test_stricter_thresholds_recover_fewer_of_the_same_injected_flares(light_curve):
@@ -377,14 +524,32 @@ def test_the_result_folder_and_its_counts(templates):
     assert [s["call"] for s in stored["steps"]] == [
         "lightkurve.read", "LightCurve.remove_nans", "LightCurve.remove_nans", "altaipony.lcio.to_flare_lightcurve",
         "FlareLightCurve.detrend", "FlareLightCurve.find_flares", altaipony.THREAD_LIMIT, altaipony.CLIPPED_STATS,
-        altaipony.FLARE_MODEL, altaipony.TEMPLATE_ED, altaipony.MATCH_FLARES,
+        altaipony.FLARE_MODEL, altaipony.TEMPLATE_ED, altaipony.MATCH_FLARES, altaipony.CONF_INTERVAL,
     ]
+    assert stored["steps"][-1] == {
+        "step": "the interval of the fraction recovered in each cell with a scored injection", "library": "astropy",
+        "call": "astropy.stats.binom_conf_interval", "arguments": {"confidence_level": 0.68269, "interval": "wilson"},
+        "defaults_in_effect": {"astropy.stats.binom_conf_interval": {}},
+    }
     assert all(pool["num_threads"] == 1 for pool in stored["pass_thread_pools"]) and stored["pass_thread_pools"]
     assert "/" not in json.dumps(stored["pass_thread_pools"])
     assert not any(isinstance(v, list) and len(v) > 12 for v in result.values())  # per-flare rows only in the CSV
 
 
-def test_every_pass_gets_the_runs_settings_and_one_thread(templates, isolated_home, tmp_path, monkeypatch):
+def test_the_scatter_and_the_flux_level_come_from_the_runs_light_curve(templates, light_curve):
+    from altaipony.utils import clipped_stats
+
+    result = templates["result"]
+    # The detrended flux of the run without injections (computed here without the thread limit, so
+    # equal to rounding), not the raw flux, whose scatter differs by far more (0.04% here).
+    assert result["scatter"] == pytest.approx(procedure.scatter(light_curve["detrended"]), rel=1e-9)
+    assert result["scatter"] != pytest.approx(procedure.scatter(light_curve["flc"].flux), rel=1e-5)
+    raw = np.asarray(getattr(light_curve["flc"].flux, "unmasked", light_curve["flc"].flux).value, dtype=float)
+    assert result["flux_level"] == float(clipped_stats(raw)[0])
+
+
+def test_every_pass_gets_the_runs_settings_and_one_thread(templates, light_curve, isolated_home, tmp_path,
+                                                          monkeypatch):
     from altaipony import detrending
     from altaipony.flarelc import FlareLightCurve
 
@@ -404,7 +569,16 @@ def test_every_pass_gets_the_runs_settings_and_one_thread(templates, isolated_ho
     monkeypatch.setattr(detrending, "custom_detrending", spy("detrend", detrending.custom_detrending))
     monkeypatch.setattr(FlareLightCurve, "find_flares", spy("find_flares", FlareLightCurve.find_flares))
     seen = _spy_passes(monkeypatch)
+    draws = []
+    real_draw = procedure.draw_round
+    monkeypatch.setattr(procedure, "draw_round", lambda *args: draws.append(args) or real_draw(*args))
     _, result = _estimate(templates["run_id"], tmp_path)
+    # Every round is drawn on the cleaned time grid, in the continuous periods find_flares used, away
+    # from the flares the run without injections found, scaled by the result's scatter.
+    assert [args[:3] for args in draws] == [(r, CADENCE, result["scatter"]) for r in range(ROUNDS)]
+    for _, _, _, time_grid, periods, avoid in draws:
+        assert np.array_equal(time_grid, light_curve["time"]) and periods == PERIODS
+        assert avoid == light_curve["detections"]
     find = {"N1": 3, "N2": N2, "N3": 2, "max_window": None, "minsep": 3}
     assert len(seen) == 1 and len(seen[0]) == ROUNDS  # every round had a placed flare: one pass each
     assert calls["detrend"] == [{"gp_bin_factor": 10}] * (1 + ROUNDS)  # the baseline, then each round
@@ -473,6 +647,16 @@ def test_the_baseline_check_compares_every_row_exactly(isolated_home, capsys):
     with pytest.raises(TaskError) as caught:
         completeness._check_baseline(isolated_home, rid, [])
     assert caught.value.code == "baseline_differs" and "cannot be read" in capsys.readouterr().out
+    path.unlink()
+    path.mkdir()  # there, but not a file that can be read
+    with pytest.raises(TaskError) as caught:
+        completeness._check_baseline(isolated_home, rid, [])
+    assert caught.value.code == "baseline_differs"
+    path.rmdir()  # removed during the job: the detection run is gone
+    with pytest.raises(TaskError) as caught:
+        completeness._check_baseline(isolated_home, rid, [])
+    assert (caught.value.code, caught.value.stage) == ("run_gone", "read run")
+    assert "is gone" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("broken", ["scatter", "flux_level"])
@@ -520,17 +704,30 @@ def test_a_failing_round_is_recorded_and_the_job_finishes(templates, isolated_ho
     assert completeness.find_run(isolated_home, crid) == result
 
 
-@pytest.mark.parametrize("error", [PermissionError, MemoryError])
+def _value_error_from_memory_error(message):
+    """A ValueError raised from a MemoryError, as astropy raises one when a table column cannot be
+    allocated."""
+    error = ValueError(message)
+    error.__cause__ = MemoryError()
+    return error
+
+
+@pytest.mark.parametrize(("error", "cls", "chain"), [
+    (PermissionError, "PermissionError", "TaskError <- PermissionError"),
+    (MemoryError, "MemoryError", "TaskError <- MemoryError"),
+    (_value_error_from_memory_error, "ValueError", "TaskError <- ValueError <- MemoryError"),
+])
 def test_a_machine_or_data_folder_error_in_a_round_fails_the_job(
-    templates, isolated_home, tmp_path, monkeypatch, error
+    templates, isolated_home, tmp_path, monkeypatch, capsys, error, cls, chain
 ):
     copy_of(templates, isolated_home)
     shutil.rmtree(_result_dir(isolated_home, templates))
     _failing_detrend(monkeypatch, 1, error)  # the pass of round 0; search wraps it in a TaskError
     with pytest.raises(TaskError) as caught:
         _estimate(templates["run_id"], tmp_path)
-    assert caught.value.record() == {"code": "library_failed", "stage": "FlareLightCurve.detrend",
-                                     "class": error.__name__}
+    assert caught.value.record() == {"code": "library_failed", "stage": "FlareLightCurve.detrend", "class": cls}
+    log = capsys.readouterr().out  # the job's log: the class names of the chain, never the text
+    assert f"estimate_completeness: round 0 stopped the job: {chain}\n" in log and "someone" not in log
     assert completeness.find_run(isolated_home, templates["prepared"]["params"]["completeness_run_id"]) is None
     assert list((tmp_path / "job").iterdir()) == []
 
@@ -542,6 +739,29 @@ def test_a_repeated_request_reuses_the_result(templates, isolated_home, tmp_path
     monkeypatch.setattr(altaipony, "search", lambda *a: pytest.fail("a stored result must not be computed again"))
     assert completeness.find_run(isolated_home, again["params"]["completeness_run_id"]) == templates["result"]
     assert _estimate(templates["run_id"], tmp_path)[1] == templates["result"]
+
+
+def test_a_long_local_build_version_finishes_and_is_found_again(isolated_home, tmp_path, monkeypatch):
+    # A local build's lightkurve version of 70 characters, which the reply cuts and provenance.json
+    # keeps in full. The ids depend on the versions, so the detection run is made again here, with
+    # every reader of the versions patched alike.
+    installed = provenance.library_versions()
+    long = "2.6.0+g" + "0" * 40 + ".d20261202.linux.x86.64"
+    assert len(long) == 70
+
+    def versions():
+        return {**installed, "lightkurve": {**installed["lightkurve"], "version": long}}
+
+    for module in (provenance, flares, completeness):
+        monkeypatch.setattr(module, "library_versions", versions)
+    monkeypatch.setattr(flares, "MAX_CLOSEUPS", 0)
+    _archive(monkeypatch)
+    detection = flares.prepare(f"TIC {TIC}", SECTOR, CADENCE, "altaipony", None, N2, None)
+    (tmp_path / "detect").mkdir()
+    flares.run(detection["params"], tmp_path / "detect")
+    prepared, result = _estimate(detection["params"]["run_id"], tmp_path, rounds=1)
+    assert result["provenance"]["libraries"]["lightkurve"]["version"] == long
+    assert completeness.find_run(isolated_home, prepared["params"]["completeness_run_id"]) == result
 
 
 def test_a_broken_result_is_computed_again_with_the_same_numbers(templates, isolated_home, tmp_path):
@@ -573,6 +793,26 @@ def test_a_detection_run_that_is_gone_or_changed_says_to_run_detect_flares_again
     with pytest.raises(TaskError) as caught:
         completeness.run(params, tmp_path)
     assert caught.value.code == "run_gone"
+
+
+def test_a_data_file_replaced_before_the_snapshot_never_reaches_a_library(templates, isolated_home, tmp_path,
+                                                                          monkeypatch):
+    copy_of(templates, isolated_home)
+    real = store.snapshot_existing
+
+    def replaced(path, folder):  # as if another job replaced the file after checked_params looked
+        mine = real(path, folder)
+        data = mine.read_bytes()
+        mine.unlink()  # a hard link to the shared file, which stays as it is
+        mine.write_bytes(data + b"re-released")
+        return mine
+
+    monkeypatch.setattr(store, "snapshot_existing", replaced)
+    monkeypatch.setattr(altaipony, "prepare", lambda *a: pytest.fail("the changed file must not be read"))
+    with pytest.raises(TaskError) as caught:
+        _estimate(templates["run_id"], tmp_path, rounds=1)
+    assert (caught.value.code, caught.value.stage) == ("data_changed", "read run")
+    assert list((tmp_path / "job").iterdir()) == []
 
 
 def test_requests_are_checked_and_a_lower_maximum_keeps_stored_jobs_readable(templates, isolated_home, monkeypatch):
@@ -631,10 +871,155 @@ def test_a_job_reports_its_result_and_why_its_parameters_cannot_be_used(template
     assert completeness.job_outcome(isolated_home, prepared["job_id"])[2] is None
 
 
+_SHAPES = {
+    "short": (2.0, ((1500.7, 40.0),)),  # room for two peaks a round: most cells empty
+    "busy": (2.0, tuple((1500.05 + 0.09 * k, 40.0) for k in range(22))),  # no room for any peak
+    "quiet": (3.0, ()),  # no detected flare
+}
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_every_kind_of_result_run_writes_is_read_back_as_valid(isolated_home, tmp_path, monkeypatch, shape):
+    """run() refuses to write a result that valid_result rejects; each of these is written and then
+    found again on disk."""
+    from altaipony.flarelc import FlareLightCurve
+
+    from flare_mcp import plots
+
+    monkeypatch.setattr(flares, "MAX_CLOSEUPS", 0)
+    _archive(monkeypatch, *_SHAPES[shape])
+    detection = flares.prepare(f"TIC {TIC}", SECTOR, CADENCE, "altaipony", None, None, None)
+    (tmp_path / "detect").mkdir()
+    flares.run(detection["params"], tmp_path / "detect")
+
+    def written(rounds):
+        prepared, result = _estimate(detection["params"]["run_id"], tmp_path, rounds)
+        crid = prepared["params"]["completeness_run_id"]
+        assert completeness.find_run(isolated_home, crid) == result
+        return crid, result
+
+    crid, result = written(1)
+    counts, calls = result["counts"], [s["call"] for s in result["provenance"]["steps"]]
+    if shape == "busy":
+        assert counts["placed"] == 0 and altaipony.MATCH_FLARES not in calls and altaipony.CONF_INTERVAL not in calls
+        assert result["warnings"][-1] == "No synthetic flare was scored, so every cell of the table is empty."
+    elif shape == "quiet":
+        assert result["excluded_cadence_share"] == 0.0 and counts["scored"] > 0
+    else:
+        assert counts["unplaced"] > 0 and any(not cell["injected"] for cell in result["table"])
+
+        def broken(stem, **kwargs):
+            raise RuntimeError("/home/someone/fonts")
+
+        monkeypatch.setattr(plots, "recovery", broken)  # the figure failed
+        shutil.rmtree(store.run_dir(isolated_home, crid))
+        _, result = written(1)
+        assert not any(name.endswith(".png") for name in result["files"]) and len(result["files"]) == 4
+
+        real, seen = FlareLightCurve.detrend, []
+
+        @functools.wraps(real)
+        def detrend(self, *args, **kwargs):  # every round fails, the run without injections does not
+            seen.append(1)
+            if len(seen) > 1:
+                raise ValueError("/home/someone/private")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(FlareLightCurve, "detrend", detrend)
+        _, result = written(3)
+        assert result["counts"]["failed_rounds"] == 3 and result["counts"]["scored"] == 0
+        assert altaipony.CONF_INTERVAL not in [s["call"] for s in result["provenance"]["steps"]]
+
+
+_FAILED_ENTRY = {"round": 0, "seed": procedure.BASE_SEED, "stage": "FlareLightCurve.detrend", "class": "ValueError"}
+
+
+def _round_0_failed(templates):
+    """The module's result as run() writes it when the pass of round 0 fails: that round's placed
+    flares unscored, so out of the counts and the table, and the round listed in provenance.json."""
+    result = json.loads(json.dumps(templates["result"]))
+    header, rows = _read_rows(_result_dir(templates["home"], templates) / "injections.csv")
+    slots = []
+    for values in rows:
+        row = dict(zip(header, values))
+        slots.append({"scored": row["scored"] == "True" and row["round"] != "0",
+                      "recovered": row["recovered"] == "True",
+                      "detection_starts_after_peak": row["detection_starts_after_peak"] == "True",
+                      "fwhm_min": float(row["fwhm_min"]), "ampl_over_scatter": float(row["ampl_over_scatter"]),
+                      "ed_inj_s": float(row["ed_inj_s"]) if row["ed_inj_s"] else None})
+    result["table"] = procedure.tabulate(slots, CADENCE)
+    result["counts"].update(scored=sum(s["scored"] for s in slots),
+                            recovered=sum(s["scored"] and s["recovered"] for s in slots), failed_rounds=1)
+    result["provenance"]["failed_rounds"] = {"count": 1, "listed": [dict(_FAILED_ENTRY)]}
+    return result
+
+
+def _failed_round(change):
+    """A change to the entry of the failed round in provenance.json, for _round_0_failed's result."""
+    return lambda result: result["provenance"]["failed_rounds"]["listed"][0].update(change)
+
+
+def _failed_rounds(result, count, listed):
+    result["counts"]["failed_rounds"] = count
+    result["provenance"]["failed_rounds"] = {"count": count, "listed": listed}
+
+
+def _empty_cell(result):
+    return next(i for i, cell in enumerate(result["table"]) if not cell["injected"])
+
+
+def _filled_cell(result):
+    return next(i for i, cell in enumerate(result["table"]) if cell["injected"])
+
+
 def test_a_damaged_result_is_never_served(templates, isolated_home):
     copy_of(templates, isolated_home)
     good, crid = templates["result"], templates["prepared"]["params"]["completeness_run_id"]
     assert completeness.valid_result(good, crid)
+    failed = _round_0_failed(templates)
+    counts = failed["counts"]
+    assert counts["placed"] - counts["scored"] >= 3 and counts["scored"] > 0  # round 0 lost 3 flares or more
+    # What run() can also write: a failed round, at each stage a pass records; no figure files; up
+    # to STEPS_WITH_ARGUMENTS_MAX steps with arguments.
+    for base, change in (
+        (failed, lambda r: None),
+        (failed, _failed_round({"class": "E" * 80})),
+        *((failed, _failed_round({"stage": stage})) for stage in completeness.PASS_STAGES),
+        (good, lambda r: r.update(files=[f for f in r["files"] if f.rsplit("/", 1)[1] not in
+                                         completeness.FIGURE_FILES])),
+        (good, lambda r: r["provenance"]["steps"].extend([r["provenance"]["steps"][-1]] * 2)),
+    ):
+        other = json.loads(json.dumps(base))
+        change(other)
+        assert completeness.valid_result(other, crid)
+    assert set(completeness.PASS_STAGES) <= set(executor.STAGES)
+    # A failed round recorded in a way run() never writes.
+    for change in (
+        _failed_round({"class": "Value Error"}),
+        _failed_round({"class": "E" * 81}),
+        _failed_round({"seed": procedure.BASE_SEED + 1}),
+        _failed_round({"stage": "somewhere"}),
+        _failed_round({"stage": "lightkurve.read"}),  # a stage of the job, but not one a pass records
+        _failed_round({"round": ROUNDS, "seed": procedure.BASE_SEED + ROUNDS}),
+        _failed_round({"error": "ValueError"}),
+        lambda r: _failed_rounds(r, 2, [dict(_FAILED_ENTRY)] * 2),  # the same round twice
+        lambda r: _failed_rounds(r, 0, []),  # flares unscored without a failed round
+    ):
+        broken = json.loads(json.dumps(failed))
+        change(broken)
+        assert not completeness.valid_result(broken, crid)
+    # A failed round whose flares are all still scored.
+    broken = json.loads(json.dumps(good))
+    _failed_rounds(broken, 1, [dict(_FAILED_ENTRY)])
+    assert not completeness.valid_result(broken, crid)
+    # More failed rounds than rounds, with fewer listed than failed.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(completeness, "FAILED_LISTED", 1)
+        broken = json.loads(json.dumps(failed))
+        _failed_rounds(broken, ROUNDS + 1, [dict(_FAILED_ENTRY)])
+        assert not completeness.valid_result(broken, crid)
+        _failed_rounds(broken, ROUNDS, [dict(_FAILED_ENTRY)])
+        assert completeness.valid_result(broken, crid)  # the same at the number of rounds
     for change in (
         lambda r: r.update(extra=1),
         lambda r: r["counts"].update(recovered=r["counts"]["scored"] + 1),
@@ -652,12 +1037,75 @@ def test_a_damaged_result_is_never_served(templates, isolated_home):
         lambda r: r["provenance"].update(rounds=3),
         lambda r: r["provenance"]["failed_rounds"].update(count=1),
         lambda r: r["provenance"].pop("pass_thread_pools"),
+        # A provenance the reply cannot show, or one run() never writes.
+        lambda r: r["provenance"].pop("tic_id"),
+        lambda r: r["provenance"].update(tic_id="5"),
+        lambda r: r["provenance"].update(mission="Kepler"),
+        lambda r: r["provenance"].update(sector=0),
+        lambda r: r["provenance"].pop("flare_mcp_version"),
+        lambda r: r["provenance"].update(extra=1),
+        lambda r: r["provenance"].update(seed=3),
+        lambda r: r["provenance"]["parameters"].update(detection=None),
+        lambda r: r["provenance"]["parameters"]["procedure"].update(base_seed=1),
+        lambda r: r["provenance"].update(detection_run_id="/home/someone/run"),
+        lambda r: r["provenance"]["libraries"].update(altaipony="7acd5af"),
+        lambda r: r["provenance"]["libraries"]["astropy"].update(version=["8"]),
+        lambda r: r["provenance"].update(steps=[]),
+        lambda r: r["provenance"]["steps"][0].pop("cadences_out"),
+        lambda r: r["provenance"]["steps"][-1].update(diagnostic=False),  # an injection step has no diagnostic
+        lambda r: r["provenance"]["steps"][-1].update(arguments=None),
+        lambda r: r["provenance"]["steps"].append("lightkurve.read"),
+        lambda r: r["provenance"].update(pass_thread_pools=["openblas"]),
+        lambda r: r["provenance"]["flux_level"].update(value=r["flux_level"] * 2),
+        # What the reply shows from provenance.json, longer than it can be.
+        lambda r: r["provenance"]["steps"][-1]["arguments"].update(interval="x" * (completeness.ARGUMENT_TEXT_MAX + 1)),
+        lambda r: r["provenance"]["steps"][-1]["arguments"].update({"x" * (completeness.ARGUMENT_TEXT_MAX + 1): 1}),
+        lambda r: r["provenance"]["steps"][-1]["arguments"].update({f"k{i}": 1
+                                                                    for i in range(completeness.ARGUMENTS_MAX)}),
+        lambda r: r["provenance"]["steps"][4]["arguments"].update(gp_bin_factor=[10]),  # a detection step
+        lambda r: r["provenance"]["steps"][4]["arguments"].update(gp_bin_factor=2**53),
+        lambda r: r["provenance"]["steps"][4]["arguments"].update(gp_bin_factor={"x": 1}),
+        lambda r: r["provenance"]["steps"].extend([r["provenance"]["steps"][-1]] * 3),
+        # Cells that report what tabulate() cannot give.
+        lambda r: r["table"][_empty_cell(r)].update(fraction=0.9),
+        lambda r: r["table"][_empty_cell(r)].update(detection_starts_after_peak=18),
+        lambda r: r["table"][_empty_cell(r)].update(recovered=0, ed_inj_median_s=12.0),
+        lambda r: r["table"][_filled_cell(r)].update(fraction=r["table"][_filled_cell(r)]["fraction"] + 0.01),
+        lambda r: r["table"][_filled_cell(r)].update(fraction_low=-0.1),
+        lambda r: r["table"][_filled_cell(r)].update(fraction_high=1.5),
+        lambda r: r["table"][_filled_cell(r)].update(fraction_low=r["table"][_filled_cell(r)]["fraction"] + 0.01),
+        lambda r: r["table"][_filled_cell(r)].update(fraction_high=r["table"][_filled_cell(r)]["fraction"] - 0.01),
+        lambda r: r["table"][_filled_cell(r)].update(fraction=None),
+        lambda r: r["table"][_filled_cell(r)].update(ed_inj_median_s="12"),
+        lambda r: r["table"][_filled_cell(r)].update(
+            detection_starts_after_peak=r["table"][_filled_cell(r)]["injected"]
+            - r["table"][_filled_cell(r)]["recovered"] + 1),
+        # Files missing or added.
+        lambda r: r.update(files=[]),
+        lambda r: r["files"].remove(f"runs/{crid}/recovery.csv"),
+        lambda r: r["files"].remove(f"runs/{crid}/recovery.png"),  # one figure file without the others
+        lambda r: r["files"].append(f"runs/{crid}/injections.csv"),
+        lambda r: r["files"].append(f"runs/{crid}/notes.json"),
+        # Numbers or text the reply cannot show.
+        lambda r: r.update(scatter=10**400),
+        lambda r: r.update(excluded_cadence_share=-(10**400)),
+        lambda r: r.update(summary="x" * (completeness.SUMMARY_MAX + 1)),
+        lambda r: r["warnings"].append("x" * (completeness.WARNING_MAX + 1)),
     ):
         broken = json.loads(json.dumps(good))
         change(broken)
         assert not completeness.valid_result(broken, crid)
     (_result_dir(isolated_home, templates) / "result.json").write_text(json.dumps({**good, "summary": 5}))
     assert completeness.find_run(isolated_home, crid) is None
+
+
+def test_one_warning_past_its_own_bound_is_rejected_while_the_total_is_far_under_its_bound(templates):
+    good, crid = templates["result"], templates["prepared"]["params"]["completeness_run_id"]
+    for length, valid in ((completeness.WARNING_MAX, True), (completeness.WARNING_MAX + 1, False)):
+        other = json.loads(json.dumps(good))
+        other["warnings"] = ["x" * length]
+        assert length < completeness.WARNINGS_TOTAL_MAX  # so only WARNING_MAX can reject it
+        assert completeness.valid_result(other, crid) is valid
 
 
 def test_the_warnings_count_and_name_at_most_ten(templates):
@@ -674,15 +1122,42 @@ def test_the_warnings_count_and_name_at_most_ten(templates):
         "drawn for each passed the placement rules (rounds 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 20 more)."
     )
     assert warnings[2] == (
-        "15 rounds failed (FlareLightCurve.detrend: ValueError), so 135 placed flares in them are not scored "
+        "15 rounds failed (FlareLightCurve.detrend: ValueError), so their 135 placed flares are not scored "
         "(rounds 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 and 5 more)."
     )
-    assert warnings[3].startswith("12 of the 12 cells of the table hold fewer than 10 scored injections")
-    assert warnings[3].endswith("and 2 more.")
+    assert warnings[3] == (
+        "12 of the 12 cells of the table hold fewer than 10 scored injections, so their fractions are uncertain: "
+        "FWHM 2-7 min with amplitude/scatter 1-2.3, 2.3-5, 5-10 and 10-30; FWHM 7-20 min with amplitude/scatter "
+        "1-2.3, 2.3-5, 5-10 and 10-30; FWHM 20-60 min with amplitude/scatter 1-2.3, 2.3-5, 5-10 and 10-30."
+    )
     nothing = completeness._warnings(rows, passes, table, {**counts, "scored": 0})
     assert nothing[-1] == "No synthetic flare was scored, so every cell of the table is empty."
     assert not any("fewer than 10" in w for w in nothing)
     assert all(w.count(". ") == 0 for w in warnings + nothing)  # one sentence each
+
+
+@pytest.mark.parametrize(("placed", "says"), [
+    (10, "1 round failed (FlareLightCurve.detrend: ValueError), so its 10 placed flares are not scored (round 0)."),
+    (1, "1 round failed (FlareLightCurve.detrend: ValueError), so its 1 placed flare is not scored (round 0)."),
+])
+def test_the_failed_round_warning_agrees_with_its_numbers(templates, placed, says):
+    rows = [{"round": 0, "placed": s < placed, "error": "FlareLightCurve.detrend:ValueError" if s < placed else None}
+            for s in range(10)]
+    passes = [{"round": 0, "error": {"stage": "FlareLightCurve.detrend", "class": "ValueError"}}]
+    counts = {"requested": 10, "placed": placed, "unplaced": 10 - placed, "scored": 0, "recovered": 0,
+              "failed_rounds": 1}
+    assert says in completeness._warnings(rows, passes, templates["result"]["table"], counts)
+
+
+def test_the_failed_round_warning_names_three_kinds_of_failure(templates):
+    kinds = ("AError", "BError", "CError", "DError", "EError")
+    rows = [{"round": r, "placed": True, "error": f"FlareLightCurve.detrend:{kinds[r]}"} for r in range(5)]
+    passes = [{"round": r, "error": {"stage": "FlareLightCurve.detrend", "class": kinds[r]}} for r in range(5)]
+    counts = {"requested": 5, "placed": 5, "unplaced": 0, "scored": 0, "recovered": 0, "failed_rounds": 5}
+    warnings = completeness._warnings(rows, passes, templates["result"]["table"], counts)
+    assert ("5 rounds failed (FlareLightCurve.detrend: AError, FlareLightCurve.detrend: BError, "
+            "FlareLightCurve.detrend: CError and 2 more), so their 5 placed flares are not scored (rounds 0, 1, 2, "
+            "3 and 4).") in warnings
 
 
 def test_a_figure_that_fails_leaves_no_figure_file_and_an_empty_table_is_drawn(templates, tmp_path, monkeypatch):
@@ -704,6 +1179,23 @@ def test_a_figure_that_fails_leaves_no_figure_file_and_an_empty_table_is_drawn(t
     written, warnings = completeness._plot(folder, "0" * 16, templates["result"]["table"])
     assert written == [] and list(folder.iterdir()) == []
     assert warnings == ["These plots could not be drawn, so they are missing from the files: the recovery plot."]
+
+
+def test_the_recovery_plot_names_each_fwhm_bin_with_the_label_it_is_given(templates, tmp_path, monkeypatch):
+    from flare_mcp import plots
+
+    table, labels, legends = templates["result"]["table"], ["first bin", "second bin", "third bin"], []
+    real = plots._save
+
+    def save(fig, *args, **kwargs):  # the figure as drawn, before it is written and closed
+        legends.append([text.get_text() for text in fig.axes[0].get_legend().get_texts()])
+        return real(fig, *args, **kwargs)
+
+    monkeypatch.setattr(plots, "_save", save)
+    plots.recovery(tmp_path / "recovery", table=table, fwhm_labels=labels, description="a test")
+    bins = list(dict.fromkeys(cell["fwhm_lo_min"] for cell in table))
+    drawn = [labels[i] for i, lo in enumerate(bins) if any(c["injected"] for c in table if c["fwhm_lo_min"] == lo)]
+    assert drawn and legends == [drawn]
 
 
 def test_the_expected_run_time_counts_batches_of_rounds():

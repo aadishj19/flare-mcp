@@ -138,7 +138,11 @@ def declaration(cadence: int) -> dict:
             f"{REAL_FLARE_PAD_D:g} d of a flare detected in that run (from tstart - {REAL_FLARE_PAD_D:g} to tstop + "
             f"{REAL_FLARE_PAD_D:g}, both ends included), or when it is less than {INJECTED_SEPARATION_D:g} d from a "
             "peak already accepted in the same round. The first draw that is not rejected is the peak. A slot "
-            "without one is reported as unplaced and the next slot is drawn."
+            "without one is reported as unplaced and the next slot is drawn. excluded_cadence_share is the number "
+            f"of cleaned cadences whose time stamp lies within {REAL_FLARE_PAD_D:g} d of a flare detected in that "
+            f"run (from tstart - {REAL_FLARE_PAD_D:g} to tstop + {REAL_FLARE_PAD_D:g}, both ends included, each "
+            "cadence counted once) divided by the number of cleaned cadences. It measures this rule only: a cadence "
+            "outside every continuous period is not counted unless it lies that close to a detected flare."
         ),
         "injection": (
             "The flux of all placed flares of a round is added to the raw flux of a copy of the cleaned light "
@@ -148,8 +152,12 @@ def declaration(cadence: int) -> dict:
         ),
         "ed_inj": (
             "ed_inj_s is altaipony.fakeflares.template_equivalent_duration over the time stamps and template "
-            "values of the continuous period that holds the peak, in seconds. It is AltaiPony's sum over the "
-            "sampled points, so it is inflated when the flare lies next to a hole in the data inside that period."
+            "values of the continuous period that holds the peak, in seconds. It is AltaiPony's left sum: each "
+            "template value times the time to the next time stamp, the last value left out. Next to a hole in the "
+            "data inside that period it can differ much from the integral of the template: it can be too large, "
+            "as the sample before the hole stands for the whole hole, or too small, when the hole leaves out the "
+            "peak. The sum covers only the time stamps of that period, so the part of a flare before the period's "
+            "first time stamp or after its last is left out."
         ),
         "matching": (
             "An injected flare is recovered when altaipony.fakeflares.match_flares, unchanged, matches its peak "
@@ -187,14 +195,17 @@ def short(cadence: int) -> dict:
     w_lo, w_hi = FWHM_MIN[cadence]
     return {
         "flare_shape": f'AltaiPony flare_model("{MODEL}"); ampl and fwhm passed as drawn, no correction',
-        "flux_level": "flux level = AltaiPony clipped_stats of the raw flux, one value per light curve",
+        # No "flux level =" or "ed_inj_s =" before the call: the key names it, and the reply is near its size.
+        "flux_level": "AltaiPony clipped_stats of the raw flux, one value per light curve",
         "scatter": "flare-mcp's own: 1.4826 x MAD of first differences / sqrt(2) / median flux",
         "draws": (f"flare-mcp's own: seed {BASE_SEED} + round; log-uniform ampl/scatter {a_lo:g}-{a_hi:g}, "
                   f"FWHM {_minutes(w_lo)}-{_minutes(w_hi)} min"),
-        "placement": (f"flare-mcp's own: peaks in a period, {REAL_FLARE_PAD_D:g} d from real flares, "
-                      f"{INJECTED_SEPARATION_D:g} d apart"),
+        # A peak exactly REAL_FLARE_PAD_D from a detected flare is rejected, one INJECTED_SEPARATION_D
+        # from another peak of the same round accepted (_rejection); peaks of different rounds can be closer.
+        "placement": (f"flare-mcp's own: peaks in a period, over {REAL_FLARE_PAD_D:g} d from detected flares, "
+                      f"{INJECTED_SEPARATION_D:g} d apart in a round"),
         "injection": "added to the raw flux before detrending; float64 sum stored in the dtype read",
-        "ed_inj": "ed_inj_s = AltaiPony template_equivalent_duration over the period of the peak",
+        "ed_inj": "AltaiPony template_equivalent_duration over the period of the peak",
         "matching": "recovered = AltaiPony match_flares, unchanged",
         "late_start": f"flare-mcp's own count of misses with a detection starting up to {cadence} s after the peak",
         "table": (f"flare-mcp's own bins; {INTERVAL.capitalize()} interval, confidence {CONFIDENCE_LEVEL} "
@@ -204,12 +215,21 @@ def short(cadence: int) -> dict:
 
 
 CAVEAT = (
-    "Recovery is measured away from detected flares. Each flare is one template shape sampled at the time "
-    "stamps: on an uninterrupted grid a flare about one cadence long has its largest sample at 0.51 to 0.95 of "
-    "ampl, and beside a hole in the data it can be much smaller (max_sampled has the value). match_flares counts "
-    "a detection that starts after the peak as a miss. ed_inj is AltaiPony's sum and is inflated next to a hole "
-    "in the data. A recovery at the smallest amplitudes can be a chance overlap."
+    "Recovery is measured away from detected flares. Each flare is one template sampled at the time stamps: a "
+    "flare about one cadence long has its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and it "
+    "can be much smaller beside a hole in the data (max_sampled). match_flares counts a detection that starts after "
+    "the peak as a miss. ed_inj is AltaiPony's left sum over the time stamps of the peak's period, without the part "
+    "of the flare outside the period; next to a hole it can be too large or too small. A recovery at the smallest "
+    "amplitudes can be a chance overlap."
 )
+
+
+def fwhm_label(lo_min: float, hi_min: float) -> str:
+    """A FWHM bin as the reply text, the warnings and the plot legend show it: 'FWHM 2-7 min', with a
+    lower edge below one minute in whole seconds, so the 1/3 min edge at 20 s reads 'FWHM 20 s-2 min'.
+    The CSV files and the structured reply keep the edges in minutes."""
+    lo = f"{round(lo_min * 60)} s" if lo_min < 1 else f"{lo_min:.3g}"
+    return f"FWHM {lo}-{hi_min:.3g} min"
 
 
 def scatter(detrended_flux: object) -> float:
@@ -325,7 +345,8 @@ def late_start(peak_time: float, detections: list, cadence: int) -> bool:
 
 def excluded_share(time: object, avoid: list) -> float:
     """Share of the cadences inside the union of [tstart - pad, tstop + pad] over ``avoid``: the part
-    of the light curve where no flare is injected because a flare was detected there."""
+    of the light curve where no synthetic peak is placed because a flare was detected there
+    (declaration()["placement"])."""
     import numpy as np
 
     t = np.asarray(time, dtype=float)

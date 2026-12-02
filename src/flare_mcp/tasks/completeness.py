@@ -5,10 +5,10 @@ Server side: ``prepare`` checks the request against the detection run (it must b
 computes the completeness run id and the job id; ``find_run`` returns a finished result that is
 still valid; ``submit`` starts the job; ``job_outcome`` reports a job with its result. Worker side:
 ``run`` reads the detection run's data file again and runs the detection on it without injections
-(it must give the run's own flare table); then it draws every round (completeness_procedure.py),
-and in each round adds the round's synthetic flares to a copy of the light curve and runs the
-run's detection on that copy (detectors/altaipony.py), several rounds side by side in pool
-processes; it tabulates what came back and writes the result folder.
+(it must give the flare start and stop times of the run's own flare table); then it draws every
+round (completeness_procedure.py), and in each round adds the round's synthetic flares to a copy
+of the light curve and runs the run's detection on that copy (detectors/altaipony.py), several
+rounds side by side in pool processes; it tabulates what came back and writes the result folder.
 
 A result is reused like a detection run: while every file it lists is there and the data file has
 the checksum it recorded. One in which some rounds failed is a finished result too: it says so in
@@ -16,21 +16,23 @@ a warning and is reused like any other.
 """
 
 import csv
+import itertools
 import json
 import math
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from flare_mcp import completeness_procedure as procedure
 from flare_mcp import store
 from flare_mcp.config import Config, allowed_range, load_config
 from flare_mcp.detectors import altaipony
-from flare_mcp.executor import Executor, JobView, TaskError, read_job, set_stage
+from flare_mcp.executor import _CLASS_RE, Executor, JobView, TaskError, read_job, set_stage
 from flare_mcp.executor import submit as submit_job
 from flare_mcp.pool import run_in_processes
 from flare_mcp.provenance import build_record, completeness_run_id, job_id, library_versions
 from flare_mcp.tasks import flares
-from flare_mcp.validation import InvalidInput, validate_rounds, validate_run_id
+from flare_mcp.validation import MAX_SECTOR, MAX_TIC_DIGITS, InvalidInput, validate_rounds, validate_run_id
 
 TASK = "estimate_completeness"
 # Wall time of fresh builds (reading, the run without injections, the start of the pool processes,
@@ -50,6 +52,28 @@ NEIGHBOR_WARNING = flares.NEIGHBOR_WARNING
 THIN_CELL = 10
 # Failed rounds listed one by one in provenance.json; the rest are counted.
 FAILED_LISTED = 100
+# Kinds of failure (stage and class) named in the failed-rounds warning; the rest are counted. Three,
+# not flares.LIST_AT_MOST: with class names of up to 80 characters, ten kinds would take the reply
+# past 6000 characters. provenance.json lists the failed rounds with their stage and class.
+KINDS_NAMED = 3
+# Bounds on the text of a stored result, so that its reply stays under 6000 characters. At most,
+# run() writes a summary of 271 characters (an 11-digit TIC id, sector 999, 10000 rounds) and five
+# warnings (the neighbor one, unplaced flares, failed rounds, thin cells or an empty table, the plot)
+# of about 1330 characters together, the longest about 500: failed rounds with three 80-character
+# class names and four-digit round numbers. The rest of the largest reply takes about 4230
+# characters of structured data (test_completeness_protocol builds it).
+SUMMARY_MAX = 320
+WARNINGS_MAX = 5
+WARNING_MAX = 600
+WARNINGS_TOTAL_MAX = 1400
+# Bounds on what the reply shows from provenance.json, for the same reason. The library versions and
+# flare-mcp's own are checked as for a detection run, not here: a local build's version can be long,
+# and the reply cuts each one it prints (server._completeness_compact). The arguments of a step:
+# run() records at most 5 (find_flares), each a number, None or a short word, and 8 steps with
+# arguments.
+ARGUMENTS_MAX = 6
+ARGUMENT_TEXT_MAX = 40
+STEPS_WITH_ARGUMENTS_MAX = 10
 FILE_NAMES = {
     "injections": "injections.csv",
     "table": "recovery.csv",
@@ -67,10 +91,23 @@ INJECTION_COLUMNS = (
     "max_sampled", "ed_inj_s", "recovered", "detection_starts_after_peak", "det_tstart", "det_tstop", "det_ed_rec",
     "det_ampl_rec", "error",
 )
+FIGURE_FILES = ("recovery.pdf", "recovery.png", "recovery_preview.png")  # what plots.recovery writes
 _PARAM_KEYS = {
     "detection_run_id", "tic_id", "sector", "cadence", "parameters", "data_file", "data_checksum", "rounds",
     "procedure", "completeness_run_id",
 }
+# The keys of provenance.json: build_record's, then the ones _build adds.
+_PROV_KEYS = {
+    "tic_id", "mission", "sector", "cadence_s", "parameters", "seed", "libraries", "flare_mcp_version", "data_file",
+    "data_checksum", "run_id", "detection_run_id", "rounds", "steps", "pass_thread_pools", "failed_rounds",
+    "flux_level", "declaration",
+}
+# The record of an injection step (altaipony.injection_steps); a detection step has flares' 7 keys.
+_INJECTION_STEP_KEYS = {"step", "library", "call", "arguments", "defaults_in_effect"}
+_FAILED_KEYS = {"round", "seed", "stage", "class"}
+# The stages a failed round can record (_pass): the two of altaipony.search, and "injection rounds"
+# for everything else in a pass.
+PASS_STAGES = ("injection rounds", "FlareLightCurve.detrend", "FlareLightCurve.find_flares")
 _FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z0-9_]+\.(?:csv|json|pdf|png))")
 _CHECKSUM_RE = re.compile(r"sha256:([0-9a-f]{64})")
 
@@ -255,9 +292,35 @@ def _count(value: object) -> bool:
     return type(value) is int and 0 <= value < 2**53
 
 
+_FRACTIONS = ("fraction", "fraction_low", "fraction_high")
+# astropy computes the interval apart from the fraction, so at 0 or 1 recovered an end can lie past
+# the fraction by a rounding error (1.4e-17 and 2.2e-16 seen); the plot clamps those error bars at
+# zero, and the check allows them.
+_ROUNDOFF = 1e-12
+
+
+def _valid_cell(cell: dict) -> bool:
+    """A cell as tabulate() writes it: an empty one with no fraction, interval or median, a filled
+    one with fraction = recovered / injected inside its interval, inside [0, 1]."""
+    injected, recovered, late = cell["injected"], cell["recovered"], cell["detection_starts_after_peak"]
+    if not all(map(_count, (injected, recovered, late))) or recovered > injected:
+        return False
+    if not injected:
+        return recovered == 0 and late == 0 and all(cell[k] is None for k in (*_FRACTIONS, "ed_inj_median_s"))
+    if not (all(_num(cell[k], False) for k in _FRACTIONS) and _num(cell["ed_inj_median_s"])):
+        return False
+    fraction, low, high = cell["fraction"], cell["fraction_low"], cell["fraction_high"]
+    return (
+        fraction == recovered / injected
+        and -_ROUNDOFF <= low <= fraction + _ROUNDOFF
+        and fraction - _ROUNDOFF <= high <= 1 + _ROUNDOFF
+        and late <= injected - recovered
+    )
+
+
 def _valid_table(table: object, cadence: int) -> bool:
     """Every (FWHM bin, amplitude bin) pair once, in the order tabulate() writes them, each cell
-    with the keys and types it writes."""
+    with the keys, types and values it writes."""
     w_edges, a_edges = procedure.FWHM_EDGES_MIN[cadence], procedure.AMPL_EDGES
     expected = [(w_edges[w], w_edges[w + 1], a_edges[a], a_edges[a + 1])
                 for w in range(len(w_edges) - 1) for a in range(len(a_edges) - 1)]
@@ -266,52 +329,126 @@ def _valid_table(table: object, cadence: int) -> bool:
     for cell, bounds in zip(table, expected):
         if not isinstance(cell, dict) or list(cell) != list(procedure.CELL_KEYS):
             return False
-        if tuple(cell[k] for k in procedure.CELL_KEYS[:4]) != bounds:
-            return False
-        if not all(_count(cell[k]) for k in ("injected", "recovered", "detection_starts_after_peak")):
-            return False
-        if cell["recovered"] > cell["injected"]:
-            return False
-        if not all(_num(cell[k]) for k in ("fraction", "fraction_low", "fraction_high", "ed_inj_median_s")):
+        if tuple(cell[k] for k in procedure.CELL_KEYS[:4]) != bounds or not _valid_cell(cell):
             return False
     return True
 
 
-def _valid_provenance(prov: object, crid: str, cadence: int, counts: dict) -> bool:
-    failed = prov.get("failed_rounds") if isinstance(prov, dict) else None
-    level = prov.get("flux_level") if isinstance(prov, dict) else None
+def _short_arguments(arguments: dict) -> bool:
+    """At most ARGUMENTS_MAX arguments, each named in at most ARGUMENT_TEXT_MAX characters and with a
+    value whose text is short: None, a bool, an integer below 2**53, a finite float, or a string of
+    at most ARGUMENT_TEXT_MAX characters. The reply shows them."""
+    return len(arguments) <= ARGUMENTS_MAX and all(
+        _text(key, ARGUMENT_TEXT_MAX)
+        and (
+            value is None
+            or type(value) is bool
+            or (type(value) is int and abs(value) < 2**53)
+            or (type(value) is float and math.isfinite(value))
+            or _text(value, ARGUMENT_TEXT_MAX)
+        )
+        for key, value in arguments.items()
+    )
+
+
+def _valid_step(step: object) -> bool:
+    """A detection step as flares checks it (7 keys), or an injection step (5 keys) with the same
+    checks on the keys it has; the text of an injection step is longer. Either has short arguments."""
+    if not (isinstance(step, dict) and set(step) == _INJECTION_STEP_KEYS):
+        return flares._valid_step(step) and _short_arguments(step["arguments"])
     return (
-        isinstance(prov, dict)
-        and prov.get("run_id") == crid
-        and type(prov.get("detection_run_id")) is str
-        and type(prov.get("rounds")) is int
-        and prov["rounds"] >= 1
-        and _text(prov.get("data_file"), 200)
-        and _CHECKSUM_RE.fullmatch(prov.get("data_checksum", "")) is not None
-        and isinstance(prov.get("steps"), list)
-        and isinstance(prov.get("libraries"), dict)
-        and isinstance(prov.get("pass_thread_pools"), list)
+        _text(step["step"], 400)
+        and all(_text(step[key], 200) for key in ("library", "call"))
+        and isinstance(step["arguments"], dict)
+        and _short_arguments(step["arguments"])
+        and isinstance(step["defaults_in_effect"], dict)
+        and all(_text(k, 200) and isinstance(v, dict) for k, v in step["defaults_in_effect"].items())
+    )
+
+
+def _valid_failed(entry: object, rounds: int) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == _FAILED_KEYS
+        and _count(entry["round"])
+        and entry["round"] < rounds
+        and type(entry["seed"]) is int
+        and entry["seed"] == procedure.BASE_SEED + entry["round"]
+        and entry["stage"] in PASS_STAGES
+        and isinstance(entry["class"], str)
+        and _CLASS_RE.fullmatch(entry["class"]) is not None
+    )
+
+
+def _valid_provenance(prov: object, crid: str, cadence: int, counts: dict, level: float) -> bool:
+    if not (isinstance(prov, dict) and set(prov) == _PROV_KEYS):
+        return False
+    failed, flux, steps, parameters = prov["failed_rounds"], prov["flux_level"], prov["steps"], prov["parameters"]
+    rounds = prov["rounds"]
+    validate_run_id(prov["detection_run_id"])  # InvalidInput, a ValueError, when it is not a run id
+    return (
+        prov["run_id"] == crid
+        and prov["mission"] == flares.MISSION
+        and flares._int(prov["tic_id"], 1)
+        and len(str(prov["tic_id"])) <= MAX_TIC_DIGITS
+        and flares._int(prov["sector"], 1)
+        and prov["sector"] <= MAX_SECTOR
+        and prov["seed"] is None
+        and isinstance(parameters, dict)
+        and set(parameters) == {"detection", "procedure"}
+        and isinstance(parameters["detection"], dict)
+        and parameters["procedure"] == procedure.procedure(cadence)
+        and type(rounds) is int
+        and 1 <= rounds <= int(allowed_range("injection_rounds_max")[1])
+        and isinstance(prov["libraries"], dict)
+        and all(flares._valid_library(name, entry) for name, entry in prov["libraries"].items())
+        and _text(prov["flare_mcp_version"], 100)
+        and _text(prov["data_file"], 200)
+        and _CHECKSUM_RE.fullmatch(prov["data_checksum"]) is not None
+        and isinstance(steps, list)
+        and 0 < len(steps) <= 20
+        and all(_valid_step(step) for step in steps)
+        and sum(1 for step in steps if step["arguments"]) <= STEPS_WITH_ARGUMENTS_MAX
+        and isinstance(prov["pass_thread_pools"], list)
+        and all(isinstance(pool, dict) for pool in prov["pass_thread_pools"])
         and isinstance(failed, dict)
         and set(failed) == {"count", "listed"}
         and failed["count"] == counts["failed_rounds"]
         and isinstance(failed["listed"], list)
         and len(failed["listed"]) == min(failed["count"], FAILED_LISTED)
-        and isinstance(level, dict)
-        and set(level) == {"value", "unit"}
-        and _num(level["value"], False)
-        and _text(level["unit"], 100)
-        and prov.get("declaration") == procedure.declaration(cadence)
+        and all(_valid_failed(entry, rounds) for entry in failed["listed"])
+        and len({entry["round"] for entry in failed["listed"]}) == len(failed["listed"])
+        and isinstance(flux, dict)
+        and set(flux) == {"value", "unit"}
+        and flux["value"] == level
+        and _text(flux["unit"], 100)
+        and prov["declaration"] == procedure.declaration(cadence)
     )
+
+
+def _valid_files(files: object, crid: str) -> bool:
+    """The two CSV files, provenance.json and result.json once each, and either all three figure
+    files or none (the plot failed), and nothing else."""
+    if not isinstance(files, list):
+        return False
+    names = []
+    for name in files:
+        match = _FILE_RE.fullmatch(name) if isinstance(name, str) else None
+        if match is None or match.group(1) != crid:
+            return False
+        names.append(match.group(2))
+    always = sorted(FILE_NAMES.values())
+    return sorted(names) in (always, sorted([*always, *FIGURE_FILES]))
 
 
 def valid_result(result: object, crid: str) -> bool:
     """True if ``result`` has exactly the shape run() writes, for completeness run ``crid``, and its
-    counts agree with each other and with the table."""
+    counts agree with each other and with the table. What it accepts, the reply can show."""
     try:
         validate_run_id(crid)
         if not isinstance(result, dict) or set(result) != RESULT_KEYS:
             return False
-        prov, counts, table = result["provenance"], result["counts"], result["table"]
+        prov, counts, table, warnings = result["provenance"], result["counts"], result["table"], result["warnings"]
         cadence = prov["cadence_s"]
         if cadence not in procedure.FWHM_MIN or type(cadence) is not int:
             return False
@@ -319,10 +456,15 @@ def valid_result(result: object, crid: str) -> bool:
             return False
         cells_ok = _valid_table(table, cadence)
         ok = (
-            _text(result["summary"])
+            _text(result["summary"], SUMMARY_MAX)
             and counts["requested"] == procedure.FLARES_PER_ROUND * prov["rounds"]
             and counts["requested"] == counts["placed"] + counts["unplaced"]
             and counts["recovered"] <= counts["scored"] <= counts["placed"]
+            # A failed round is one with a pass, so it had at least one placed flare, and none of its
+            # flares is scored; every other placed flare is.
+            and counts["failed_rounds"] <= prov["rounds"]
+            and counts["placed"] - counts["scored"] >= counts["failed_rounds"]
+            and (counts["failed_rounds"] > 0 or counts["scored"] == counts["placed"])
             and cells_ok
             and sum(c["injected"] for c in table) == counts["scored"]
             and sum(c["recovered"] for c in table) == counts["recovered"]
@@ -334,14 +476,16 @@ def valid_result(result: object, crid: str) -> bool:
             and 0 <= result["excluded_cadence_share"] <= 1
             and result["declaration"] == procedure.declaration(cadence)
             and result["caveat"] == procedure.CAVEAT
-            and isinstance(result["warnings"], list)
-            and all(_text(w) for w in result["warnings"])
-            and isinstance(result["files"], list)
-            and all(isinstance(f, str) and (m := _FILE_RE.fullmatch(f)) and m.group(1) == crid for f in result["files"])
-            and _valid_provenance(prov, crid, cadence, counts)
+            and isinstance(warnings, list)
+            and len(warnings) <= WARNINGS_MAX
+            and all(_text(w, WARNING_MAX) for w in warnings)
+            and sum(map(len, warnings)) <= WARNINGS_TOTAL_MAX
+            and _valid_files(result["files"], crid)
+            and _valid_provenance(prov, crid, cadence, counts, result["flux_level"])
         )
         return bool(ok) and bool(json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8"))
-    except (ValueError, TypeError, RecursionError, KeyError, AttributeError):
+    # OverflowError: math.isfinite of an integer too large for a float, which JSON can hold.
+    except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError):
         return False
 
 
@@ -376,6 +520,66 @@ def _limited_search(flc: object, parameters: dict) -> tuple[object, list[dict], 
     return found, steps, pools
 
 
+# Exceptions _machine_failure looks at before it gives up and answers yes, the cautious answer. A
+# real chain has a handful; the bound keeps the walk short and small even if the check against
+# looking at one exception twice were lost, so a chain that loops back or a group with very many
+# members can never hold the worker.
+CHAIN_LINKS_MAX = 1000
+_DONE = object()
+
+
+def _machine_failure(exc: BaseException) -> list[str]:
+    """The class names on the way from ``exc`` to a MemoryError or OSError anywhere in its chain, or
+    an empty list (a no) when there is none. The chain is the causes, the contexts (also those that
+    ``raise ... from None`` hides) and the members of an exception group, each exception followed
+    once, so a chain that loops back ends. Every exception looked at counts, also one seen before,
+    and past CHAIN_LINKS_MAX the answer is yes.
+
+    An ordinary library error raised while a library was handling an OSError (for example a missing
+    optional cache file) also fails the job. That is accepted because a failed job can be run again
+    while a stored result is reused, and nothing in the installed libraries' detrend and search path
+    does this."""
+    seen: set[int] = set()
+    # The exceptions still to look at, as iterators, each with the way to their parent as (class
+    # name, way to its parent) pairs. An iterator takes a group's members one at a time, so a group
+    # with very many of them is never copied, and the walk stops after CHAIN_LINKS_MAX of them.
+    pending: list[tuple[Iterator, tuple | None]] = [(iter((exc,)), None)]
+    looked = 0
+    while pending:
+        links, way = pending[-1]
+        link = next(links, _DONE)
+        if link is _DONE:
+            pending.pop()
+            continue
+        if link is None:  # no cause or no context
+            continue
+        looked += 1
+        if looked > CHAIN_LINKS_MAX:
+            return [_class_name(type(exc).__name__), f"more than {CHAIN_LINKS_MAX} exceptions"]
+        if id(link) in seen:
+            continue
+        seen.add(id(link))
+        way = (_class_name(type(link).__name__), way)
+        if isinstance(link, (MemoryError, OSError)):
+            names = []
+            while way is not None:
+                name, way = way
+                names.append(name)
+            return names[::-1]
+        members = link.exceptions if isinstance(link, BaseExceptionGroup) else ()
+        # The cause is looked at first, then the context, then the members in order.
+        pending.append((itertools.chain((link.__cause__, link.__context__), members), way))
+    return []
+
+
+def _class_name(name: str) -> str:
+    """The class name recorded for a failed round, in the form a job's error record allows
+    (executor._CLASS_RE: a letter or underscore, then letters, digits or underscores, at most 80
+    characters): cut to 80 characters, and "Exception" for a name that does not fit even then."""
+    cut = name[:80]
+    return cut if _CLASS_RE.fullmatch(cut) else "Exception"
+
+
 def _pass(task: tuple) -> dict:
     """One round: its placed flares added to a copy of the light curve, detrending and search on
     that copy, and the matching, all in this process. Returns {round, rows, thread_pools, calls,
@@ -383,9 +587,12 @@ def _pass(task: tuple) -> dict:
     recovered, the late-start flag and the matched detection's values.
 
     A failure of the round's library calls is recorded in ``error`` ({stage, class}) and leaves the
-    round's flares unscored. A MemoryError or OSError is the machine's or the data folder's, not
-    this round's: it is raised so the job fails. That is decided here, because the cause of a
-    TaskError is lost when it is sent back from a pool process."""
+    round's flares unscored. A MemoryError or OSError anywhere in the chain of what was raised
+    (_machine_failure) is the machine's or the data folder's, not this round's: the class names of
+    the chain go to the job's log, and the exception is raised so the job fails. That is decided
+    here, because the cause of an exception is lost when it is sent back from a pool process.
+    Raised outside search(), it fails the job at the stage "injection rounds", as it does when it
+    comes back from a pool process."""
     round_, placed = task
     loaded = _LOADED
     calls: list[str] = []
@@ -416,14 +623,19 @@ def _pass(task: tuple) -> dict:
             )
         for row, extra in zip(out["rows"], scored):
             row.update(extra)
-    except TaskError as exc:  # from search(), which wraps every exception with the original as cause
-        if isinstance(exc.__cause__, (MemoryError, OSError)):
-            raise
-        out["error"] = {"stage": exc.stage or "injection rounds", "class": exc.cls or type(exc).__name__}
-    except (MemoryError, OSError):
-        raise
     except Exception as exc:  # one round's failure is recorded, never hidden; only the class name is kept
-        out["error"] = {"stage": "injection rounds", "class": type(exc).__name__}
+        chain = _machine_failure(exc)
+        if chain:
+            # Class names only: the text of an exception can carry local paths.
+            print(f"estimate_completeness: round {round_} stopped the job: {' <- '.join(chain)}", flush=True)
+            if not isinstance(exc, TaskError):  # a TaskError from search() names its own stage
+                set_stage("injection rounds")
+            raise
+        if isinstance(exc, TaskError):  # from search(), which wraps every exception with the original as cause
+            stage, cls = exc.stage, exc.cls or type(exc).__name__
+        else:
+            stage, cls = "injection rounds", type(exc).__name__
+        out["error"] = {"stage": stage if stage in PASS_STAGES else "injection rounds", "class": _class_name(cls)}
     if out["error"] is not None:
         for row in out["rows"]:  # nothing of a failed round is scored, whatever it got to
             for key in ("recovered", "detection_starts_after_peak", "det_tstart", "det_tstop", "det_ed_rec",
@@ -460,7 +672,8 @@ def _run_passes(tasks: list[tuple], workers: int, path: Path, flc: object, param
 def _check_baseline(home: Path, detection_run_id: str, found: list[tuple]) -> None:
     """The (tstart, tstop) pairs of the detection run again without injections must be the rows of
     the run's flares.csv, in count, order and exact value. Otherwise the counts and the first row
-    that differs go to the log and the job fails with baseline_differs."""
+    that differs go to the log and the job fails with baseline_differs; a flares.csv that is gone
+    fails it with run_gone."""
     path = store.run_dir(home, detection_run_id) / flares.FILE_NAMES["flares"]
     try:
         with open(path, newline="") as handle:
@@ -468,6 +681,9 @@ def _check_baseline(home: Path, detection_run_id: str, found: list[tuple]) -> No
         header, body = rows[0], rows[1:]
         start, stop = header.index("tstart"), header.index("tstop")
         stored = [(float(row[start]), float(row[stop])) for row in body]
+    except FileNotFoundError as exc:  # checked_params found it, so the run was removed during the job
+        print(f"estimate_completeness: flares.csv of detect_flares run {detection_run_id} is gone.", flush=True)
+        raise TaskError("run_gone", "read run") from exc
     except (OSError, ValueError, IndexError, csv.Error, UnicodeDecodeError) as exc:
         print(f"estimate_completeness: flares.csv of detect_flares run {detection_run_id} cannot be read "
               f"({type(exc).__name__}); the detection without injections found {len(found)} flares.", flush=True)
@@ -536,6 +752,8 @@ def _plot(build: Path, crid: str, table: list[dict]) -> tuple[list[Path], list[s
 
     failed: list[str] = []
     stem = build / FIGURE
+    labels = [procedure.fwhm_label(lo, hi) for lo, hi in dict.fromkeys((c["fwhm_lo_min"], c["fwhm_hi_min"])
+                                                                         for c in table)]
     written = plots.attempt(
         failed,
         "the recovery plot",
@@ -543,6 +761,7 @@ def _plot(build: Path, crid: str, table: list[dict]) -> tuple[list[Path], list[s
         lambda: plots.recovery(
             stem,
             table=table,
+            fwhm_labels=labels,
             description=f"flare-mcp completeness run {crid}: fraction of synthetic flares recovered",
             preview=True,
         ),
@@ -562,9 +781,9 @@ def _thread_pools(baseline: list[dict], passes: list[dict]) -> list[dict]:
     return [json.loads(pool) for pool in sorted(seen)]
 
 
-def _named(items: list[str]) -> str:
-    """'a', 'a and b' or 'a, b and c', with at most flares.LIST_AT_MOST named and the rest counted."""
-    shown = items[: flares.LIST_AT_MOST]
+def _named(items: list[str], at_most: int = flares.LIST_AT_MOST) -> str:
+    """'a', 'a and b' or 'a, b and c', with at most ``at_most`` named and the rest counted."""
+    shown = items[:at_most]
     if len(items) > len(shown):
         return f"{', '.join(shown)} and {len(items) - len(shown)} more"
     return shown[0] if len(shown) == 1 else f"{', '.join(shown[:-1])} and {shown[-1]}"
@@ -574,9 +793,14 @@ def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
-def _cell_name(cell: dict) -> str:
-    return (f"FWHM {cell['fwhm_lo_min']:.3g}-{cell['fwhm_hi_min']:.3g} min with amplitude/scatter "
-            f"{cell['ampl_over_scatter_lo']:g}-{cell['ampl_over_scatter_hi']:g}")
+def _cell_names(cells: list[dict]) -> str:
+    """The cells named by FWHM bin, each bin once with its amplitude bins: 'FWHM 2-7 min with
+    amplitude/scatter 1-2.3 and 2.3-5; FWHM 7-20 min with amplitude/scatter 1-2.3'."""
+    groups: dict[str, list[str]] = {}
+    for cell in cells:
+        label = procedure.fwhm_label(cell["fwhm_lo_min"], cell["fwhm_hi_min"])
+        groups.setdefault(label, []).append(f"{cell['ampl_over_scatter_lo']:g}-{cell['ampl_over_scatter_hi']:g}")
+    return "; ".join(f"{label} with amplitude/scatter {_named(ranges)}" for label, ranges in groups.items())
 
 
 def _warnings(rows: list[dict], passes: list[dict], table: list[dict], counts: dict) -> list[str]:
@@ -593,8 +817,9 @@ def _warnings(rows: list[dict], passes: list[dict], table: list[dict], counts: d
         kinds = sorted({f"{p['error']['stage']}: {p['error']['class']}" for p in failed})
         lost = sum(1 for r in rows if r["placed"] and r["error"])
         warnings.append(
-            f"{_plural(len(failed), 'round')} failed ({_named(kinds)}), so {_plural(lost, 'placed flare')} in "
-            f"{'it is' if len(failed) == 1 else 'them are'} not scored "
+            f"{_plural(len(failed), 'round')} failed ({_named(kinds, KINDS_NAMED)}), so "
+            f"{'its' if len(failed) == 1 else 'their'} {_plural(lost, 'placed flare')} "
+            f"{'is' if lost == 1 else 'are'} not scored "
             f"({'round' if len(failed) == 1 else 'rounds'} {_named([str(p['round']) for p in failed])})."
         )
     if not counts["scored"]:
@@ -604,7 +829,7 @@ def _warnings(rows: list[dict], passes: list[dict], table: list[dict], counts: d
         if thin:
             warnings.append(
                 f"{len(thin)} of the {len(table)} cells of the table hold fewer than {THIN_CELL} scored injections, "
-                f"so their fractions are uncertain: {_named([_cell_name(c) for c in thin])}."
+                f"so their fractions are uncertain: {_cell_names(thin)}."
             )
     return warnings
 
@@ -678,6 +903,8 @@ def _build(home: Path, build: Path, params: dict, path: Path, flc: object, steps
     set_stage("recovery table")
     rows = _slot_rows(drawn, passes)
     table = procedure.tabulate(rows, cadence)
+    if any(cell["injected"] for cell in table):  # tabulate called astropy's interval for these cells
+        made.add(altaipony.CONF_INTERVAL)
     failed = [p for p in passes if p["error"] is not None]
     placed = sum(1 for r in rows if r["placed"])
     counts = {

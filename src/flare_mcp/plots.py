@@ -273,6 +273,7 @@ def recovery(
     stem: Path,
     *,
     table: list[dict],
+    fwhm_labels: list[str],
     description: str,
     preview: bool = False,
     journal: str = DEFAULT_JOURNAL,
@@ -281,7 +282,8 @@ def recovery(
     bin, from estimate_completeness's table (cells with fwhm_lo_min, fwhm_hi_min,
     ampl_over_scatter_lo, ampl_over_scatter_hi, injected, fraction, fraction_low, fraction_high).
     Each point sits at the geometric center of its amplitude bin on a log axis, with astropy's
-    interval as error bars; empty cells are left out."""
+    interval as error bars; empty cells are left out. ``fwhm_labels`` holds the legend label of
+    each FWHM bin, in the order of the table, as the caller names them."""
     preset = JOURNALS[journal]
     durations = list(dict.fromkeys((c["fwhm_lo_min"], c["fwhm_hi_min"]) for c in table))
     edges = sorted({c["ampl_over_scatter_lo"] for c in table} | {c["ampl_over_scatter_hi"] for c in table})
@@ -300,7 +302,7 @@ def recovery(
             above = [max(0.0, c["fraction_high"] - c["fraction"]) for c in cells]
             marker, line, color = _DURATION_STYLES[i % len(_DURATION_STYLES)]
             ax.errorbar(x, y, yerr=[below, above], marker=marker, linestyle=line, ms=3, capsize=1.5, color=color,
-                        label=f"FWHM {lo:.3g}-{hi:.3g} min")
+                        label=fwhm_labels[i])
             drawn = True
         ax.set_xscale("log")
         if edges:

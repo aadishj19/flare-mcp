@@ -237,6 +237,7 @@ FLARE_MODEL = "altaipony.fakeflares.flare_model"
 TEMPLATE_ED = "altaipony.fakeflares.template_equivalent_duration"
 MATCH_FLARES = "altaipony.fakeflares.match_flares"
 THREAD_LIMIT = "threadpoolctl.threadpool_limits"
+CONF_INTERVAL = "astropy.stats.binom_conf_interval"
 
 
 def _raw_flux(flc: object) -> object:
@@ -321,11 +322,13 @@ def match(peak_times: list[float], flc: object) -> list[dict]:
 def injection_steps(made: set[str]) -> list[dict]:
     """The record of the injection calls actually entered: ``made`` holds the call names noted as
     they were entered (see inject's ``calls``), in the worker and in every pass. A call no pass
-    reached is left out. Detrending and search are recorded by search() itself."""
+    reached is left out. Detrending and search are recorded by search() itself. The last entry is
+    astropy's interval of the recovery table, which the worker notes when it computes one."""
     from altaipony.fakeflares import flare_model_mendoza2022
     from altaipony.utils import clipped_stats
+    from astropy.stats import binom_conf_interval
 
-    from flare_mcp.completeness_procedure import MODEL, PASS_THREADS
+    from flare_mcp.completeness_procedure import CONFIDENCE_LEVEL, INTERVAL, MODEL, PASS_THREADS
 
     steps = [
         {
@@ -369,6 +372,15 @@ def injection_steps(made: set[str]) -> list[dict]:
             "call": MATCH_FLARES,
             "arguments": {},
             "defaults_in_effect": {},
+        },
+        {
+            "step": "the interval of the fraction recovered in each cell with a scored injection",
+            "library": "astropy",
+            "call": CONF_INTERVAL,
+            "arguments": {"confidence_level": CONFIDENCE_LEVEL, "interval": INTERVAL},
+            "defaults_in_effect": {
+                CONF_INTERVAL: _defaults(binom_conf_interval, ("k", "n", "confidence_level", "interval"))
+            },
         },
     ]
     return [s for s in steps if s["call"] in made]
