@@ -29,3 +29,22 @@ jobs:
         run: uv sync --locked
       - name: Test
         run: uv run pytest
+
+  macos:
+    name: offline tests (macOS, Python 3.12)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    # macOS is untested so far. A failure is marked on this job but the run stays green and does
+    # not block the pull request. Remove this line once the job is green.
+    continue-on-error: true
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest
