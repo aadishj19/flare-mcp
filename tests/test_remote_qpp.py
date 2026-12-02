@@ -1,8 +1,9 @@
 """test_qpp on two published QPP flares of Joshi et al. (2025). Run with: uv run pytest -m remote
 
-The published table is local only (spikes/.data/reference/paper_qpp_detections.csv, not in the
-repository); without it these tests are skipped. Both flares are ones docs/verification.md reports
-as reproduced. Each test downloads one 20 s light curve (two downloads in all) and then:
+The two rows of the published table (Joshi et al. 2025) that these tests use are in
+tests/data/published_qpp.csv; the full table is not in the repository. Both flares are ones
+docs/verification.md reports as reproduced. Each test downloads one 20 s light curve (two
+downloads in all) and then:
 
 (b) runs the full tool path, detect_flares then test_qpp on AltaiPony's flare at that time, and
     prints how AltaiPony's start and stop change the windows and the outcome (report only);
@@ -28,13 +29,11 @@ from flare_mcp.tasks import flares, qpp
 
 pytestmark = pytest.mark.remote
 
-TABLE = Path(__file__).resolve().parent.parent / "spikes" / ".data" / "reference" / "paper_qpp_detections.csv"
+TABLE = Path(__file__).resolve().parent / "data" / "published_qpp.csv"
 FLARES = [(55663720, 38), (24518895, 32)]  # TIC id and the sector holding the published flare
 
 
 def _published(tic):
-    if not TABLE.is_file():
-        pytest.skip("the published QPP table is not on this machine")
     with open(TABLE, newline="") as handle:
         for row in csv.DictReader(handle):
             if int(row["TIC_ID"]) == tic:
@@ -47,7 +46,7 @@ def _published(tic):
                     "dbic0": float(row["BIC_M0_M1"]),
                     "dbic2": float(row["BIC_M2_M1"]),
                 }
-    pytest.skip(f"TIC {tic} is not in the published table")
+    pytest.fail(f"TIC {tic} is not in {TABLE.name}")
 
 
 def _altaipony_flare(home, run_id, start, stop):

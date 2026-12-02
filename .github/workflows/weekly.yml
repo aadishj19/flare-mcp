@@ -1,0 +1,98 @@
+name: weekly
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"  # Mondays 05:17 UTC
+  workflow_dispatch:
+  # The schedule runs from the default branch, and the manual button appears once this file is on
+  # it. A pull request that changes these checks, the network tests or their data, or the
+  # dependencies also runs them, again on every push to that pull request.
+  pull_request:
+    paths:
+      - .github/workflows/weekly.yml
+      - .github/scripts/**
+      - tests/test_remote*.py
+      - tests/conftest.py
+      - tests/data/**
+      - pyproject.toml
+      - uv.lock
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the previous push. Scheduled and manual runs are
+# never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  remote:
+    name: network tests (MAST)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      # -rsP prints the skip reasons and the output of passing tests, which holds the reproduced numbers.
+      # The second line fails the job if any test was skipped, so the run cannot pass without
+      # checking the numbers.
+      - name: Test
+        run: |
+          uv run pytest -m remote -rsP --junitxml=remote.xml
+          ! grep -q "<skipped" remote.xml
+
+  repeat:
+    # The same tests on five fresh machines, to find tests that pass or fail by timing or machine state.
+    name: offline tests, repeat ${{ matrix.run }} of 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest
+
+  install:
+    name: clean install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # macOS is untested so far. A failed macOS install is marked on its job but does not fail the
+    # weekly run, so look at the job. Remove `experimental` and this line once it is green.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            experimental: false
+          - os: macos-latest
+            experimental: true
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          # No cache, so AltaiPony and AFINO are really fetched from GitHub at their pinned commits.
+          enable-cache: false
+      - name: Install
+        run: uv sync --locked --no-dev
+      - name: Talk to the server over stdio
+        run: uv run --locked --no-dev python .github/scripts/stdio_smoke.py
