@@ -71,7 +71,7 @@ STAGES = (
     "verdict",
 )
 # Every error a job can record, with the text the user sees. The fields come from the job's
-# checked parameters, never from the error itself.
+# checked parameters and the tool that started it, never from the error itself.
 ERROR_TEMPLATES = {
     "status_unreadable": "The status file of this job is missing or cannot be read.",
     "worker_start": "The worker process could not be started ({cls}).",
@@ -101,11 +101,11 @@ ERROR_TEMPLATES = {
     "library_failed": "{stage} failed on this light curve ({cls}).",
     "run_gone": (
         "The detect_flares run this job tests is no longer available or no longer current. Call detect_flares "
-        "again, then test_qpp on the run it returns."
+        "again, then {tool} on the run it returns."
     ),
     "data_changed": (
         "The light-curve file changed after the detect_flares run was made, so its flare times may no longer "
-        "fit it. Call detect_flares again, then test_qpp on the run it returns."
+        "fit it. Call detect_flares again, then {tool} on the run it returns."
     ),
 }
 _CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
@@ -157,8 +157,9 @@ class JobView:
     started_mono: float | None = None
 
 
-def describe(error: dict | None, params: dict | None, job_id: str) -> str:
-    """The user-facing text of a stored error, built from its code and the job's parameters."""
+def describe(error: dict | None, params: dict | None, job_id: str, tool: str | None = None) -> str:
+    """The user-facing text of a stored error, built from its code, the job's parameters and
+    ``tool``, the tool that started the job ("the tool" when not given)."""
     if not error:
         return ""
     fields = {
@@ -169,6 +170,7 @@ def describe(error: dict | None, params: dict | None, job_id: str) -> str:
         "stage": error.get("stage") or "unknown",
         "cls": error.get("class") or "no exception",
         "log": f"jobs/{job_id}/log.txt",
+        "tool": tool or "the tool",
     }
     fields["tic"] = fields.pop("tic_id", fields["tic"])
     return ERROR_TEMPLATES[error["code"]].format(**fields)

@@ -5,9 +5,9 @@ import os
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import anyio
 from mcp.server.mcpserver import MCPServer
@@ -262,15 +262,21 @@ def _reply(summary: str, data: dict, warnings: list[str]) -> CallToolResult:
 def _run_time(task: str, params: dict | None, workers: int | None = None) -> tuple[str, str]:
     """(typical run time in words, when to check) for a job of ``task``. ``workers`` is the
     worker_processes setting the job was started with; this server's own when not known."""
-    if task == qpp.TASK:
-        seeds = len(params["seeds"]) if params else load_config().qpp_seeds_default
-        workers = workers or load_config().worker_processes
-        minutes = _minutes(qpp.expected_run_time_s(seeds, workers))
-        fits = len(qpp_procedure.TAUS) * seeds
-        text = (f"about {minutes}, a rough estimate ({fits} AFINO fits of about {qpp.SECONDS_PER_FIT:g} s each, "
-                f"{min(workers, fits)} at a time, plus reading and plots)")
-        return text, f"after about {minutes}"
+    return _TASKS[task].run_time(params, workers)
+
+
+def _flares_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
     return TYPICAL_RUN_TIME, "after about a minute"
+
+
+def _qpp_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+    seeds = len(params["seeds"]) if params else load_config().qpp_seeds_default
+    workers = workers or load_config().worker_processes
+    minutes = _minutes(qpp.expected_run_time_s(seeds, workers))
+    fits = len(qpp_procedure.TAUS) * seeds
+    text = (f"about {minutes}, a rough estimate ({fits} AFINO fits of about {qpp.SECONDS_PER_FIT:g} s each, "
+            f"{min(workers, fits)} at a time, plus reading and plots)")
+    return text, f"after about {minutes}"
 
 
 def _minutes(seconds: float) -> str:
@@ -299,7 +305,7 @@ def _gone(job_id: str, warnings: list[str], task: str = "detect_flares", problem
     """A done job whose result is no longer available. ``problem`` is the error code that says
     why its parameters cannot be used any more, when that is known."""
     if problem in _NEEDS_DETECTION:
-        then = executor.ERROR_TEMPLATES[problem]
+        then = executor.ERROR_TEMPLATES[problem].format(tool=task)
     else:
         then = (f"Its files were removed or its data file changed. Calling {task} again with the same arguments "
                 "computes it again.")
@@ -314,12 +320,12 @@ def _stopped(
     stage, the exception class name and where the full log is. Never text from the log. When the
     job cannot simply run again (``problem``, or its own error, is run_gone or data_changed), it
     says what to do instead."""
-    reason = executor.describe(view.error, params, job_id) if view.error else _STOPPED.get(view.state, "")
+    reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
     log_file = f"jobs/{job_id}/log.txt"
     if (view.error or {}).get("code") in _NEEDS_DETECTION:
         again = ""
     elif problem in _NEEDS_DETECTION:
-        again = " " + executor.ERROR_TEMPLATES[problem]
+        again = " " + executor.ERROR_TEMPLATES[problem].format(tool=task)
     else:
         again = f" Calling {task} again with the same arguments starts it again."
     summary = (
@@ -684,11 +690,32 @@ async def test_qpp(run_id: _TEXT, flare: _INT, seeds: _OPTIONAL_INT = None) -> C
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], qpp.TASK)[0])
 
 
+class _Task(NamedTuple):
+    """What get_job needs to know about the jobs of one tool: the task module (job_outcome,
+    request_warnings, params_problem), how a finished result is shown and the run-time estimate."""
+
+    module: Any
+    finish: Callable[[Config, dict, str | None, list[str]], Awaitable[CallToolResult]]
+    run_time: Callable[[dict | None, int | None], tuple[str, str]]
+
+
+async def _finished_qpp_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
+    """_finished_qpp with the signature of _finished. A QPP reply carries no request warnings
+    (qpp.request_warnings has none)."""
+    return await _finished_qpp(config, result, job_id)
+
+
+_TASKS = {
+    flares.TASK: _Task(flares, _finished, _flares_run_time),
+    qpp.TASK: _Task(qpp, _finished_qpp_job, _qpp_run_time),
+}
+
+
 def _job_task(home, job_id: str) -> str | None:
     """The tool that started the job, read with the same locked re-read as the job's state, or
     None when it cannot be read. Never a guess."""
     task = executor.read_task(home, job_id)
-    return task if task in (flares.TASK, qpp.TASK) else None
+    return task if task in _TASKS else None
 
 
 @mcp.tool()
@@ -723,18 +750,16 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
             f"The parameters of job {job_id} cannot be read, so it is not known which tool started it. Call that "
             "tool again with the same arguments."
         )
-    module = qpp if task == qpp.TASK else flares
-    view, params, result = await anyio.to_thread.run_sync(module.job_outcome, config.home, job_id)
+    entry = _TASKS[task]
+    view, params, result = await anyio.to_thread.run_sync(entry.module.job_outcome, config.home, job_id)
     if view is None:
         raise ToolError(f"There is no job with id {job_id}. Job ids come from detect_flares and test_qpp.")
-    warnings = module.request_warnings(params)
+    warnings = entry.module.request_warnings(params)
     if result is not None:
-        if task == qpp.TASK:
-            return await _finished_qpp(config, result, job_id)
-        return await _finished(config, result, job_id, warnings)
+        return await entry.finish(config, result, job_id, warnings)
     if view.state in executor.LIVE:
         return _waiting(job_id, view, warnings, task, params)
-    problem = await anyio.to_thread.run_sync(qpp.params_problem, config.home, job_id) if task == qpp.TASK else None
+    problem = await anyio.to_thread.run_sync(entry.module.params_problem, config.home, job_id)
     if view.state == "done":
         return _gone(job_id, warnings, task, problem)
     summary, data = _stopped(job_id, view, params, task, problem)
