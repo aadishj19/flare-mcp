@@ -302,6 +302,19 @@ def test_a_repeated_request_reuses_the_run_and_a_change_gives_a_new_one(archive,
     assert archive["downloads"] == 1
 
 
+@pytest.mark.parametrize(
+    ("cadence", "n1", "n2", "n3"), [(120, None, None, None), (20, None, None, None), (120, 4, 3, 5), (20, 4, None, 5)]
+)
+def test_build_params_gives_what_prepare_gives(isolated_home, monkeypatch, cadence, n1, n2, n3):
+    parameters = altaipony.effective_parameters(cadence, n1, n2, n3)
+    by_tic = flares.prepare(f"TIC {TIC}", SECTOR, cadence, "altaipony", n1, n2, n3)
+    assert flares.build_params(TIC, SECTOR, cadence, parameters) == by_tic
+    monkeypatch.setattr(observations, "resolve_tic", lambda name: TIC)
+    by_name = flares.prepare("AU Mic", SECTOR, cadence, "altaipony", n1, n2, n3)
+    assert flares.build_params(TIC, SECTOR, cadence, parameters, target_name="AU Mic") == by_name
+    assert by_name["params"]["target_name"] == "AU Mic"
+
+
 def test_a_name_request_shares_the_run_but_keeps_its_own_job_and_warning(archive, isolated_home, monkeypatch):
     monkeypatch.setattr(observations, "resolve_tic", lambda name: TIC)
     by_tic = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)

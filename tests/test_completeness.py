@@ -386,20 +386,20 @@ def test_the_chain_of_an_exception_is_followed_to_its_end_and_a_loop_ends_it():
     looped.__context__, other.__context__ = other, looped
     # Without the check against looking at an exception twice, the walk stops at CHAIN_LINKS_MAX and
     # answers yes, so this fails at once instead of filling the memory.
-    assert completeness._machine_failure(looped) == []
+    assert completeness.machine_failure(looped) == []
     deep = ValueError("c")
     deep.__cause__ = TypeError("d")
     deep.__cause__.__context__ = MemoryError()
-    assert completeness._machine_failure(deep) == ["ValueError", "TypeError", "MemoryError"]
+    assert completeness.machine_failure(deep) == ["ValueError", "TypeError", "MemoryError"]
 
 
 def test_a_machine_error_inside_an_exception_group_counts_and_a_chain_past_the_bound_does_too():
-    assert completeness._machine_failure(ExceptionGroup("a", [ValueError("b"), MemoryError()])) == [
+    assert completeness.machine_failure(ExceptionGroup("a", [ValueError("b"), MemoryError()])) == [
         "ExceptionGroup", "MemoryError"]
     nested = ValueError("c")
     nested.__cause__ = ExceptionGroup("d", [KeyError("e"), ExceptionGroup("f", [OSError("/home/someone/private")])])
-    assert completeness._machine_failure(nested) == ["ValueError", "ExceptionGroup", "ExceptionGroup", "OSError"]
-    assert completeness._machine_failure(ExceptionGroup("g", [ValueError("h")])) == []
+    assert completeness.machine_failure(nested) == ["ValueError", "ExceptionGroup", "ExceptionGroup", "OSError"]
+    assert completeness.machine_failure(ExceptionGroup("g", [ValueError("h")])) == []
 
     def chain(length):
         first = link = ValueError("0")
@@ -408,8 +408,8 @@ def test_a_machine_error_inside_an_exception_group_counts_and_a_chain_past_the_b
             link = link.__context__
         return first
 
-    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX)) == []
-    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX + 1)) == [
+    assert completeness.machine_failure(chain(completeness.CHAIN_LINKS_MAX)) == []
+    assert completeness.machine_failure(chain(completeness.CHAIN_LINKS_MAX + 1)) == [
         "ValueError", f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
 
 
@@ -428,12 +428,12 @@ def test_a_wide_exception_group_is_looked_at_only_up_to_the_bound():
                 yield error
 
     cautious = [f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
-    assert completeness._machine_failure(Counted("wide", [error])) == ["Counted", *cautious]
+    assert completeness.machine_failure(Counted("wide", [error])) == ["Counted", *cautious]
     assert touched <= completeness.CHAIN_LINKS_MAX
     wide = ExceptionGroup("wide", [error] * 100_000)
     tracemalloc.start()
     try:
-        assert completeness._machine_failure(wide) == ["ExceptionGroup", *cautious]
+        assert completeness.machine_failure(wide) == ["ExceptionGroup", *cautious]
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -739,6 +739,13 @@ def test_a_repeated_request_reuses_the_result(templates, isolated_home, tmp_path
     monkeypatch.setattr(altaipony, "search", lambda *a: pytest.fail("a stored result must not be computed again"))
     assert completeness.find_run(isolated_home, again["params"]["completeness_run_id"]) == templates["result"]
     assert _estimate(templates["run_id"], tmp_path)[1] == templates["result"]
+
+
+def test_build_params_gives_what_prepare_gives(templates, isolated_home):
+    copy_of(templates, isolated_home)
+    params = completeness.build_params(isolated_home, templates["run_id"], ROUNDS)
+    assert params == completeness.prepare(templates["run_id"], ROUNDS)["params"]
+    assert params["completeness_run_id"] == templates["result"]["provenance"]["run_id"]
 
 
 def test_a_long_local_build_version_finishes_and_is_found_again(isolated_home, tmp_path, monkeypatch):

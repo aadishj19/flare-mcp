@@ -126,7 +126,9 @@ RunGone = flares.RunGone
 DataChanged = flares.DataChanged
 
 
-def _build_params(home: Path, detection_run_id: str, rounds: int) -> dict:
+def build_params(home: Path, detection_run_id: str, rounds: int) -> dict:
+    """The params of a request for the detection run ``detection_run_id``, which must be current
+    (else RunGone or DataChanged), with ``rounds`` already checked. rank_flare_rates uses it too."""
     prov = flares.current_run(home, detection_run_id, TASK)["provenance"]
     settings = procedure.procedure(prov["cadence_s"])
     params = {
@@ -157,7 +159,7 @@ def prepare(run_id: object, rounds: object) -> dict:
     config = load_config()
     rid = validate_run_id(run_id)
     count = validate_rounds(rounds, config.injection_rounds_max) or config.injection_rounds_default
-    params = _build_params(config.home, rid, count)
+    params = build_params(config.home, rid, count)
     return {"params": params, "job_id": job_id(TASK, params, libraries=library_versions())}
 
 
@@ -260,7 +262,7 @@ def checked_params(params: object, home: Path) -> dict:
         rounds = validate_rounds(params["rounds"], int(allowed_range("injection_rounds_max")[1]))
         if rounds is None:
             raise ValueError
-        canonical = _build_params(home, rid, rounds)
+        canonical = build_params(home, rid, rounds)
         if json.dumps(params, sort_keys=True) != json.dumps(canonical, sort_keys=True):
             raise ValueError
     except RunGone as exc:
@@ -520,7 +522,7 @@ def _limited_search(flc: object, parameters: dict) -> tuple[object, list[dict], 
     return found, steps, pools
 
 
-# Exceptions _machine_failure looks at before it gives up and answers yes, the cautious answer. A
+# Exceptions machine_failure looks at before it gives up and answers yes, the cautious answer. A
 # real chain has a handful; the bound keeps the walk short and small even if the check against
 # looking at one exception twice were lost, so a chain that loops back or a group with very many
 # members can never hold the worker.
@@ -528,7 +530,7 @@ CHAIN_LINKS_MAX = 1000
 _DONE = object()
 
 
-def _machine_failure(exc: BaseException) -> list[str]:
+def machine_failure(exc: BaseException) -> list[str]:
     """The class names on the way from ``exc`` to a MemoryError or OSError anywhere in its chain, or
     an empty list (a no) when there is none. The chain is the causes, the contexts (also those that
     ``raise ... from None`` hides) and the members of an exception group, each exception followed
@@ -538,7 +540,7 @@ def _machine_failure(exc: BaseException) -> list[str]:
     An ordinary library error raised while a library was handling an OSError (for example a missing
     optional cache file) also fails the job. That is accepted because a failed job can be run again
     while a stored result is reused, and nothing in the installed libraries' detrend and search path
-    does this."""
+    does this. rank_flare_rates uses it too, to tell a failed detection from a failed machine."""
     seen: set[int] = set()
     # The exceptions still to look at, as iterators, each with the way to their parent as (class
     # name, way to its parent) pairs. An iterator takes a group's members one at a time, so a group
@@ -588,7 +590,7 @@ def _pass(task: tuple) -> dict:
 
     A failure of the round's library calls is recorded in ``error`` ({stage, class}) and leaves the
     round's flares unscored. A MemoryError or OSError anywhere in the chain of what was raised
-    (_machine_failure) is the machine's or the data folder's, not this round's: the class names of
+    (machine_failure) is the machine's or the data folder's, not this round's: the class names of
     the chain go to the job's log, and the exception is raised so the job fails. That is decided
     here, because the cause of an exception is lost when it is sent back from a pool process.
     Raised outside search(), it fails the job at the stage "injection rounds", as it does when it
@@ -624,7 +626,7 @@ def _pass(task: tuple) -> dict:
         for row, extra in zip(out["rows"], scored):
             row.update(extra)
     except Exception as exc:  # one round's failure is recorded, never hidden; only the class name is kept
-        chain = _machine_failure(exc)
+        chain = machine_failure(exc)
         if chain:
             # Class names only: the text of an exception can carry local paths.
             print(f"estimate_completeness: round {round_} stopped the job: {' <- '.join(chain)}", flush=True)
