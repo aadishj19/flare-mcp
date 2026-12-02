@@ -132,6 +132,16 @@ def validate_seeds(value: object, maximum: int) -> int | None:
     return number
 
 
+def validate_rounds(value: object, maximum: int) -> int | None:
+    """None (use the default) or a number of injection rounds from 1 to ``maximum``."""
+    if value is None:
+        return None
+    number = _plain_int(value, "rounds")
+    if not 1 <= number <= maximum:
+        raise InvalidInput(f"rounds must be between 1 and {maximum}, got {short_repr(number)}")
+    return number
+
+
 def validate_mission(mission: object) -> str:
     if mission not in MISSIONS:
         raise InvalidInput(f"mission must be one of {', '.join(MISSIONS)}, got {short_repr(mission)}")

@@ -152,6 +152,20 @@ def test_thresholds():
     assert len(str(caught.value)) < 200
 
 
+def test_rounds():
+    assert v.validate_rounds(None, 100) is None
+    assert [v.validate_rounds(x, 100) for x in (1, 48, 100)] == [1, 48, 100]
+    for bad in (0, -1, 101):
+        with pytest.raises(InvalidInput, match="rounds must be between 1 and 100"):
+            v.validate_rounds(bad, 100)
+    for bad in (True, False, 2.0, "2", [2]):
+        with pytest.raises(InvalidInput, match="rounds must be an integer"):
+            v.validate_rounds(bad, 100)
+    with pytest.raises(InvalidInput) as caught:
+        v.validate_rounds(10**5000, 100)
+    assert len(str(caught.value)) < 200
+
+
 @pytest.mark.parametrize(
     ("check", "pasted"),
     [

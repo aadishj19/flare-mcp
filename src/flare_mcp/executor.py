@@ -69,6 +69,8 @@ STAGES = (
     "qpp windows",
     "AFINO main_analysis",
     "verdict",
+    "injection rounds",
+    "recovery table",
 )
 # Every error a job can record, with the text the user sees. The fields come from the job's
 # checked parameters and the tool that started it, never from the error itself.
@@ -106,6 +108,14 @@ ERROR_TEMPLATES = {
     "data_changed": (
         "The light-curve file changed after the detect_flares run was made, so its flare times may no longer "
         "fit it. Call detect_flares again, then {tool} on the run it returns."
+    ),
+    "baseline_differs": (
+        "Running the detection again without injections did not give the flare table stored for this run, so no "
+        "completeness was computed. The stored files may have been changed, or the result depends on the machine. "
+        "The log has the details."
+    ),
+    "no_scatter": (
+        "The light curve of this run has no usable flux level or scatter, so synthetic flares cannot be scaled."
     ),
 }
 _CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")

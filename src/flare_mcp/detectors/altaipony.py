@@ -228,3 +228,147 @@ def flare_table(flc: object) -> tuple[list[str], list[dict]]:
     columns = [str(c) for c in flc.flares.columns]
     rows = [{c: _plain(v) for c, v in zip(columns, values)} for values in flc.flares.itertuples(index=False)]
     return columns, rows
+
+
+# ---- injection and recovery, for estimate_completeness ----
+
+CLIPPED_STATS = "altaipony.utils.clipped_stats"
+FLARE_MODEL = "altaipony.fakeflares.flare_model"
+TEMPLATE_ED = "altaipony.fakeflares.template_equivalent_duration"
+MATCH_FLARES = "altaipony.fakeflares.match_flares"
+THREAD_LIMIT = "threadpoolctl.threadpool_limits"
+
+
+def _raw_flux(flc: object) -> object:
+    """The raw flux of ``flc`` as float64, masked values as NaN. remove_nans has dropped the cadences
+    without flux, so nothing is masked in practice; the mask is honored all the same."""
+    import numpy as np
+
+    flux = flc.flux
+    values = np.asarray(getattr(flux, "unmasked", flux).value, dtype=float)
+    return np.where(np.asarray(getattr(flux, "mask", False)), np.nan, values)
+
+
+def flux_level(flc: object) -> float:
+    """The flux level the synthetic flares are scaled by: the first value (the clipped median) that
+    AltaiPony's clipped_stats returns for the raw flux. FlareLightCurve.find_iterative_median would
+    be AltaiPony's own choice, but before detrending it raises a unit error on SPOC light curves."""
+    from altaipony.utils import clipped_stats
+
+    return float(clipped_stats(_raw_flux(flc))[0])
+
+
+def inject(
+    flc: object, flares: list[dict], level: float, periods: list, calls: list | None = None
+) -> tuple[object, list[dict]]:
+    """A deep copy of ``flc`` with the synthetic ``flares`` (each with peak_time in BTJD days,
+    fwhm_d and ampl) added to its raw flux, and per flare its ed_inj_s and max_sampled.
+
+    The flux added is the sum of AltaiPony's flare_model templates over the whole cleaned time grid
+    times ``level``. The sum flux + templates x level is computed in float64 and cast back
+    explicitly to the dtype lightkurve read (a SPOC file holds big-endian float32), then written
+    into the copy's own flux column, the column FlareLightCurve.detrend reads; the unit, any mask,
+    flux_err and ``flc`` itself are left as they are. ed_inj_s is AltaiPony's
+    template_equivalent_duration over the continuous period of ``periods`` ((lo, hi) index pairs,
+    hi exclusive) that holds the peak; max_sampled is the largest template value on the grid.
+    ``calls``, when given, gets the calls as they are entered, so it holds them even on a raise."""
+    import copy
+
+    import numpy as np
+    from altaipony.fakeflares import flare_model, template_equivalent_duration
+
+    from flare_mcp.completeness_procedure import MODEL
+
+    calls = [] if calls is None else calls
+    time = np.asarray(flc.time.value, dtype=float)
+    added = np.zeros(time.size)
+    made = []
+    for flare in flares:
+        peak = flare["peak_time"]
+        calls.append(FLARE_MODEL)
+        template = np.asarray(flare_model(MODEL, time, peak, flare["fwhm_d"], flare["ampl"]), dtype=float)
+        holding = [(lo, hi) for lo, hi in periods if time[lo] <= peak <= time[hi - 1]]
+        if not holding:
+            raise ValueError("the peak of a synthetic flare is outside every continuous period")
+        lo, hi = holding[0]
+        calls.append(TEMPLATE_ED)
+        ed = template_equivalent_duration(time[lo:hi], template[lo:hi])
+        made.append({"ed_inj_s": float(ed), "max_sampled": float(template.max())})
+        added += template
+    injected = copy.deepcopy(flc)
+    column = injected["flux"]
+    summed = _raw_flux(flc) + added * level
+    # The data under the mask, in place: the column keeps its class, unit, dtype and mask.
+    getattr(column, "unmasked", column).value[:] = summed.astype(column.dtype)
+    return injected, made
+
+
+def match(peak_times: list[float], flc: object) -> list[dict]:
+    """AltaiPony's match_flares, unchanged, of the injected peak times against the flares found in
+    ``flc``: per injected flare, in order, whether it was recovered and the matched detection's
+    tstart, tstop, ed_rec and ampl_rec as plain values (None when missed)."""
+    import pandas as pd
+    from altaipony.fakeflares import match_flares
+
+    matched, _ = match_flares(pd.DataFrame({"peak_time": [float(p) for p in peak_times]}), flc.flares)
+    keys = ("tstart", "tstop", "ed_rec", "ampl_rec")
+    return [
+        {"recovered": bool(row["recovered"]), **{key: _plain(row[key]) for key in keys}}
+        for row in matched.to_dict("records")
+    ]
+
+
+def injection_steps(made: set[str]) -> list[dict]:
+    """The record of the injection calls actually entered: ``made`` holds the call names noted as
+    they were entered (see inject's ``calls``), in the worker and in every pass. A call no pass
+    reached is left out. Detrending and search are recorded by search() itself."""
+    from altaipony.fakeflares import flare_model_mendoza2022
+    from altaipony.utils import clipped_stats
+
+    from flare_mcp.completeness_procedure import MODEL, PASS_THREADS
+
+    steps = [
+        {
+            "step": ("limit the linear-algebra library to this many threads around each pass of detrending and "
+                     "search (the pass without injections and each round's), then restore it"),
+            "library": "threadpoolctl",
+            "call": THREAD_LIMIT,
+            "arguments": {"limits": PASS_THREADS},
+            "defaults_in_effect": {},
+        },
+        {
+            "step": "the flux level: the clipped median of the raw flux (float64, masked values as NaN)",
+            "library": "altaipony",
+            "call": CLIPPED_STATS,
+            "arguments": {},
+            "defaults_in_effect": {CLIPPED_STATS: _defaults(clipped_stats, ("a",))},
+        },
+        {
+            "step": ("the template of each synthetic flare at the time stamps (BTJD days), with its drawn peak time, "
+                     "FWHM in days and amplitude; the templates times the flux level are added to the raw flux of a "
+                     "copy, which is then detrended and searched as in the steps above"),
+            "library": "altaipony",
+            "call": FLARE_MODEL,
+            "arguments": {"model": MODEL},
+            "defaults_in_effect": {
+                "altaipony.fakeflares.flare_model_mendoza2022": _defaults(
+                    flare_model_mendoza2022, ("t", "tpeak", "fwhm", "ampl")
+                )
+            },
+        },
+        {
+            "step": "ed_inj_s: the template summed over the continuous period that holds the peak",
+            "library": "altaipony",
+            "call": TEMPLATE_ED,
+            "arguments": {},
+            "defaults_in_effect": {},
+        },
+        {
+            "step": "match the injected peak times to the flares found in the same pass",
+            "library": "altaipony",
+            "call": MATCH_FLARES,
+            "arguments": {},
+            "defaults_in_effect": {},
+        },
+    ]
+    return [s for s in steps if s["call"] in made]

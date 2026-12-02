@@ -1,7 +1,8 @@
 """Every figure flare-mcp draws. Imported only by the worker, never by the server.
 
 Figures plot library outputs only (lightkurve's light curve, AltaiPony's detrended flux,
-model, iterative median and flare table) plus the declared peak time from derived.py. One
+model, iterative median and flare table) plus the declared peak time from derived.py and the
+declared recovery table of completeness_procedure.py. One
 style for all of them: the width of one journal column, labeled axes with units, the
 Okabe and Ito color-blind-safe palette with every color backed by a marker or line style,
 nothing that is only in a title, and each figure saved as a vector PDF and a PNG with the run
@@ -259,4 +260,60 @@ def qpp_spectrum(
         ax.set_ylabel("Normalized Fourier power")
         ax.text(0.02, 0.04, f"window {tau}, seed {seed}", transform=ax.transAxes, va="bottom", ha="left")
         ax.legend(loc="upper right", fontsize=preset.font_size_pt - 2)
+        return _save(fig, stem, description, preset, preview=preview)
+
+
+# Marker, line style and color of each FWHM bin of the recovery table (up to five at 20 s), so the
+# bins differ without color.
+_DURATION_STYLES = (("o", "-", BLUE), ("s", "--", VERMILLION), ("^", "-.", GREEN), ("D", ":", ORANGE),
+                    ("v", (0, (5, 1, 1, 1, 1, 1)), BLACK))
+
+
+def recovery(
+    stem: Path,
+    *,
+    table: list[dict],
+    description: str,
+    preview: bool = False,
+    journal: str = DEFAULT_JOURNAL,
+) -> list[Path]:
+    """The fraction of synthetic flares recovered against amplitude over scatter, one line per FWHM
+    bin, from estimate_completeness's table (cells with fwhm_lo_min, fwhm_hi_min,
+    ampl_over_scatter_lo, ampl_over_scatter_hi, injected, fraction, fraction_low, fraction_high).
+    Each point sits at the geometric center of its amplitude bin on a log axis, with astropy's
+    interval as error bars; empty cells are left out."""
+    preset = JOURNALS[journal]
+    durations = list(dict.fromkeys((c["fwhm_lo_min"], c["fwhm_hi_min"]) for c in table))
+    edges = sorted({c["ampl_over_scatter_lo"] for c in table} | {c["ampl_over_scatter_hi"] for c in table})
+    with plt.rc_context(_style(preset)):
+        fig, ax = _figure(preset, 60, 1)
+        drawn = False
+        for i, (lo, hi) in enumerate(durations):
+            cells = [c for c in table if (c["fwhm_lo_min"], c["fwhm_hi_min"]) == (lo, hi) and c["injected"]]
+            if not cells:
+                continue
+            x = [np.sqrt(c["ampl_over_scatter_lo"] * c["ampl_over_scatter_hi"]) for c in cells]
+            y = [c["fraction"] for c in cells]
+            # Clamped at zero: the interval's ends and the fraction are computed separately, and an
+            # error bar cannot have a negative length.
+            below = [max(0.0, c["fraction"] - c["fraction_low"]) for c in cells]
+            above = [max(0.0, c["fraction_high"] - c["fraction"]) for c in cells]
+            marker, line, color = _DURATION_STYLES[i % len(_DURATION_STYLES)]
+            ax.errorbar(x, y, yerr=[below, above], marker=marker, linestyle=line, ms=3, capsize=1.5, color=color,
+                        label=f"FWHM {lo:.3g}-{hi:.3g} min")
+            drawn = True
+        ax.set_xscale("log")
+        if edges:
+            ax.set_xlim(edges[0], edges[-1])
+            ax.set_xticks(edges)
+            ax.set_xticklabels([f"{e:g}" for e in edges])
+            ax.minorticks_off()
+        ax.set_ylim(-0.05, 1.05)
+        ax.set_xlabel("Amplitude / scatter")
+        ax.set_ylabel("Fraction recovered")
+        if drawn:
+            ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1,
+                      fontsize=preset.font_size_pt - 2)
+        else:
+            ax.text(0.5, 0.5, "No scored injections", transform=ax.transAxes, ha="center", va="center")
         return _save(fig, stem, description, preset, preview=preview)

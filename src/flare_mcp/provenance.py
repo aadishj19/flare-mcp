@@ -187,6 +187,31 @@ def qpp_run_id(
     )
 
 
+def completeness_run_id(
+    *,
+    detection_run_id: str,
+    data_checksum: str,
+    rounds: int,
+    procedure: dict,
+    libraries: dict | None = None,
+    project_version: str = __version__,
+) -> str:
+    """Id of one estimate_completeness result: the detection run, the data file, the number of
+    rounds, every procedure setting, and the library and project versions. The number of worker
+    processes is not in it: the rounds give the same numbers however many run side by side."""
+    return _digest(
+        {
+            "kind": "completeness",
+            "detection_run_id": detection_run_id,
+            "data_checksum": data_checksum,
+            "rounds": rounds,
+            "procedure": _require_dict(procedure, "procedure"),
+            "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
+            "flare_mcp": project_version,
+        }
+    )
+
+
 def home_relative(path: Path, home: Path) -> str:
     """Path as stored in provenance: relative to FLARE_MCP_HOME, so it holds no username."""
     return Path(path).resolve().relative_to(Path(home).resolve()).as_posix()
