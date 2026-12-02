@@ -744,6 +744,22 @@ def test_effective_parameters_hold_every_setting():
     }
 
 
+def test_prepare_then_search_is_the_whole_detection(tmp_path):
+    path = synthetic.write_spoc_file(
+        tmp_path / synthetic.product_name(TIC, SECTOR, 120), tic=TIC, sector=SECTOR, cadence=120, days=DAYS[120],
+        flares=PEAKS[120],
+    )
+    parameters = altaipony.effective_parameters(120)
+    flc, steps = altaipony.detect(path, parameters)
+    prepared, first = altaipony.prepare(path, parameters)
+    assert prepared.detrended_flux is None  # not detrended yet
+    searched, second = altaipony.search(prepared, parameters)
+    assert first + second == steps
+    assert [s["call"] for s in second] == ["FlareLightCurve.detrend", "FlareLightCurve.find_flares"]
+    assert altaipony.flare_table(searched) == altaipony.flare_table(flc)
+    assert len(searched.flares) == len(PEAKS[120])
+
+
 def test_the_bitmask_is_lightkurve_2_6_default():
     # The number the scored settings used. If lightkurve changes its default again, this
     # test says so; the server keeps using 17087 either way.

@@ -122,15 +122,12 @@ def _read_defaults(arguments: dict) -> dict:
     return {"lightkurve.io.tess.read_tess_lightcurve": _defaults(read_tess_lightcurve, arguments)}
 
 
-def detect(path: Path, parameters: dict) -> tuple[object, list[dict]]:
-    """Read, clean, detrend and search one light-curve file. Returns AltaiPony's
-    FlareLightCurve after find_flares and the record of every call made."""
-    from altaipony import altai
-    from altaipony.detrending import custom_detrending
-    from altaipony.flarelc import FlareLightCurve
+def prepare(path: Path, parameters: dict) -> tuple[object, list[dict]]:
+    """Read and clean one light-curve file and convert it. Returns AltaiPony's FlareLightCurve,
+    not yet detrended, and the record of every call made."""
     from altaipony.lcio import to_flare_lightcurve
 
-    clean, detrend, find = parameters["clean"], parameters["detrend"], parameters["find_flares"]
+    clean = parameters["clean"]
     read_args = {"quality_bitmask": clean["quality_bitmask"], "flux_column": clean["flux_column"]}
     set_stage("lightkurve.read")
     lc = _read(path, read_args)
@@ -147,7 +144,22 @@ def detect(path: Path, parameters: dict) -> tuple[object, list[dict]]:
         set_stage(stage)
         flc = to_flare_lightcurve(lc)
         steps.append(_step("convert to an AltaiPony light curve", "altaipony", stage, {}, len(flc), {}))
-        stage = "FlareLightCurve.detrend"
+    except Exception as exc:  # library text can carry local paths, so only the class name is kept
+        raise TaskError("library_failed", stage, type(exc).__name__) from exc
+    return flc, steps
+
+
+def search(flc: object, parameters: dict) -> tuple[object, list[dict]]:
+    """Detrend ``flc`` (AltaiPony does it in place) and search it for flares. Returns AltaiPony's
+    FlareLightCurve after find_flares and the record of the two calls."""
+    from altaipony import altai
+    from altaipony.detrending import custom_detrending
+    from altaipony.flarelc import FlareLightCurve
+
+    detrend, find = parameters["detrend"], parameters["find_flares"]
+    steps: list[dict] = []
+    stage = "FlareLightCurve.detrend"
+    try:
         set_stage(stage)
         flc.detrend(**detrend)
         # detrend() with no func calls custom_detrending at this AltaiPony commit.
@@ -171,6 +183,14 @@ def detect(path: Path, parameters: dict) -> tuple[object, list[dict]]:
     except Exception as exc:  # library text can carry local paths, so only the class name is kept
         raise TaskError("library_failed", stage, type(exc).__name__) from exc
     return flc, steps
+
+
+def detect(path: Path, parameters: dict) -> tuple[object, list[dict]]:
+    """Read, clean, detrend and search one light-curve file (prepare, then search). Returns
+    AltaiPony's FlareLightCurve after find_flares and the record of every call made."""
+    flc, steps = prepare(path, parameters)
+    flc, found = search(flc, parameters)
+    return flc, steps + found
 
 
 def read_unmasked(path: Path) -> tuple[object, dict]:
