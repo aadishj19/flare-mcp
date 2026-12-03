@@ -203,9 +203,18 @@ def test_rankings_where_no_star_passes_store_a_ranking_without_ranked_stars(temp
     assert checkpoint(isolated_home, prepared)["stars"][0]["status"] == procedure.NOT_RESOLVED
 
 
-def test_two_targets_of_one_star_are_counted_once_under_the_first(template, isolated_home):
+def test_two_targets_of_one_star_are_counted_once_under_the_first(template, isolated_home, monkeypatch):
     pairs_only(template, isolated_home, (101,))
+    searched = []
+    real = rank.observations.find_observations
+
+    def find_observations(target):  # counted here: a second call would be answered by the search cache
+        searched.append(target)
+        return real(target)
+
+    monkeypatch.setattr(rank.observations, "find_observations", find_observations)
     _, result = ranking(isolated_home, ["Star A", "Twin A", "TIC 101"], sectors=[11])
+    assert searched == ["TIC 101"]
     assert [(r["target"], r["tic_id"]) for r in result["ranked"]] == [("Star A", 101)]
     assert result["not_comparable"] == [] and result["pairs"]["total"] == 1
     assert [c for c in rf.calls(isolated_home) if not c.startswith("product")] == [
@@ -251,17 +260,51 @@ def test_no_scatter_after_a_detection_keeps_its_flares_and_is_tried_again_once_i
     assert again["not_comparable"][0]["flares_above"] == rf.counted_flares(101)
 
 
-def test_products_that_cannot_be_used_are_listed_and_not_tried_again(template, isolated_home):
-    prepared, result = ranking(isolated_home, ["TIC 104", "TIC 107", "TIC 106"], sectors=[11])
+def test_products_that_cannot_be_used_are_listed_and_not_tried_again_within_the_search_cache(
+    template, isolated_home, monkeypatch
+):
+    downloads = []
+    real_download = flares._download
+
+    def download(rows, folder):
+        downloads.append(int(rows[0]["target_name"]))
+        return real_download(rows, folder)
+
+    monkeypatch.setattr(flares, "_download", download)
+    targets = ["TIC 104", "TIC 107", "TIC 106"]
+    prepared, result = ranking(isolated_home, targets, sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
     reasons = {r["tic_id"]: r["reason"] for r in result["not_comparable"]}
     assert reasons == {104: rank.SEVERAL, 107: rank.UNREADABLE, 106: procedure.NO_LIGHT_CURVE}
-    assert result["archive_dependent"]  # a sector without a light curve rests on the archive
+    assert result["archive_dependent"]  # pairs without a detection rest on the archive
     saved = checkpoint(isolated_home, prepared)["cannot"]
     assert [(e["tic_id"], e["reason"], e["detection_run_id"]) for e in saved] == [
         (104, rank.SEVERAL, None), (107, rank.UNREADABLE, None)]  # no SPOC light curve: from the roster
     # lightkurve could not read the file twice: it was downloaded once more (flares.run does that).
-    assert rf.calls(isolated_home).count("product 107 11") == 1
+    assert downloads == [107, 107]
     assert result["pairs"] == {"total": 3, "measured": 0, "cannot": 3, "passing": 0}
+
+    # Within the search cache the ranking is current, and made again (its folder removed) it tries
+    # neither pair again.
+    searched = datetime.fromisoformat(result["searched_at_oldest"])
+    within = searched + timedelta(days=6)
+    assert rank.find_run(isolated_home, rid, now=within) == result
+    shutil.rmtree(store.run_dir(isolated_home, rid))
+    (isolated_home / "rank_calls.txt").unlink()
+    _, again = ranking(isolated_home, targets, sectors=[11], now=within)
+    assert again["not_comparable"] == result["not_comparable"] and downloads == [107, 107]
+    assert not any(c.startswith(("product", "search_mast")) for c in rf.calls(isolated_home))
+
+    # After it the stars' archive answers are old, and the "cannot" entries go with them: both
+    # pairs are tried again.
+    after = searched + timedelta(days=7, seconds=1)
+    assert rank.find_run(isolated_home, rid, now=after) is None
+    _, last = ranking(isolated_home, targets, sectors=[11], now=after)
+    calls = rf.calls(isolated_home)
+    # The file kept from the second download is read first, then downloaded once more.
+    assert "product 104 11" in calls and "product 107 11" in calls and downloads == [107] * 3
+    assert {r["tic_id"]: r["reason"] for r in last["not_comparable"]} == reasons
+    assert len(checkpoint(isolated_home, prepared)["cannot"]) == 2
 
 
 def _fails_with(error):
@@ -283,6 +326,44 @@ def test_a_failed_detection_is_a_cannot_unless_the_machine_failed(isolated_home,
     else:
         _, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
         assert result["not_comparable"][0]["reason"] == rank.DETECTION_FAILED
+
+
+@pytest.mark.parametrize(("which", "error"), [("every", MemoryError), ("unmasked", OSError)])
+def test_a_machine_failure_in_a_read_stops_the_job_and_is_never_stored_as_unreadable(
+    isolated_home, monkeypatch, which, error
+):
+    """lightkurve.read turns every exception into Unreadable: a MemoryError at every read (also
+    after the second download), or an OSError only in the unmasked re-read for the plots after
+    the detection, is the machine and stops the job."""
+    import lightkurve
+
+    real = lightkurve.read
+
+    def read(path, **kwargs):
+        if which == "every" or kwargs.get("quality_bitmask") == "none":
+            raise error()
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(lightkurve, "read", read)
+    with pytest.raises(TaskError) as caught:
+        ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert caught.value.record() == {"code": "library_failed", "stage": "lightkurve.read", "class": error.__name__}
+    prepared = rank.prepare(["TIC 105"], rf.CADENCE, rf.MIN_ED, [11])
+    assert checkpoint(isolated_home, prepared)["cannot"] == []
+    assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"]) is None
+
+
+@pytest.mark.parametrize("code", ["search_failed", "download_failed", "download_incomplete", "no_product"])
+def test_an_archive_failure_in_a_detection_stops_the_job(isolated_home, monkeypatch, code):
+    def fails(params, folder):
+        raise TaskError(code, "search")
+
+    monkeypatch.setattr(flares, "run", fails)
+    with pytest.raises(TaskError) as caught:
+        ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert (caught.value.code, caught.value.stage) == ("rank_archive", "search")
+    prepared = rank.prepare(["TIC 105"], rf.CADENCE, rf.MIN_ED, [11])
+    assert checkpoint(isolated_home, prepared)["cannot"] == []
 
 
 @pytest.mark.parametrize("cause", [OSError, ValueError])
@@ -321,6 +402,72 @@ def test_an_injection_table_cut_to_its_header_is_a_cannot_for_this_job_only(temp
     assert row_of(result, 102)["reason"] == rank.MISMATCH and builds(isolated_home) == []
     assert [r["tic_id"] for r in result["ranked"]] == [101]
     assert checkpoint(isolated_home, template["prepared"])["cannot"] == []  # looked at again next time
+    # The detection itself reads, so the star keeps its flares and days, and the pair names it.
+    row = row_of(result, 102)
+    assert row["flares_above"] == rf.counted_flares(102)
+    assert row["observing_days"] == pytest.approx(rf.unflagged_cadences(102) * rf.CADENCE / DAY, rel=1e-12)
+    old, new = (next(p for p in r["pair_runs"] if p["tic_id"] == 102) for r in (template["result"], result))
+    assert new == {**old, "completeness_run_id": None, "injections_sha256": None}
+    assert result["archive_dependent"] and rank.find_run(isolated_home, params["rank_run_id"]) == result
+
+
+def _rewrite_csv(path, change):
+    """Rewrite the table at ``path`` with ``change(rows)`` applied to its rows (the header first)."""
+    with open(path, newline="") as handle:
+        rows = list(csv.reader(handle))
+    change(rows)
+    with open(path, "w", newline="") as handle:
+        csv.writer(handle).writerows(rows)
+
+
+def _detection_table(home, tic):
+    params = flares.build_params(tic, rf.SECTOR, rf.CADENCE, altaipony.effective_parameters(rf.CADENCE))["params"]
+    return store.run_dir(home, params["run_id"]) / "flares.csv"
+
+
+@pytest.mark.parametrize("table", ["flares.csv", "injections.csv"])
+def test_a_table_cut_short_is_a_mismatch_and_not_a_rate_of_zero(template, isolated_home, table):
+    """A flare table cut to its header disagrees with the detection's own count, and the star gets
+    no counts; an injection table cut short leaves the detection's counts. Either way the ranking
+    is looked at again once the search cache expires, though the stars are TIC ids with named
+    sectors."""
+    pairs_only(template, isolated_home, (101,))
+    detection, data, injections = rf.pair_folders(isolated_home, 101)
+    path = detection / table if table == "flares.csv" else injections / table
+    _rewrite_csv(path, lambda rows: rows.__delitem__(slice(1, None)))
+    prepared, result = ranking(isolated_home, ["TIC 101"], sectors=[11])
+    row = result["not_comparable"][0]
+    counted = rf.counted_flares(101) if table == "injections.csv" else None
+    assert (row["reason"], row["flares_above"], result["ranked"]) == (rank.MISMATCH, counted, [])
+    assert (result["pair_runs"][0]["detection_run_id"] is None) == (table == "flares.csv")
+    assert builds(isolated_home) == [] and result["archive_dependent"]
+    far = datetime.now(timezone.utc) + timedelta(days=365)
+    assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) is None
+
+
+def test_a_damaged_flare_cell_after_a_detection_is_a_mismatch_each_time(template, isolated_home, monkeypatch):
+    """A "cannot" with a detection whose flare table has a damaged cell no longer holds, and the
+    pair measured again ends as a mismatch without counts, on the next job too."""
+    from flare_mcp import completeness_procedure
+
+    pairs_only(template, isolated_home, (105,))
+    shutil.rmtree(rf.pair_folders(isolated_home, 105)[2])  # the injection test only
+    monkeypatch.setattr(completeness_procedure, "scatter", lambda flux: 0.0)
+    prepared, first = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert first["not_comparable"][0]["reason"] == rank.NO_SCATTER
+    assert checkpoint(isolated_home, prepared)["cannot"][0]["reason"] == rank.NO_SCATTER
+
+    def damage(rows):
+        rows[1][rows[0].index("ed_rec")] = "abc"
+
+    _rewrite_csv(_detection_table(isolated_home, 105), damage)
+    for _ in range(2):
+        shutil.rmtree(store.run_dir(isolated_home, prepared["params"]["rank_run_id"]), ignore_errors=True)
+        _, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+        row = result["not_comparable"][0]
+        assert (row["reason"], row["flares_above"]) == (rank.MISMATCH, None)
+        assert checkpoint(isolated_home, prepared)["cannot"] == []
+    assert not any(b.startswith("build_detection") for b in builds(isolated_home))
 
 
 # ---- what is stored, and when it is out of date ----
@@ -333,6 +480,7 @@ def test_a_ranking_that_rests_on_the_archive_goes_out_of_date_with_the_search_ca
     searched = datetime.fromisoformat(old["searched_at_oldest"])
     assert rank.find_run(isolated_home, rid) == old
     assert rank.find_run(isolated_home, rid, now=searched + timedelta(days=6.9)) == old
+    assert rank.find_run(isolated_home, rid, now=searched - timedelta(seconds=1)) is None  # an answer from the future
     later = searched + timedelta(days=7, seconds=1)
     assert rank.find_run(isolated_home, rid, now=later) is None
     # Redone at that clock: every star is searched again (the search cache is cleared, as it would
@@ -353,6 +501,13 @@ def test_a_ranking_of_named_sectors_of_tic_ids_does_not_rest_on_the_archive(temp
     assert not result["archive_dependent"]
     far = datetime.now(timezone.utc) + timedelta(days=365)
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) == result
+    # A name rests on the archive even with named sectors: MAST resolved it, or did not. So does a
+    # pair that could not be measured before a detection finished (two products listed).
+    for targets in (["Star A"], ["TIC 101", "Nowhere"], ["TIC 104"]):
+        prepared, result = ranking(isolated_home, targets, sectors=[11])
+        assert result["archive_dependent"], targets
+        assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) is None
+    assert not rank.valid_result({**result, "archive_dependent": False}, prepared["params"]["rank_run_id"])
 
 
 def test_a_replaced_data_file_makes_the_ranking_stale_and_only_that_pair_is_built_again(template, isolated_home):
@@ -385,13 +540,111 @@ def test_injection_rows_changed_with_the_same_counts_make_the_ranking_stale(temp
     assert builds(isolated_home) == [] and rank.find_run(isolated_home, params["rank_run_id"]) == result
 
 
-@pytest.mark.parametrize("damage", ["ranking.csv", "result.json"])
+def test_flare_rows_changed_with_the_same_count_make_the_ranking_stale(template, isolated_home):
+    copy_of(template, isolated_home)
+    params = template["prepared"]["params"]
+
+    def change(rows):  # a flare under min_ed measured a little larger: the count above it stays
+        column = rows[0].index("ed_rec")
+        low = min(rows[1:], key=lambda row: float(row[column]))
+        low[column] = repr(float(low[column]) * 1.01)
+
+    _rewrite_csv(_detection_table(isolated_home, 101), change)
+    detection = next(p["detection_run_id"] for p in template["result"]["pair_runs"] if p["tic_id"] == 101)
+    assert flares.find_run(isolated_home, detection) is not None  # the detection run itself is fine
+    assert rank.find_run(isolated_home, params["rank_run_id"]) is None
+    result = rank.run(params, isolated_home.parent / "job")
+    assert builds(isolated_home) == [] and result["ranked"] == template["result"]["ranked"]
+    assert rank.find_run(isolated_home, params["rank_run_id"]) == result
+
+
+def test_a_pair_whose_runs_change_before_the_ranking_is_written_is_done_again(template, isolated_home, monkeypatch):
+    pairs_only(template, isolated_home, (105,))
+    real = rank._at
+    replaced = []
+
+    def at(home, saved, done, total, tic, sector):
+        if total is not None and done == total and tic is None and not replaced:  # every pair done
+            replaced.append(rf.same_flares_other_bytes(isolated_home, 105))
+        return real(home, saved, done, total, tic, sector)
+
+    monkeypatch.setattr(rank, "_at", at)
+    prepared, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert replaced and builds(isolated_home) == ["build_detection 105 11", "build_completeness 105 11"]
+    assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"]) == result
+
+
+def test_runs_that_change_twice_while_read_stop_the_job(template, isolated_home, monkeypatch):
+    pairs_only(template, isolated_home, (105,))
+    real = rank._measure
+    changes = [rank._Changed(), rank._Changed()]
+
+    def measure(*args):
+        if changes:
+            raise changes.pop()
+        return real(*args)
+
+    monkeypatch.setattr(rank, "_measure", measure)
+    with pytest.raises(TaskError) as caught:
+        ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert (caught.value.code, caught.value.stage) == ("rank_changed", "ranking pairs")
+    changes.append(rank._Changed())  # once is done again
+    _, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert result["not_comparable"][0]["reason"] == procedure.NOT_TESTED and changes == []
+
+
+def test_a_held_cannot_must_name_the_detection_this_request_gives_the_pair(template, isolated_home):
+    pairs_only(template, isolated_home, (101, 105))
+    params = rank.prepare(["TIC 105"], rf.CADENCE, rf.MIN_ED, [11])["params"]
+    other = next(p for p in template["result"]["pair_runs"] if p["tic_id"] == 101)  # a run that is there
+    saved = {
+        "rank_run_id": params["rank_run_id"],
+        "stars": [{"target": "TIC 105", "tic_id": 105, "status": "pending", "sectors": None, "searched_at": None,
+                   "skipped_rows": None}],
+        "cannot": [{"tic_id": 105, "sector": 11, "reason": rank.NO_SCATTER,
+                    "detection_run_id": other["detection_run_id"], "data_checksum": other["data_checksum"]}],
+        "position": {"done": 0, "total": None, "tic_id": None, "sector": None},
+    }
+    store.write_atomic(store.rank_checkpoint(isolated_home, params["rank_run_id"]), saved)
+    assert rank.checkpoint_position(isolated_home, params) == saved["position"]  # a valid checkpoint
+    result = rank.run(params, isolated_home.parent / "job")
+    row = result["not_comparable"][0]
+    assert (row["reason"], row["flares_above"]) == (procedure.NOT_TESTED, rf.counted_flares(105))
+    assert builds(isolated_home) == [] and checkpoint(isolated_home, {"params": params})["cannot"] == []
+
+
+def test_the_job_that_made_a_ranking_delivers_it_whatever_the_age_of_its_archive_answers(
+    template, isolated_home, monkeypatch
+):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "0")
+    pairs_only(template, isolated_home, (105,))
+    prepared, result = ranking(isolated_home, ["TIC 105"])
+    rid = prepared["params"]["rank_run_id"]
+    assert result["archive_dependent"] and rank.find_run(isolated_home, rid) is None  # stale at once
+    assert rank.find_run(isolated_home, rid, check_age=False) == result
+    job = isolated_home / "jobs" / prepared["job_id"]
+    job.mkdir(parents=True)
+    (job / "params.json").write_text(json.dumps({"task": rank.TASK, "params": prepared["params"],
+                                                 "time_limit_s": 3600}))
+    (job / "status.json").write_text(json.dumps({"state": "done", "finished_at": 1.0}))
+    view, params, found = rank.job_outcome(isolated_home, prepared["job_id"])
+    assert (view.state, params, found) == ("done", prepared["params"], result)
+    # A job that did not finish itself does not deliver a stale ranking.
+    (job / "status.json").write_text(json.dumps({"state": "failed", "finished_at": 1.0, "error": {
+        "code": "rank_archive", "stage": "search", "class": None}}))
+    view, _, found = rank.job_outcome(isolated_home, prepared["job_id"])
+    assert (view.state, found) == ("failed", None)
+
+
+@pytest.mark.parametrize("damage", ["ranking.csv", "empty ranking.csv", "result.json"])
 def test_a_missing_table_or_a_broken_result_is_rebuilt_without_building_a_pair(template, isolated_home, damage):
     copy_of(template, isolated_home)
     params = template["prepared"]["params"]
-    path = store.run_dir(isolated_home, params["rank_run_id"]) / damage
+    path = store.run_dir(isolated_home, params["rank_run_id"]) / damage.removeprefix("empty ")
     if damage == "ranking.csv":
         path.unlink()
+    elif damage == "empty ranking.csv":
+        path.write_bytes(b"")
     else:
         path.write_text(json.dumps({**template["result"], "summary": 5}))
     assert rank.find_run(isolated_home, params["rank_run_id"]) is None
@@ -492,15 +745,24 @@ def test_a_checkpoint_is_read_only_when_it_fits_the_request_and_old_answers_are_
             {"target": "Nowhere", "tic_id": None, "status": "name not resolved", "sectors": None,
              "searched_at": now.isoformat(), "skipped_rows": None},
         ],
-        "cannot": [{"tic_id": 101, "sector": 12, "reason": rank.SEVERAL, "detection_run_id": None,
-                    "data_checksum": None}],
+        "cannot": [
+            {"tic_id": 101, "sector": 12, "reason": rank.SEVERAL, "detection_run_id": None, "data_checksum": None},
+            {"tic_id": 103, "sector": 11, "reason": rank.UNREADABLE, "detection_run_id": None, "data_checksum": None},
+            {"tic_id": 103, "sector": 12, "reason": rank.NO_SCATTER, "detection_run_id": "0123456789abcdef",
+             "data_checksum": "sha256:" + "0" * 64},
+        ],
         "position": {"done": 1, "total": 3, "tic_id": 101, "sector": 11},
     }
     store.write_atomic(store.rank_checkpoint(isolated_home, params["rank_run_id"]), saved)
     assert rank.checkpoint_position(isolated_home, params) == saved["position"]
     loaded = rank._load_checkpoint(isolated_home, params, now, 7)
     assert [s["status"] for s in loaded["stars"]] == ["resolved", "pending", "pending"]
-    assert loaded["stars"][1]["tic_id"] is None and loaded["cannot"] == saved["cannot"]
+    # The "cannot" without a detection of Star B, whose answer is old, goes with it; the one with a
+    # detection stays (it holds while its run does).
+    assert loaded["stars"][1]["tic_id"] is None and loaded["cannot"] == [saved["cannot"][0], saved["cannot"][2]]
+    # Two days earlier, the answer for TIC 101 is from the future and not fresh; Star B's is 6 days old.
+    assert [s["status"] for s in rank._load_checkpoint(isolated_home, params, now - timedelta(days=2), 7)[
+        "stars"]] == ["pending", "resolved", "pending"]
     for change in (
         lambda c: c.update(rank_run_id="0" * 16),
         lambda c: c["stars"].pop(),
@@ -519,6 +781,22 @@ def test_a_checkpoint_is_read_only_when_it_fits_the_request_and_old_answers_are_
         assert rank.checkpoint_position(isolated_home, params) is None
         fresh = rank._load_checkpoint(isolated_home, params, now, 7)
         assert [s["status"] for s in fresh["stars"]] == ["pending"] * 3 and fresh["cannot"] == []
+
+
+def test_a_table_that_names_a_column_twice_does_not_match(isolated_home):
+    rid = "0123456789abcdef"
+    store.run_dir(isolated_home, rid).mkdir(parents=True)
+    path = store.run_dir(isolated_home, rid) / "flares.csv"
+
+    def finder(home, run):
+        return {"run": run}
+
+    path.write_text("ed_rec,tstart\n5.0,1.0\n")
+    assert rank._read_table(isolated_home, finder, rid, "flares.csv", ("ed_rec",))[1] == [
+        {"ed_rec": "5.0", "tstart": "1.0"}]
+    path.write_text("ed_rec,tstart,ed_rec\n5.0,1.0,50.0\n")  # csv.DictReader would read the last copy
+    with pytest.raises(rank._Mismatch):
+        rank._read_table(isolated_home, finder, rid, "flares.csv", ("ed_rec",))
 
 
 def test_the_checkpoint_folder_counts_toward_the_disk_limit(isolated_home):
@@ -689,6 +967,9 @@ def test_a_damaged_ranking_is_never_served(template):
         lambda r: r["warnings"].append("x" * (rank.WARNING_MAX + 1)),
         lambda r: r.update(warnings=["x" * 500] * 4),
         lambda r: r.update(warnings=["x"] * 6),
+        lambda r: r["warnings"].append("café"),
+        lambda r: r.update(summary=r["summary"] + "\x01"),
+        lambda r: r["provenance"]["steps"][0].update(step="≥ min_ed"),
         lambda r: r.update(min_ed_s=9.0),
         lambda r: r.update(min_ed_s=8),
         lambda r: r.update(cadence_s=20),
@@ -709,7 +990,9 @@ def test_a_damaged_ranking_is_never_served(template):
         lambda r: r["ranked"][0].update(observing_days=r["ranked"][0]["observing_days"] + 1e-9),
         lambda r: r["ranked"][0].update(rate_low=r["ranked"][0]["rate_per_day"] * 1.01),
         lambda r: r["ranked"][0].update(rate_high=float("nan")),
+        lambda r: r["ranked"][0].update(rate_high=float("inf")),
         lambda r: r["ranked"][0].update(band_matched=1),
+        lambda r: r["ranked"][0].update(band_matched=r["ranked"][0]["band_injected"] + 1),
         lambda r: r["ranked"][0].update(band_injected=9),
         lambda r: r["ranked"][0].update(ed_ratio_median=-1.0),
         lambda r: r["ranked"][0].update(reason="no"),

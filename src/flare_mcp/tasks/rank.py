@@ -12,7 +12,8 @@ The pair runs are ordinary runs of those two tasks, with the run ids a direct re
 they are shared with direct requests and between rankings. What a ranking request has done so far
 (its roster and the pairs that cannot be measured) is kept in a checkpoint, rank/<ranking id>.json,
 so that calling again with the same arguments goes on with what is left and asks the archive
-nothing twice. The ranking itself belongs to its request, like every other result.
+nothing twice while its answers are younger than the search cache. The ranking itself belongs to
+its request, like every other result.
 """
 
 import csv
@@ -88,8 +89,9 @@ _PARAM_KEYS = {
 }
 
 # Why a star-sector could not be measured. The first group is kept in the checkpoint, so a
-# continued job does not try the pair again; WITH_DETECTION of them keep the finished detection
-# (and the star's raw counts include it).
+# continued job does not try the pair again: WITH_DETECTION of them keep the finished detection
+# (and the star's raw counts include it) while that run is there with its data checksum; the
+# others no longer than their star's archive answer (_load_checkpoint).
 SEVERAL = "more than one SPOC light curve in this sector"
 BAD_NAME = "MAST gave a file name that is not this light curve"
 WRONG_STAR = "the downloaded file is not this star and sector"
@@ -100,7 +102,8 @@ NO_SCATTER = "no usable flux level or scatter for the injection test"
 NO_CADENCES = "no cadences left after cleaning"
 STORED_REASONS = (SEVERAL, BAD_NAME, WRONG_STAR, UNREADABLE, DETECTION_FAILED, BASELINE, NO_SCATTER, NO_CADENCES)
 WITH_DETECTION = (BASELINE, NO_SCATTER, NO_CADENCES)
-# For this job only: looked at again the next time.
+# For this job only, never in the checkpoint: the next job measures the pair again. A ranking with
+# it is archive_dependent, so a stored one is made again once its archive answers expire.
 MISMATCH = "the stored run does not match its files"
 CANNOT_REASONS = (*STORED_REASONS, MISMATCH, procedure.NO_LIGHT_CURVE)
 STAR_REASONS = (procedure.UNDER, procedure.NOT_TESTED, procedure.NOT_RESOLVED, *CANNOT_REASONS)
@@ -128,9 +131,11 @@ WARNING_MAX = 600
 WARNINGS_TOTAL_MAX = 1800
 NAMES_LISTED = 10  # name -> TIC pairs in one warning, at most
 TIME_TEXT_MAX = 40
+RATE_MAX = 1e9  # the largest rate or interval end, per day, a stored ranking may hold
 _FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z0-9_]+\.(?:csv|json|pdf|png))")
 _CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
+_FOUND_RE = re.compile(r"AltaiPony found ([0-9]{1,9}) flares? in ")  # the start of a detection's summary
 _STEP_KEYS = {"step", "library", "call", "arguments", "defaults_in_effect"}
 
 
@@ -244,12 +249,17 @@ def params_problem(home: Path, job: str) -> str | None:
 
 def job_outcome(home: Path, job: str) -> tuple[JobView | None, dict | None, dict | None]:
     """(state, parameters, result) of a rank_flare_rates job, as flares.job_outcome: a job whose
-    ranking is there and current counts as done, whatever its own status says."""
+    ranking is there and current counts as done, whatever its own status says. A job that is done
+    itself gets its ranking also when its archive answers are older than the search cache by now
+    (with FLARE_MCP_SEARCH_CACHE_DAYS 0 they are at once), so the job that made a ranking can
+    always deliver it; a new rank_flare_rates call still judges their age and starts the job again."""
     view = read_job(home, job)
     if view is None:
         return None, None, None
     params = job_params(home, job)
     result = find_run(home, params["rank_run_id"]) if params else None
+    if result is None and params and view.state == "done":
+        result = find_run(home, params["rank_run_id"], check_age=False)
     if result is not None:
         view = JobView("done", started_mono=view.started_mono)
     return view, params, result
@@ -432,15 +442,21 @@ def _valid_checkpoint(saved: object, params: dict) -> bool:
 def _load_checkpoint(home: Path, params: dict, now: datetime, days: float) -> dict:
     """The request's checkpoint, or a new one when there is none that is valid for it. A star whose
     sector list is older than the search cache keeps it (``days``), and every name that was not
-    resolved, is pending again, so no archive answer is kept longer than the cache keeps one."""
+    resolved, is pending again, so no archive answer is kept longer than the cache keeps one. The
+    "cannot" entries without a detection of a star that is pending again are dropped with its
+    answer, so those pairs are run again: what MAST listed for them may have changed too."""
     saved = store.read_json(store.rank_checkpoint(home, params["rank_run_id"]))
     if not _valid_checkpoint(saved, params):
         return _new_checkpoint(params)
+    stale_tics = set()
     for index, star in enumerate(saved["stars"]):
         stale = star["status"] == procedure.NOT_RESOLVED or (
             star["status"] == RESOLVED and not _fresh(star["searched_at"], now, days))
         if stale:
+            stale_tics.add(star["tic_id"])
             saved["stars"][index] = _fresh_star(star["target"])
+    saved["cannot"] = [entry for entry in saved["cannot"]
+                       if entry["detection_run_id"] is not None or entry["tic_id"] not in stale_tics]
     return saved
 
 
@@ -556,7 +572,8 @@ class _Changed(Exception):
 
 
 class _Mismatch(Exception):
-    """A stored table is missing, lacks a column or disagrees with its result."""
+    """A stored table is missing, lacks a column or names one twice, has a damaged cell, or
+    disagrees with its result."""
 
 
 def _digest(path: Path) -> str | None:
@@ -584,7 +601,8 @@ def _read_table(home: Path, finder, rid: str, name: str, columns: tuple) -> tupl
         header = reader.fieldnames or []
     except (UnicodeDecodeError, csv.Error) as exc:
         raise _Mismatch from exc
-    if not set(columns) <= set(header):
+    # A column named twice would be read from its last copy only.
+    if len(set(header)) != len(header) or not set(columns) <= set(header):
         raise _Mismatch
     return first, rows, hashlib.sha256(data).hexdigest()
 
@@ -593,6 +611,13 @@ def _detection(home: Path, did: str, checksum: str | None) -> dict:
     """The detection run's flare rows, cadences after cleaning, data checksum and table digest."""
     found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"],
                                    procedure.FLARE_COLUMNS_READ)
+    # The detection result keeps its flare count only in its summary (flares._build writes it),
+    # and top_flares holds the largest of them, up to MAX_TOP_FLARES: a table cut short or grown
+    # disagrees with both.
+    count = _FOUND_RE.match(found["summary"])
+    if count is None or len(rows) != int(count.group(1)) or (
+            len(found["top_flares"]) != min(len(rows), flares.MAX_TOP_FLARES)):
+        raise _Mismatch
     prov = found["provenance"]
     if checksum is not None and prov["data_checksum"] != checksum:
         raise _Changed
@@ -622,11 +647,15 @@ def _outcome(tic: int, sector: int, record: dict, detection: dict | None = None,
 
 def _with_detection(tic: int, sector: int, reason: str, detection: dict, min_ed: float) -> dict:
     """A pair that cannot be measured although its detection finished: the star's raw counts
-    include the detection's flares and cadences (none when no cadence was left)."""
-    if detection["cadences"] > 0:
-        record = procedure.sector_cannot(reason, detection["rows"], detection["cadences"], min_ed)
-    else:
-        record = procedure.sector_cannot(reason)
+    include the detection's flares and cadences (none when no cadence was left). A damaged cell
+    in its flare table raises _Mismatch."""
+    try:
+        if detection["cadences"] > 0:
+            record = procedure.sector_cannot(reason, detection["rows"], detection["cadences"], min_ed)
+        else:
+            record = procedure.sector_cannot(reason)
+    except ValueError as exc:
+        raise _Mismatch from exc
     return _outcome(tic, sector, record, detection, store_reason=True)
 
 
@@ -637,11 +666,13 @@ def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
     if exc.code in _CANNOT_CODES:
         return _CANNOT_CODES[exc.code]
     if exc.code == "library_failed":
-        if exc.stage == "lightkurve.read":  # unreadable after the one re-download flares.run does
-            return UNREADABLE
+        # A MemoryError or OSError anywhere in the chain is the machine, not the file or the
+        # library, whatever the stage: lightkurve.read wraps every exception as Unreadable.
         chain = completeness.machine_failure(exc)
         if not chain:
-            return DETECTION_FAILED
+            # lightkurve.read: the first read failed again after flares.run downloaded the file once
+            # more, or the unmasked re-read for the plots failed.
+            return UNREADABLE if exc.stage == "lightkurve.read" else DETECTION_FAILED
         print(f"rank_flare_rates: TIC {tic} sector {sector} stopped the job: {' <- '.join(chain)}", flush=True)
     raise exc
 
@@ -700,28 +731,47 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int) -> d
     return _outcome(tic, sector, record, detection, crid, sha, counts["failed_rounds"])
 
 
-def _held(home: Path, entry: dict, min_ed: float) -> dict | None:
-    """The outcome of a pair the checkpoint says cannot be measured, while that still holds: always
-    without a detection, and with one while its run is there with the recorded data checksum.
-    None when it no longer holds."""
-    tic, sector, reason = entry["tic_id"], entry["sector"], entry["reason"]
-    if entry["detection_run_id"] is None:
+def _held(home: Path, entry: dict, params: dict) -> dict | None:
+    """The outcome of a pair the checkpoint says cannot be measured, while that still holds:
+    without a detection always (_load_checkpoint drops such an entry with its star's archive
+    answer), and with one while it names the detection run this request gives the pair and that
+    run is there with the recorded data checksum and tables that read. None when it no longer
+    holds: the pair is then measured again."""
+    tic, sector, reason, did = entry["tic_id"], entry["sector"], entry["reason"], entry["detection_run_id"]
+    if did is None:
         return _outcome(tic, sector, procedure.sector_cannot(reason))
-    found = flares.find_run(home, entry["detection_run_id"])
+    if did != flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]["run_id"]:
+        return None
+    found = flares.find_run(home, did)
     if found is None or found["provenance"]["data_checksum"] != entry["data_checksum"]:
         return None
-    detection = _detection(home, entry["detection_run_id"], entry["data_checksum"])
-    return {**_with_detection(tic, sector, reason, detection, min_ed), "store": False}
+    try:
+        detection = _detection(home, did, entry["data_checksum"])
+        return {**_with_detection(tic, sector, reason, detection, params["min_ed"]), "store": False}
+    except (_Mismatch, ValueError):
+        return None
+
+
+def _mismatch(home: Path, params: dict, tic: int, sector: int) -> dict:
+    """A pair whose stored tables disagree with their results twice: with the detection's raw
+    counts when the detection itself reads, as for any pair whose detection finished, otherwise
+    without counts. Never kept in the checkpoint."""
+    did = flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]["run_id"]
+    try:
+        return {**_with_detection(tic, sector, MISMATCH, _detection(home, did, None), params["min_ed"]),
+                "store": False}
+    except (_Mismatch, _Changed):
+        return _outcome(tic, sector, procedure.sector_cannot(MISMATCH))
 
 
 def _pair(home: Path, folder: Path, params: dict, checkpoint: dict, tic: int, sector: int) -> dict:
     """One pair, done once more when its runs changed while read (a second time stops the job), and
-    a "cannot" for this job when a stored table disagrees with its result twice."""
+    a "cannot" for this job (_mismatch) when a stored table disagrees with its result twice."""
     for attempt in (0, 1):
         try:
             entry = next((e for e in checkpoint["cannot"] if (e["tic_id"], e["sector"]) == (tic, sector)), None)
             if entry is not None:
-                held = _held(home, entry, params["min_ed"])
+                held = _held(home, entry, params)
                 if held is not None:
                     return held
                 checkpoint["cannot"].remove(entry)
@@ -732,7 +782,7 @@ def _pair(home: Path, folder: Path, params: dict, checkpoint: dict, tic: int, se
                 raise TaskError("rank_changed", "ranking pairs") from exc
         except _Mismatch:
             if attempt:
-                return _outcome(tic, sector, procedure.sector_cannot(MISMATCH))
+                return _mismatch(home, params, tic, sector)
     raise AssertionError("unreachable")
 
 
@@ -922,6 +972,18 @@ def _plot(build: Path, rid: str, ranked: list[dict], not_ranked: list[dict], min
     return written, warnings
 
 
+def _archive_dependent(params: dict, outcomes: list[dict]) -> bool:
+    """True when the ranking rests on an archive answer, so that it goes out of date with the
+    search cache: the sectors were left out (MAST listed them), a target is a name (MAST gave its
+    TIC id, or did not resolve it), or a pair has no detection (no light curve listed, or a
+    "cannot" met before a detection finished) or did not match its stored files."""
+    return (
+        params["sectors"] is None
+        or any(_is_name(target) for target in params["targets"])
+        or any(o["detection_run_id"] is None or o["record"]["status"] == MISMATCH for o in outcomes)
+    )
+
+
 def _build(build: Path, params: dict, checkpoint: dict, outcomes: list[dict]) -> dict:
     rid, cadence, min_ed = params["rank_run_id"], params["cadence"], params["min_ed"]
     first, unresolved, merged = _stars(checkpoint)
@@ -996,11 +1058,7 @@ def _build(build: Path, params: dict, checkpoint: dict, outcomes: list[dict]) ->
         "pairs": pairs,
         "pair_runs": [{key: outcome[key] for key in PAIR_RUN_KEYS} for outcome in outcomes],
         "searched_at_oldest": min(stamps, key=_time),
-        "archive_dependent": (
-            params["sectors"] is None
-            or bool(unresolved)
-            or any(o["record"]["status"] == procedure.NO_LIGHT_CURVE for o in outcomes)
-        ),
+        "archive_dependent": _archive_dependent(params, outcomes),
         "declaration": procedure.DECLARATION,
         "caveat": procedure.CAVEAT,
         "warnings": _warnings(checkpoint, merged, first, outcomes) + plot_warnings,
@@ -1117,10 +1175,11 @@ def _valid_ranked(rows: object, cadence: int, targets: list[str]) -> bool:
             and _count(row["sectors_total"])
             and cadences is not None
             and type(rate) is float and rate == flares_above / days
-            and all(type(v) is float and math.isfinite(v) for v in (low, high))
+            and all(type(v) is float and math.isfinite(v) and v <= RATE_MAX for v in (rate, low, high))
             and 0 <= low <= rate < high
             and type(row["overlaps_next"]) is bool
             and _count(row["band_injected"]) and _count(row["band_matched"])
+            and row["band_matched"] <= row["band_injected"]
             and row["band_injected"] >= procedure.MIN_BAND_INJECTIONS * row["sectors_used"]
             and 2 * row["band_matched"] >= row["band_injected"]
             and (row["ed_ratio_median"] is None or _positive(row["ed_ratio_median"]))
@@ -1169,6 +1228,19 @@ def _valid_not_comparable(rows: object, cadence: int, targets: list[str]) -> boo
             seen_unresolved = True
         elif seen_unresolved:
             return False
+    return True
+
+
+def _plain_texts(value: object) -> bool:
+    """True when every text in ``value``, keys included, is printable ASCII, as run() writes every
+    one (validate_target takes ASCII names only). Its length is then the length the reply measures:
+    JSON writes any other character as an escape of 6 or 12 characters."""
+    if isinstance(value, str):
+        return value.isascii() and value.isprintable()
+    if isinstance(value, dict):
+        return all(_plain_texts(key) and _plain_texts(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_plain_texts(item) for item in value)
     return True
 
 
@@ -1230,7 +1302,13 @@ def valid_result(result: object, rid: str) -> bool:
             and {tic for tic, _ in keys} <= set(tics)
             and _time(result["searched_at_oldest"]) is not None
             and type(result["archive_dependent"]) is bool
-            and (result["archive_dependent"] or (prov["sectors"] is not None and len(tics) == len(rows)))
+            # What makes a ranking archive_dependent (_archive_dependent), as far as the result shows it.
+            and (result["archive_dependent"] or (
+                prov["sectors"] is not None
+                and len(tics) == len(rows)
+                and not any(_is_name(target) for target in targets)
+                and all(entry["detection_run_id"] is not None for entry in pair_runs)
+                and all(row["reason"] != MISMATCH for row in rows)))
             and result["declaration"] == procedure.DECLARATION
             and result["caveat"] == procedure.CAVEAT
             and isinstance(warnings, list)
@@ -1239,8 +1317,9 @@ def valid_result(result: object, rid: str) -> bool:
             and sum(map(len, warnings)) <= WARNINGS_TOTAL_MAX
             and _valid_files(result["files"], rid)
             and (len(prov["steps"]) == 1) == bool(ranked)
+            and _plain_texts(result)
         )
-        return bool(ok) and bool(json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8"))
+        return bool(ok) and bool(json.dumps(result, allow_nan=False).encode("ascii"))
     # OverflowError: math.isfinite of an integer too large for a float, which JSON can hold.
     except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError):
         return False
@@ -1255,30 +1334,41 @@ def _pairs_current(home: Path, result: dict) -> bool:
     return True
 
 
-def is_current(result: dict, home: Path, now: datetime | None = None) -> bool:
-    """Every listed file is there, every pair's runs are as they were read, and a ranking that
-    rests on what the archive did or did not have is younger than the search cache."""
-    if not all((home / name).is_file() for name in result["files"]):
+def _listed_file(path: Path) -> bool:
+    """A listed file is there when it is a file with at least one byte: every file of a ranking
+    has some, so an empty one is a write that did not finish."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
         return False
-    if result["archive_dependent"] and not _fresh(result["searched_at_oldest"], _now(now),
-                                                  load_config().search_cache_days):
+
+
+def is_current(result: dict, home: Path, now: datetime | None = None, check_age: bool = True) -> bool:
+    """Every listed file is there and not empty, every pair's runs are as they were read, and
+    (with ``check_age``) a ranking that rests on an archive answer is younger than the search
+    cache."""
+    if not all(_listed_file(home / name) for name in result["files"]):
+        return False
+    if check_age and result["archive_dependent"] and not _fresh(result["searched_at_oldest"], _now(now),
+                                                                load_config().search_cache_days):
         return False
     return _pairs_current(home, result)
 
 
-def _read_run(home: Path, rid: str, now: datetime | None) -> dict | None:
+def _read_run(home: Path, rid: str, now: datetime | None, check_age: bool) -> dict | None:
     result = store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"])
-    if valid_result(result, rid) and is_current(result, home, now):
+    if valid_result(result, rid) and is_current(result, home, now, check_age):
         return result
     return None
 
 
-def find_run(home: Path, rid: str, now: datetime | None = None) -> dict | None:
+def find_run(home: Path, rid: str, now: datetime | None = None, check_age: bool = True) -> dict | None:
     """The finished ranking ``rid`` if it is valid and current (is_current, judged at ``now``, by
     default the time of the call); looked for once more under the swap lock when missing, as for
-    the other tasks."""
-    found = _read_run(home, rid, now)
+    the other tasks. ``check_age`` False leaves out only the age of its archive answers, for the
+    job that made it (job_outcome)."""
+    found = _read_run(home, rid, now, check_age)
     if found is None:
         with store.file_lock(store.swap_lock(home, rid), shared=True):
-            found = _read_run(home, rid, now)
+            found = _read_run(home, rid, now, check_age)
     return found

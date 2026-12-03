@@ -2,7 +2,6 @@
 
 import base64
 import json
-import math
 import os
 import sys
 import threading
@@ -30,7 +29,7 @@ _OPTIONAL_INT_LIST = Annotated[
 ]
 
 from flare_mcp import __version__, completeness_procedure, derived, executor, qpp_procedure, rank_procedure, store
-from flare_mcp.config import Config, ConfigError, load_config
+from flare_mcp.config import Config, ConfigError, allowed_range, load_config
 from flare_mcp.tasks import completeness, flares, observations, qpp, rank
 from flare_mcp.validation import InvalidInput, validate_job_id
 
@@ -314,10 +313,13 @@ def _minutes(seconds: float) -> str:
 
 def _launch_time_limit(home, job_id: str) -> float | None:
     """The job_time_limit_s setting the job was started with, as recorded in its params.json, or
-    None when it cannot be read."""
+    None when it cannot be read or is not a plain number inside the setting's allowed range."""
     payload = store.read_json(store.job_dir(home, job_id) / "params.json")
     value = payload.get("time_limit_s") if isinstance(payload, dict) else None
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+    low, high = allowed_range("job_time_limit_s")
+    # Compared before any conversion: an integer too large for a float (JSON can hold one) is
+    # compared exactly, and NaN fails both comparisons.
+    if type(value) not in (int, float) or not low <= value <= high:
         return None
     return float(value)
 
@@ -1217,7 +1219,7 @@ def _rank_run_time(params: dict | None, workers: int | None, time_limit: float |
         )
     elif total is not None and total > limit:
         text += (
-            f". That is more than this job's time limit of {limit:g} s: the job will stop at the limit, and calling "
+            f". That is more than this job's time limit of {limit:g} s: the job may stop at the limit, and calling "
             f"{rank.TASK} again with the same arguments continues with what is done"
         )
     return text, check
@@ -1257,7 +1259,9 @@ async def rank_flare_rates(
     duration in seconds from 0.001 to 1000000. sectors: optional, a list of TESS sectors. Left out, every
     sector in which MAST lists a SPOC light curve of the star at this cadence is used; a named
     sector that a star does not have is listed for it as "no SPOC light curve at this cadence".
-    One ranking runs at most 60 star-sectors (unless configured otherwise): with named sectors,
+    A star for which MAST returns no TESS light curve at all is different: the job stops
+    (no_light_curves), since the TIC id may be wrong or the archive may have answered
+    incompletely; take that star out or try again later. One ranking runs at most 60 star-sectors (unless configured otherwise): with named sectors,
     more stars times sectors are refused at once; without, the job stops when the archive lists
     more.
 
@@ -1283,8 +1287,8 @@ async def rank_flare_rates(
     whose measured ED is >= min_ed"). A star without a passing sector is not ranked: it is listed
     apart with the flares and observing time of its sectors that have a detection, and the reason.
 
-    Caveats: the rate is not corrected for missed flares, and the measured ED falls below the
-    injected ED by a share that differs from star to star, so one min_ed is not the same true
+    Caveats: the rate is not corrected for missed flares, and the measured ED is usually lower
+    than the injected ED, by a share that differs from star to star, so one min_ed is not the same true
     flare size on every star. The interval is the counting uncertainty only, so stars whose
     intervals overlap are not separated, and an equivalent duration is relative to the star's own
     brightness, not an energy.
@@ -1307,9 +1311,11 @@ async def rank_flare_rates(
     back to it later. Each star-sector is stored as it finishes: if the job reaches its time limit
     (FLARE_MCP_JOB_TIME_LIMIT_S) or the archive fails, call rank_flare_rates again with the same
     arguments to continue with what is left. A repeated call returns a stored ranking at once while
-    it is current. A ranking that rests on what the archive listed (sectors left out, a name not
-    resolved, a named sector without a light curve) is made again, from the stored runs, once its
-    oldest archive search is older than the search cache.
+    it is current. A ranking that rests on what the archive answered (sectors left out, a target
+    given as a name, a named sector without a light curve, a star-sector that could not be
+    measured before its detection finished or whose stored files did not match) is made again,
+    from the stored runs, once its oldest archive search is older than the search cache; then
+    such star-sectors are tried again.
     """
     try:
         config = load_config()

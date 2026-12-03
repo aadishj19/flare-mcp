@@ -123,6 +123,14 @@ def test_a_damaged_cell_raises():
         _sector([], flares=(None,))  # a short row: csv.DictReader fills the missing cells with None
     with pytest.raises(ValueError):
         _sector([_inj("six")])
+    # Spellings float() takes that no table writer gives: underscores, spaces, other digits.
+    for cell in ("1_0", " 10", "10 ", "١٠", "0x10", "1e", "."):
+        with pytest.raises(ValueError):
+            _sector([], flares=(cell,))
+        with pytest.raises(ValueError):
+            _sector([_inj(cell)])
+    record = _sector([], flares=("10", "+10.", ".5e1", "1E+1", "-1e-3", "NaN", "-Infinity"))
+    assert (record["flares_total"], record["flares_above"], record["flares_without_ed"]) == (7, 4, 2)
 
 
 def test_the_record_of_a_sector():
@@ -167,6 +175,8 @@ def test_the_floors_tested_count_the_injections_in_e_to_twice_e():
     # 1.0 has 1.0 x 5, 1.5 x 4 and 1.9 in [1, 2): ten. 1.5 has 1.5 x 4, 1.9 and 2.5 x 5 in [1.5, 3): ten.
     rows = [_inj("1.0")] * 5 + [_inj("1.5")] * 4 + [_inj("1.9")] + [_inj("2.5")] * 5
     assert _sector(rows)["floors_tested_s"] == [1.0, 1.5]
+    # Twice e itself is outside: nine at 1.0 and one at 2.0 test no floor.
+    assert _sector([_inj("1.0")] * 9 + [_inj("2.0")])["floors_tested_s"] is None
 
 
 # ---- one star ----
@@ -371,6 +381,9 @@ def test_the_declaration_names_every_library_call_and_every_own_step():
         p.DECLARATION["interval"])
     assert "AltaiPony's measured equivalent duration ed_rec" in p.DECLARATION["flares"]
     assert "AltaiPony's match_flares" in p.DECLARATION["test"]
+    # A single ratio can be above one (a measured ED larger than the injected one), as the caveat allows.
+    assert "usually lower" in p.DECLARATION["ed_ratio"] and "falls below" not in p.DECLARATION["ed_ratio"]
+    assert "usually lower" in p.CAVEAT
 
 
 def test_the_labels_are_exact_and_in_the_declaration():

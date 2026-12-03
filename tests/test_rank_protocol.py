@@ -231,7 +231,7 @@ async def test_get_job_says_how_far_a_ranking_got_while_running_failed_or_timed_
     assert run.startswith(f"Job {'a' * 16} is running, started ") and " s ago. 1 of 2 star-sectors done. " in run
     assert "stopped at" not in run
     assert ("For the 2 star-sectors asked for, at most about 4 minutes. That is more than this job's time limit "
-            "of 150 s: the job will stop at the limit, and calling rank_flare_rates again with the same arguments "
+            "of 150 s: the job may stop at the limit, and calling rank_flare_rates again with the same arguments "
             "continues with what is done. Check once after about 2 minutes") in run
     assert texts["b" * 16] == (
         f"Job {'b' * 16} failed: {executor.ERROR_TEMPLATES['rank_archive']} 1 of 2 star-sectors done. It stopped at "
@@ -282,13 +282,14 @@ def test_the_run_time_compares_one_star_sector_and_the_total_with_the_time_limit
                     "seconds. For the 6 star-sectors asked for, at most about 25 minutes")
     assert check == "after about 25 minutes"
     text, check = server._run_time(rank.TASK, params, 4, 600)
-    assert text.endswith("at most about 25 minutes. That is more than this job's time limit of 600 s: the job will "
+    # "may": star-sectors whose runs are stored take seconds, so the estimate is an upper one.
+    assert text.endswith("at most about 25 minutes. That is more than this job's time limit of 600 s: the job may "
                          "stop at the limit, and calling rank_flare_rates again with the same arguments continues "
                          "with what is done") and check == "after about 10 minutes"
     text, _ = server._run_time(rank.TASK, params, 4, 200)
     assert text.endswith(". One star-sector alone takes longer than this job's time limit of 200 s, so the limit "
                          "(FLARE_MCP_JOB_TIME_LIMIT_S) is too short for this cadence on this machine")
-    assert "the job will stop" not in text
+    assert "the job may stop" not in text
     # Without named sectors there is no total; the time limit still holds for one star-sector.
     text, check = server._run_time(rank.TASK, {**params, "sectors": None}, 4, 600)
     assert "asked for" not in text and "time limit" not in text
@@ -519,6 +520,71 @@ def test_a_ranking_without_a_ranked_star_lists_the_others():
     assert f"\n{star}: {first['flares_above']} in {days:g} d; {procedure.UNDER}\n" in text
     # With 40-character names and every warning, still small.
     _check_sizes(*_render(_constructed(0, 25, [11, 12], figures=False, versions="9" * 200)))
+
+
+def test_text_that_is_not_printable_ascii_is_refused_so_every_reply_stays_small():
+    """JSON writes any other character as a 6 or 12 character escape, so a stored ranking with such
+    text could give a reply over the limit; run() and validate_target only produce ASCII."""
+    plain = _constructed(20, 0, [11, 12], figures=False)
+    rid = plain["provenance"]["run_id"]
+    plain["warnings"] = ["x" * rank.WARNING_MAX] * 3
+    assert rank.valid_result(plain, rid)
+    _check_sizes(*_render(plain))
+    for text in ("é", "\U0001F600", "\x01"):
+        for change in (lambda r: r.update(warnings=[text * rank.WARNING_MAX] * 3),
+                       lambda r: r.update(summary=r["summary"][:-len(text)] + text),
+                       lambda r: r["provenance"]["steps"][0].update(step=text)):
+            other = json.loads(json.dumps(plain))
+            change(other)
+            assert not rank.valid_result(other, rid), repr(text)
+
+
+def test_impossible_numbers_are_refused():
+    result = _constructed(1, 0, [11, 12])  # one ranked star, so its rank and the order do not move
+    rid = result["provenance"]["run_id"]
+    row = result["ranked"][0]
+    assert len(result["ranked"]) == 1 and row["observing_days"] == pytest.approx(9.86, abs=0.01)
+    for flares_above, accepted in ((10**8, True), (10**11, False)):  # about 1e7 and 1e10 a day
+        rate = flares_above / row["observing_days"]
+        other = json.loads(json.dumps(result))
+        other["ranked"][0].update(flares_above=flares_above, rate_per_day=rate, rate_low=rate * 0.99,
+                                  rate_high=rate * 1.01)
+        assert rank.valid_result(other, rid) is accepted, flares_above
+    other = json.loads(json.dumps(result))
+    other["ranked"][0].update(band_matched=row["band_injected"] + 1)
+    assert not rank.valid_result(other, rid)
+
+
+@pytest.mark.anyio
+async def test_a_job_time_limit_that_is_not_a_plain_number_in_range_is_ignored(isolated_home):
+    from flare_mcp.detectors import altaipony
+
+    params = flares.build_params(5, 9, 120, altaipony.effective_parameters(120))["params"]
+    folder = isolated_home / "jobs" / ("e" * 16)
+    folder.mkdir(parents=True)
+    (folder / "status.json").write_text(json.dumps(_running_status()))
+    for value, read in ((10**400, None), (float("nan"), None), (-1, None), (0, None), (10**7, None), (True, None),
+                        ("3600", None), (3600, 3600.0), (150.5, 150.5)):
+        (folder / "params.json").write_text(json.dumps({"task": flares.TASK, "params": params,
+                                                        "time_limit_s": value}))
+        assert server._launch_time_limit(isolated_home, "e" * 16) == read, value
+    (folder / "params.json").write_text(json.dumps({"task": flares.TASK, "params": params, "time_limit_s": 10**400}))
+    async with Client(server.mcp) as client:
+        reply = await client.call_tool("get_job", {"job_id": "e" * 16})
+    assert not reply.is_error and reply.structured_content["state"] == "running", reply.content[0].text
+
+
+@pytest.mark.anyio
+async def test_the_tool_description_says_what_stops_a_ranking_and_what_makes_it_again():
+    async with Client(server.mcp) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+    text = " ".join(tools["rank_flare_rates"].description.split())
+    assert "A star for which MAST returns no TESS light curve at all is different: the job stops (no_light_curves)" in (
+        text)
+    assert 'listed for it as "no SPOC light curve at this cadence"' in text
+    assert "the measured ED is usually lower than the injected ED" in text and "falls below" not in text
+    assert ("a target given as a name, a named sector without a light curve, a star-sector that could not be measured "
+            "before its detection finished or whose stored files did not match) is made again") in text
 
 
 @pytest.mark.anyio

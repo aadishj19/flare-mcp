@@ -17,6 +17,7 @@ is an empty string. No number is rounded here; the reply rounds what it shows.
 """
 
 import math
+import re
 import statistics
 from bisect import bisect_left
 from fractions import Fraction
@@ -76,6 +77,10 @@ STAR_KEYS = (
 
 # MIN_FRACTION as a fraction of whole numbers, so the test compares integers only.
 _PASS = Fraction(MIN_FRACTION)
+# A number cell as Python's csv writer gives a float (repr), or an integer: ASCII digits only, and
+# nan or inf (any case) for a value that is not finite.
+_NUMBER_RE = re.compile(r"[+-]?(?:(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|nan|inf|infinity)",
+                        re.IGNORECASE | re.ASCII)
 
 
 def procedure() -> dict:
@@ -150,8 +155,9 @@ DECLARATION = {
     "ed_ratio": (
         "flare-mcp's own, reported only: ed_ratio_median is the median (the mean of the two middle values for "
         f"an even count) of the {LABELS['ed_ratio']}, det_ed_rec / ed_inj_s over the usable injections of any "
-        "injected size, pooled over the sectors that passed. It shows how far the measured ED of this star "
-        "falls below the injected one, and it is not applied to anything."
+        "injected size, pooled over the sectors that passed. It shows how the measured ED of this star compares "
+        "with the injected one, usually lower (a ratio under one) though a single ratio can be above one, and it "
+        "is not applied to anything."
     ),
     "floors_tested": (
         "flare-mcp's own hint for choosing min_ed, per sector: the smallest and the largest injected size e (a "
@@ -204,11 +210,15 @@ def _check_cadences(cadences: object) -> int:
 
 def _number(value: object, column: str) -> float | None:
     """A cell as a finite float, or None when it is empty or not finite. Any other text, and a
-    missing cell (None from a short row), is a damaged table and raises ValueError."""
+    missing cell (None from a short row), is a damaged table and raises ValueError. Only the plain
+    decimal spellings of _NUMBER_RE are read: float() also takes underscores ("1_0"), spaces and
+    digits of other scripts, which no table writer here produces."""
     if value is None:
         raise ValueError(f"a {column} cell is missing")
     if value == "":
         return None
+    if not isinstance(value, str) or _NUMBER_RE.fullmatch(value) is None:
+        raise ValueError(f"a {column} cell is not a number")
     number = float(value)
     return number if math.isfinite(number) else None
 
