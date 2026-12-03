@@ -4,6 +4,7 @@ replies checked on constructed results at their largest."""
 
 import base64
 import json
+import math
 import os
 import sys
 import time
@@ -587,11 +588,12 @@ def test_impossible_numbers_are_refused():
     rid = result["provenance"]["run_id"]
     row = result["ranked"][0]
     assert len(result["ranked"]) == 1 and row["observing_days"] == pytest.approx(9.86, abs=0.01)
-    for flares_above, accepted in ((10**8, True), (10**11, False)):  # about 1e7 and 1e10 a day
+    for flares_above, high, accepted in ((10**8, None, True), (2**53 - 1, None, True),  # about 1e7 and 9e14 a day
+                                         (10**8, rank.RATE_MAX * 1.01, False)):
         rate = flares_above / row["observing_days"]
         other = json.loads(json.dumps(result))
         other["ranked"][0].update(flares_above=flares_above, rate_per_day=rate, rate_low=rate * 0.99,
-                                  rate_high=rate * 1.01)
+                                  rate_high=rate * 1.01 if high is None else high)
         assert rank.valid_result(other, rid) is accepted, flares_above
     other = json.loads(json.dumps(result))
     other["ranked"][0].update(band_matched=row["band_injected"] + 1)
@@ -605,6 +607,67 @@ def test_impossible_numbers_are_refused():
     other = json.loads(json.dumps(result))
     other["pair_runs"][1].update(sector=13)
     assert not rank.valid_result(other, rid)
+
+
+def test_the_largest_numbers_run_can_compute_are_served():
+    """The bounds on the rates and the ED ratio only keep the four significant digits of the reply
+    finite (1.7977e308 rounds to inf): every number run() can compute is under them."""
+    for bound in (rank.RATE_MAX, rank.ED_RATIO_MAX):
+        assert math.isfinite(float(f"{bound:.4g}"))
+    # An injection of 0.001 s measured as 1001 s, in a passing sector at min_ed 12.3 s.
+    result = _constructed(1, 0, [11, 12])
+    rid, min_ed = result["provenance"]["run_id"], result["min_ed_s"]
+    band = [{"scored": "True", "ed_inj_s": "13.0", "recovered": "True", "det_ed_rec": "1.0"}] * 10
+    tiny = {"scored": "True", "ed_inj_s": "0.001", "recovered": "True", "det_ed_rec": "1001.0"}
+    record = procedure.sector_numbers([], [*band, tiny], 7100, min_ed)
+    ratio = procedure.star_numbers({11: record}, 120)["ed_ratio_median"]
+    assert ratio == 1001.0 / 0.001
+    other = json.loads(json.dumps(result))
+    other["ranked"][0].update(ed_ratio_median=ratio)
+    assert rank.valid_result(other, rid)
+    # The most flares a stored count may hold (_count), in one cadence of 20 s.
+    star = procedure.star_numbers({1: {"status": procedure.PASSES, "flares_above": 2**53 - 1, "cadences": 1,
+                                       "band_injected": 10, "band_matched": 10, "ratios": []}}, 20)
+    assert 3e19 < star["rate_per_day"] <= star["rate_high"] <= rank.RATE_MAX
+
+
+def test_a_pair_run_agrees_with_its_status_and_a_mismatch_rests_on_the_archive():
+    result = _constructed(1, 0, [11, 12])
+    rid = result["provenance"]["run_id"]
+    assert [p["status"] for p in result["pair_runs"]] == [procedure.UNDER, procedure.PASSES]
+
+    def status(name, test=True, detection=True):
+        """Pair 0 with the status ``name``, without its injection test or its detection when asked."""
+        def change(r):
+            pair = r["pair_runs"][0]
+            pair["status"] = name
+            if not test:
+                pair.update(completeness_run_id=None, injections_sha256=None)
+                r["pairs"].update(measured=1, cannot=1)
+            if not detection:
+                pair.update(detection_run_id=None, data_checksum=None, flares_sha256=None)
+        return change
+
+    def not_archive_dependent(change):
+        def both(r):
+            change(r)
+            r["archive_dependent"] = False
+        return both
+
+    for change, accepted in (
+        (not_archive_dependent(lambda r: None), True),  # named sectors of TIC ids, every pair measured
+        (status(rank.MISMATCH, test=False), True),
+        # A mismatch rests on the archive, whatever the star's reason (here none: it is ranked).
+        (not_archive_dependent(status(rank.MISMATCH, test=False)), False),
+        (status(rank.BASELINE, test=False), True),
+        (status(rank.BASELINE), False),  # a "cannot" with an injection test
+        (status(procedure.UNDER, test=False), False),  # measured without one
+        (status(rank.SEVERAL, test=False, detection=False), True),
+        (status(rank.NO_SCATTER, test=False, detection=False), False),  # comes with a detection
+    ):
+        other = json.loads(json.dumps(result))
+        change(other)
+        assert rank.valid_result(other, rid) is accepted
 
 
 @pytest.mark.anyio

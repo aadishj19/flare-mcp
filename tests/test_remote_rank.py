@@ -324,7 +324,8 @@ def test_au_mic_and_tic_140045538_sector_1_at_2_minutes(isolated_home, tmp_path,
             tolerance = star.get("interval_tolerance", REL) if key in ("rate_low", "rate_high") else REL
             _same(row[key], star[key], (star["tic_id"], key), rel=tolerance)
 
-    # searched_at of each pair is the search of its star in the checkpoint.
+    # searched_at of each pair is its star's in the checkpoint (for a name, the older of when it was
+    # resolved and when its sectors were searched).
     checkpoint = json.loads(store.rank_checkpoint(home, rid).read_text())
     searched = {}
     for star in checkpoint["stars"]:

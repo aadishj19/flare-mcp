@@ -541,6 +541,12 @@ def machine_failure(exc: BaseException) -> list[str]:
     optional cache file) also fails the job. That is accepted because a failed job can be run again
     while a stored result is reused, and nothing in the installed libraries' detrend and search path
     does this. rank_flare_rates uses it too, to tell a failed detection from a failed machine."""
+    return machine_cause(exc)[0]
+
+
+def machine_cause(exc: BaseException) -> tuple[list[str], BaseException | None]:
+    """machine_failure's class names, with the MemoryError or OSError they end at; None in its place
+    when there is none, and when the walk gave up past CHAIN_LINKS_MAX."""
     seen: set[int] = set()
     # The exceptions still to look at, as iterators, each with the way to their parent as (class
     # name, way to its parent) pairs. An iterator takes a group's members one at a time, so a group
@@ -557,7 +563,7 @@ def machine_failure(exc: BaseException) -> list[str]:
             continue
         looked += 1
         if looked > CHAIN_LINKS_MAX:
-            return [_class_name(type(exc).__name__), f"more than {CHAIN_LINKS_MAX} exceptions"]
+            return [_class_name(type(exc).__name__), f"more than {CHAIN_LINKS_MAX} exceptions"], None
         if id(link) in seen:
             continue
         seen.add(id(link))
@@ -567,11 +573,11 @@ def machine_failure(exc: BaseException) -> list[str]:
             while way is not None:
                 name, way = way
                 names.append(name)
-            return names[::-1]
+            return names[::-1], link
         members = link.exceptions if isinstance(link, BaseExceptionGroup) else ()
         # The cause is looked at first, then the context, then the members in order.
         pending.append((itertools.chain((link.__cause__, link.__context__), members), way))
-    return []
+    return [], None
 
 
 def _class_name(name: str) -> str:

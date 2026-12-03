@@ -8,9 +8,11 @@ folder; tests get a copy of it, or only of its pair runs."""
 
 import csv
 import dataclasses
+import gzip
 import hashlib
 import json
 import os
+import pickle
 import shutil
 import sys
 import threading
@@ -316,15 +318,17 @@ def _fails_with(error):
     return failing
 
 
-@pytest.mark.parametrize(("error", "stops"), [(ValueError("x"), False), (MemoryError(), True)])
+@pytest.mark.parametrize(("error", "stops"), [
+    (ValueError("x"), None), (MemoryError(), "unexpected"), (gzip.BadGzipFile("x"), "data_folder")])
 def test_a_failed_detection_is_a_cannot_unless_the_machine_failed(isolated_home, monkeypatch, error, stops):
     monkeypatch.setattr(altaipony, "search", _fails_with(error))
     if stops:
         with pytest.raises(TaskError) as caught:
             ranking(isolated_home, ["TIC 105"], sectors=[11])
-        # Stopped as the worker stops on a MemoryError raised directly, with the stage of the detection.
-        assert caught.value.record() == {"code": "unexpected", "stage": "FlareLightCurve.detrend",
-                                         "class": "MemoryError"}
+        # Stopped as the worker stops on the same exception raised directly (an OSError subclass of a
+        # module, BadGzipFile, as data_folder), with the stage of the detection.
+        assert caught.value.record() == {"code": stops, "stage": "FlareLightCurve.detrend",
+                                         "class": type(error).__name__}
         assert caught.value.__cause__.code == "library_failed"
         assert not (isolated_home / "runs").exists() or not any((isolated_home / "runs").glob("*/result.json"))
     else:
@@ -406,6 +410,50 @@ def test_a_baseline_that_differs_stops_the_job_only_when_the_machine_failed(temp
         row = result["not_comparable"][0]
         assert (row["reason"], row["flares_above"]) == (rank.BASELINE, rf.counted_flares(105))
         assert "someone" not in json.dumps(result)
+
+
+def _from_a_pool(error):
+    """``error`` as it comes back from a pool process of estimate_completeness: pickled, which keeps
+    its class and attributes (a TaskError's code, stage and cls) and drops its cause and context,
+    then given the remote traceback, as text, for its cause, as concurrent.futures does."""
+    from concurrent.futures.process import _ExceptionWithTraceback
+
+    try:
+        raise error from MemoryError()
+    except TaskError as exc:
+        sent = _ExceptionWithTraceback(exc, exc.__traceback__)
+    received = pickle.loads(pickle.dumps(sent))
+    assert type(received.__cause__).__name__ == "_RemoteTraceback" and received.__context__ is None
+    return received
+
+
+@pytest.mark.parametrize(("where", "cls", "code"), [
+    ("here", "MemoryError", "unexpected"),
+    ("here", "BadGzipFile", "data_folder"),  # an OSError subclass of a module, as worker.py records it
+    ("pool", "MemoryError", "unexpected"),
+    ("pool", "PermissionError", "data_folder"),
+    ("pool", "ValueError", "library_failed"),  # the library's own failure, not the machine's
+])
+def test_a_machine_failure_in_the_injection_test_stops_the_job_with_the_code_of_its_class(
+    template, isolated_home, monkeypatch, where, cls, code
+):
+    """A library_failed from the injection test whose chain holds a MemoryError or an OSError stops
+    the job as the worker stops on that exception. One sent back from a pool process has lost its
+    chain and keeps only the class the library raised, in its cls."""
+    pairs_only(template, isolated_home, (105,))
+
+    def run(params, folder):
+        error = TaskError("library_failed", "FlareLightCurve.detrend", cls)
+        if where == "pool":
+            raise _from_a_pool(error)
+        raise error from {"MemoryError": MemoryError(), "BadGzipFile": gzip.BadGzipFile("x")}[cls]
+
+    monkeypatch.setattr(completeness, "run", run)
+    with pytest.raises(TaskError) as caught:
+        ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert caught.value.record() == {"code": code, "stage": "FlareLightCurve.detrend", "class": cls}
+    assert rank.checkpoint_position(isolated_home, rank.prepare(["TIC 105"], 120, rf.MIN_ED, [11])["params"])[
+        "tic_id"] == 105
 
 
 def test_an_injection_table_cut_to_its_header_is_a_cannot_for_this_job_only(template, isolated_home):
@@ -559,6 +607,33 @@ def test_a_table_cut_inside_its_last_cell_does_not_match(isolated_home):
             rank._read_table(isolated_home, finder, rid, "flares.csv", ("ed_rec",))
 
 
+def test_a_table_with_a_blank_line_or_a_cell_over_two_lines_does_not_match(isolated_home):
+    """csv.DictReader skips a blank line, and reads a quoted cell over several lines, which no
+    writer of these tables produces: the rows of a table must be its lines."""
+    rid = "0123456789abcdef"
+    store.run_dir(isolated_home, rid).mkdir(parents=True)
+    path = store.run_dir(isolated_home, rid) / "flares.csv"
+
+    def finder(home, run):
+        return {"run": run}
+
+    for good in (b"tstart,ed_rec\r\n1.0,50.0\r\n2.0,9.0\r\n", b"tstart,ed_rec\n1.0,50.0\n", b"tstart,ed_rec\r\n"):
+        path.write_bytes(good)
+        rank._read_table(isolated_home, finder, rid, "flares.csv", ("ed_rec",))
+    for bad in (
+        b"tstart,ed_rec\r\n1.0,50.0\r\n\r\n",
+        b"tstart,ed_rec\r\n1.0,50.0\r\n\r\n2.0,9.0\r\n",
+        b"tstart,ed_rec\r\n\r\n1.0,50.0\r\n",
+        b"\r\ntstart,ed_rec\r\n1.0,50.0\r\n",
+        b"tstart,ed_rec\n1.0,50.0\n\n",
+        b"tstart,ed_rec\r\n1.0,50.0\r\r\n",
+        b'tstart,ed_rec\r\n1.0,"50.0\r\n"\r\n',
+    ):
+        path.write_bytes(bad)
+        with pytest.raises(rank._Mismatch):
+            rank._read_table(isolated_home, finder, rid, "flares.csv", ("ed_rec",))
+
+
 def test_a_held_cannot_is_measured_again_once_its_flare_table_is_repaired(template, isolated_home):
     """A baseline that differs because flares.csv was changed: once the table is put back, the
     "cannot" no longer holds although the detection run and its data file are the same."""
@@ -685,6 +760,74 @@ def test_a_job_that_measures_a_pair_does_not_return_the_ranking_that_could_not(
     row = again["not_comparable"][0]
     assert (row["reason"], again["pairs"]["measured"], new["status"]) == (procedure.NOT_TESTED, 1, procedure.NOT_TESTED)
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"]) == again
+
+
+def _running_job(home, prepared):
+    """The job folder of ``prepared`` as the worker writes it while the job runs (in this process)."""
+    job = home / "jobs" / prepared["job_id"]
+    job.mkdir(parents=True)
+    (job / "params.json").write_text(json.dumps({"task": rank.TASK, "params": prepared["params"],
+                                                 "time_limit_s": 3600}))
+    me = os.getpid()
+    (job / "status.json").write_text(json.dumps({
+        "state": "running", "pid": me, "proc_start": executor.process_start(me), "started_at": 1.0,
+        "started_mono": time.monotonic(), "time_limit_s": 3600}))
+
+
+def test_a_job_with_work_to_do_never_serves_the_ranking_stored_before_it(template, isolated_home, monkeypatch):
+    """A stored ranking that holds a pair as a mismatch rests on the detection alone. Once both runs
+    of the pair are gone it is not current, and it stays out of date: while the next job makes the
+    detection again byte for byte, neither find_run nor get_job (job_outcome) gives it as final."""
+    pairs_only(template, isolated_home, (105,))
+    detection, _, injections = rf.pair_folders(isolated_home, 105)
+    table = injections / "injections.csv"
+    table.write_text(table.read_text().splitlines()[0] + "\n")
+    prepared, first = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    assert first["pair_runs"][0]["status"] == rank.MISMATCH
+    shutil.rmtree(detection)
+    shutil.rmtree(injections)
+    _running_job(isolated_home, prepared)
+    seen = []
+    real = rank._measure
+
+    def measure(*args):
+        outcome = real(*args)  # the detection is made again here, with the same files
+        seen.append((rank._pairs_current(isolated_home, first), rank.find_run(isolated_home, rid),
+                     rank.job_outcome(isolated_home, prepared["job_id"])[2]))
+        return outcome
+
+    monkeypatch.setattr(rank, "_measure", measure)
+    _, again = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    # Every run the old ranking names is as it was read, and still it is not served.
+    assert seen == [(True, None, None)]
+    assert again["pair_runs"][0]["status"] == procedure.NOT_TESTED
+    assert rank.find_run(isolated_home, rid) == again
+
+
+def test_a_job_whose_targets_resolve_otherwise_builds_its_own_ranking_from_the_same_pairs(
+    template, isolated_home, monkeypatch
+):
+    """A merged name that no longer resolves changes the stars and the warnings, not the pairs: the
+    ranking is the job's own, also when the stored one is current again by the time it is written."""
+    pairs_only(template, isolated_home, (105,))
+    prepared, first = ranking(isolated_home, ["TIC 105", "Star C"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    assert [r["tic_id"] for r in first["not_comparable"]] == [105]
+    assert any("counted once, under the first target" in w for w in first["warnings"])
+    shutil.rmtree(rf.pair_folders(isolated_home, 105)[0])  # made again byte for byte by the next job
+    store.rank_checkpoint(isolated_home, rid).unlink()  # so every target is looked up again
+
+    def resolve(name):
+        raise rank.observations.NameNotResolved(f"The name {name!r} does not match exactly one star.")
+
+    monkeypatch.setattr(rank.observations, "resolve_tic", resolve)
+    _, again = ranking(isolated_home, ["TIC 105", "Star C"], sectors=[11])
+    assert again["pair_runs"] == first["pair_runs"]
+    assert [(r["target"], r["reason"]) for r in again["not_comparable"]] == [
+        ("TIC 105", procedure.NOT_TESTED), ("Star C", procedure.NOT_RESOLVED)]
+    assert not any("counted once" in w for w in again["warnings"]) and again["archive_dependent"]
+    assert rank.find_run(isolated_home, rid) == again
 
 
 # ---- what is stored, and when it is out of date ----
@@ -1022,6 +1165,36 @@ def test_a_name_resolved_before_a_failed_search_is_not_resolved_again(template, 
         assert loaded["stars"][0]["tic_id"] == tic, days
 
 
+def test_a_name_is_resolved_again_one_search_cache_after_it_was_resolved(template, isolated_home, monkeypatch):
+    """A name resolved at T0 whose sector search first succeeds at T0 + 6 d keeps T0, the older of
+    its two archive answers: at T0 + 8 d, with a 7-day cache, it is pending again, the resolver is
+    asked again, and its ranking (sectors not named) is no longer served."""
+    pairs_only(template, isolated_home, (101,))
+    now = datetime.now(timezone.utc)
+    resolved = now - timedelta(days=6)
+    fails = [True]
+
+    def search(tic):
+        if fails and fails.pop():
+            raise rank.observations.ArchiveError("The MAST archive search failed (ConnectionError).")
+        return rf.search_mast(tic)
+
+    monkeypatch.setattr(rank.observations, "search_mast", search)
+    with pytest.raises(TaskError):
+        ranking(isolated_home, ["Star A"], now=resolved)
+    prepared, result = ranking(isolated_home, ["Star A"])  # the search succeeds six days later
+    rid = prepared["params"]["rank_run_id"]
+    assert checkpoint(isolated_home, prepared)["stars"][0]["searched_at"] == rank._stamp(resolved)
+    assert result["searched_at_oldest"] == rank._stamp(resolved) and result["archive_dependent"]
+    later = now + timedelta(days=2)
+    assert rank.find_run(isolated_home, rid, now=later) is None
+    star = rank._load_checkpoint(isolated_home, prepared["params"], later, 7)["stars"][0]
+    assert (star["status"], star["tic_id"]) == ("pending", None)
+    _, again = ranking(isolated_home, ["Star A"], now=later)
+    assert [c for c in rf.calls(isolated_home) if c.startswith("resolve")] == ["resolve Star A"] * 2
+    assert [r["tic_id"] for r in again["ranked"]] == [101]
+
+
 def test_a_new_job_starts_with_nothing_done(template, isolated_home, monkeypatch):
     """The checkpoint holds the position of the request's last job; a new job that has work
     to do resets it before that work, so get_job never shows the earlier job's progress for it."""
@@ -1127,6 +1300,41 @@ def test_too_many_star_sectors_stop_the_job(isolated_home):
         ranking(isolated_home, ["TIC 108"])  # 70 sectors at 120 s, 60 allowed
     assert (caught.value.code, caught.value.stage) == ("too_many_pairs", "ranking pairs")
     assert builds(isolated_home) == [] and not any(c.startswith("product") for c in rf.calls(isolated_home))
+
+
+def test_a_ranking_too_large_to_read_back_stops_the_job_and_stores_nothing(template, isolated_home, monkeypatch):
+    """At the allowed maxima (1000 stars, 10000 pairs) result.json can pass the size the store reads
+    (store.MAX_JSON_BYTES): such a ranking could never be delivered, so the job stops before it is
+    stored. Here the limit is lowered while the ranking is built, to the size of its result.json."""
+    pairs_only(template, isolated_home, (105,))
+    prepared, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    size = (store.run_dir(isolated_home, rid) / "result.json").stat().st_size
+    real = rank._build
+
+    def limited(limit):
+        def build(*args):
+            usual = store.MAX_JSON_BYTES
+            store.MAX_JSON_BYTES = limit
+            try:
+                return real(*args)
+            finally:
+                store.MAX_JSON_BYTES = usual
+
+        return build
+
+    for limit in (size, size - 1):
+        shutil.rmtree(store.run_dir(isolated_home, rid))
+        monkeypatch.setattr(rank, "_build", limited(limit))
+        if limit == size:
+            assert ranking(isolated_home, ["TIC 105"], sectors=[11])[1] == result
+            continue
+        with pytest.raises(TaskError) as caught:
+            ranking(isolated_home, ["TIC 105"], sectors=[11])
+        assert (caught.value.code, caught.value.stage) == ("too_many_pairs", "write run")
+        assert not store.run_dir(isolated_home, rid).exists() and rank.find_run(isolated_home, rid) is None
+    assert "or than its stored result can hold" in executor.describe(caught.value.record(), None, "e" * 16)
+    assert builds(isolated_home) == []
 
 
 def test_a_checkpoint_is_read_only_when_it_fits_the_request_and_old_answers_are_asked_again(isolated_home):

@@ -120,8 +120,8 @@ ERROR_TEMPLATES = {
         "The light curve of this run has no usable flux level or scatter, so synthetic flares cannot be scaled."
     ),
     "too_many_pairs": (
-        "The stars have more sectors at this cadence than one ranking may run (FLARE_MCP_MAX_RANK_PAIRS). Pass "
-        "fewer stars, or name the sectors."
+        "The stars have more sectors at this cadence than one ranking may run (FLARE_MCP_MAX_RANK_PAIRS) or than "
+        "its stored result can hold. Pass fewer stars, or name the sectors."
     ),
     "no_light_curves": (
         "MAST returned no usable TESS light curves for one of the stars. The TIC id may be wrong, or the archive "

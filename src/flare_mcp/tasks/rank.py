@@ -77,8 +77,7 @@ SECTOR_COLUMNS = (
     "floors_tested_hi_s", "failed_rounds", "searched_at",
 )
 PAIRS_KEYS = ("total", "measured", "cannot", "passing")
-# What each pair of a stored ranking rests on, and its status: a job that has gone through its
-# pairs reuses a stored ranking only when every pair is exactly what the job itself found (run()).
+# What each pair of a stored ranking rests on (is_current checks those runs), and its status.
 PAIR_RUN_KEYS = (
     "tic_id", "sector", "status", "detection_run_id", "completeness_run_id", "data_checksum", "flares_sha256",
     "injections_sha256",
@@ -120,7 +119,8 @@ _ARCHIVE_CODES = ("search_failed", "download_failed", "download_incomplete", "no
 _CHANGED_CODES = ("run_gone", "data_changed")
 
 # The roster in the checkpoint: one entry per target. A pending name that was resolved keeps its
-# TIC id with the time it was resolved in searched_at (_roster).
+# TIC id with the time it was resolved in searched_at; a resolved name keeps the older of that
+# time and the time of its sector search (_roster).
 PENDING, RESOLVED = "pending", "resolved"
 _STAR_ENTRY_KEYS = {"target", "tic_id", "status", "sectors", "searched_at", "skipped_rows"}
 _CANNOT_ENTRY_KEYS = {"tic_id", "sector", "reason", "detection_run_id", "data_checksum", "flares_sha256"}
@@ -139,8 +139,14 @@ WARNING_MAX = 600
 WARNINGS_TOTAL_MAX = 1800
 NAMES_LISTED = 10  # name -> TIC pairs in one warning, at most
 TIME_TEXT_MAX = 40
-RATE_MAX = 1e9  # the largest rate or interval end, per day, a stored ranking may hold
-ED_RATIO_MAX = 1e6  # the largest ed_ratio_median a stored ranking may hold
+# The largest rate or interval end (per day) and ed_ratio_median a stored ranking may hold. They
+# only keep the reply's four significant digits finite (1.7977e308 would round to inf). The rates
+# of run() stay far under: at most 2**53 - 1 flares (the largest count valid_result takes) in one
+# cadence of 20 s is 3.9e19 a day, and the interval end about the same. So does the ratio of a
+# measured ED to an injected one from the tables of its own tasks, though it can be large (1001 s
+# measured for 0.001 s injected is 1.0e6).
+RATE_MAX = 1e300
+ED_RATIO_MAX = 1e300
 _FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z0-9_]+\.(?:csv|json|pdf|png))")
 _CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
@@ -453,11 +459,13 @@ def _valid_checkpoint(saved: object, params: dict) -> bool:
 
 def _load_checkpoint(home: Path, params: dict, now: datetime, days: float) -> dict:
     """The request's checkpoint, or a new one when there is none that is valid for it. A star whose
-    sector list is older than the search cache (``days``), a pending name whose TIC id is, and
-    every name that was not resolved are pending again, keeping only a TIC id given as the target,
-    so no archive answer is kept longer than the cache keeps one. The "cannot" entries without a
-    detection of a star that is pending again are dropped with its answer, so those pairs are run
-    again: what MAST listed for them may have changed too."""
+    searched_at is older than the search cache (``days``), and every name that was not resolved,
+    are pending again, keeping only a TIC id given as the target, so no archive answer is kept
+    longer than the cache keeps one. searched_at is the time of the star's oldest archive answer
+    (_roster): its sector search (for a merged target, that of the star it names) and, for a name,
+    its resolution, which a pending name keeps alone. The "cannot" entries without a detection of a
+    star that is pending again are dropped with its answer, so those pairs are run again: what MAST
+    listed for them may have changed too."""
     saved = store.read_json(store.rank_checkpoint(home, params["rank_run_id"]))
     if not _valid_checkpoint(saved, params):
         return _new_checkpoint(params)
@@ -508,11 +516,18 @@ def _archive(call, argument: str, timeout: float):
     return box["value"]
 
 
+def _older(first: str | None, second: str) -> str:
+    """The older of two archive time stamps, or ``second`` when there is no ``first``."""
+    return second if first is None else min(first, second, key=_time)
+
+
 def _roster(home: Path, params: dict, checkpoint: dict, timeout: float, now: datetime) -> None:
     """Every pending star resolved (a name) and given its sectors at the cadence. The checkpoint
     is written before each star's archive calls and after each star's answer. A name resolved by
     an earlier job whose sector search then failed keeps its TIC id while that is younger than the
-    search cache (_load_checkpoint), so the resolver is not asked again."""
+    search cache (_load_checkpoint), so the resolver is not asked again. A resolved name's
+    searched_at is the older of when it was resolved and when its sectors were searched, so its TIC
+    id is not kept longer than the cache keeps an answer either."""
     set_stage("search")
     stars = checkpoint["stars"]
     for index, star in enumerate(stars):
@@ -520,6 +535,7 @@ def _roster(home: Path, params: dict, checkpoint: dict, timeout: float, now: dat
             continue
         parsed = validate_target(star["target"])
         tic = parsed if isinstance(parsed, int) else star["tic_id"]
+        resolved_at = star["searched_at"]  # set only on a name resolved by an earlier job (_valid_star)
         _at(home, checkpoint, 0, None, tic, None)
         try:
             if tic is None:
@@ -529,12 +545,13 @@ def _roster(home: Path, params: dict, checkpoint: dict, timeout: float, now: dat
                     star.update(status=procedure.NOT_RESOLVED, tic_id=None, searched_at=_stamp(now))
                     _save(home, checkpoint)
                     continue
-                star.update(tic_id=tic, searched_at=_stamp(now))
+                resolved_at = _stamp(now)
+                star.update(tic_id=tic, searched_at=resolved_at)
                 _at(home, checkpoint, 0, None, tic, None)
             same = next((s for s in stars[:index] if s["status"] == RESOLVED and s["tic_id"] == tic), None)
             if same is not None:  # merged into that star; no second search
-                star.update(status=RESOLVED, sectors=list(same["sectors"]), searched_at=same["searched_at"],
-                            skipped_rows=same["skipped_rows"])
+                star.update(status=RESOLVED, sectors=list(same["sectors"]),
+                            searched_at=_older(resolved_at, same["searched_at"]), skipped_rows=same["skipped_rows"])
                 _save(home, checkpoint)
                 continue
             found = _archive(observations.find_observations, f"TIC {tic}", timeout)
@@ -547,7 +564,7 @@ def _roster(home: Path, params: dict, checkpoint: dict, timeout: float, now: dat
         star.update(
             status=RESOLVED,
             sectors=sorted({r["sector"] for r in rows if r["analyzable"] and r["cadence_s"] == params["cadence"]}),
-            searched_at=searched if _time(searched) is not None else _stamp(now),
+            searched_at=_older(resolved_at, searched if _time(searched) is not None else _stamp(now)),
             skipped_rows=found["provenance"]["skipped_rows"],
         )
         _save(home, checkpoint)
@@ -589,7 +606,8 @@ class _Changed(Exception):
 
 class _Mismatch(Exception):
     """A stored table is missing, lacks a column or names one twice, has a row with too few or too
-    many cells, is cut inside its last row, has a damaged cell, or disagrees with its result."""
+    many cells, is cut inside its last row, has a blank line or a cell over two lines, has a damaged
+    cell, or disagrees with its result."""
 
 
 def _digest(path: Path) -> str | None:
@@ -625,6 +643,11 @@ def _read_table(home: Path, finder, rid: str, name: str, columns: tuple) -> tupl
     # short ("80.0" read as "8"). Every row must have exactly the header's cells, and the table must
     # end with the line break csv.writer writes after every row (a cut inside the last cell).
     if any(None in row or None in row.values() for row in rows) or not data.endswith(b"\n"):
+        raise _Mismatch
+    # Every line is one row: csv.DictReader skips a blank line, and reads a quoted cell over several
+    # lines, which no writer of these tables produces (their cells are numbers, True or False, and
+    # in injections.csv an error's stage and class name).
+    if reader.line_num != len(rows) + 1:
         raise _Mismatch
     return first, rows, hashlib.sha256(data).hexdigest()
 
@@ -678,20 +701,44 @@ def _with_detection(tic: int, sector: int, reason: str, detection: dict, min_ed:
     return _outcome(tic, sector, record, detection, store_reason=True)
 
 
-def _machine_stop(exc: TaskError, chain: list[str], tic: int, sector: int) -> TaskError:
+# The builtin classes a library_failed's cls can name when the machine failed (_machine_failure).
+_MACHINE_CLASSES = frozenset(name for name, value in vars(builtins).items()
+                             if isinstance(value, type) and issubclass(value, (MemoryError, OSError)))
+
+
+def _machine_failure(exc: TaskError) -> tuple[list[str], BaseException | None]:
+    """The class names on the way from ``exc`` to a MemoryError or OSError in its chain, with that
+    exception (completeness.machine_cause), or ([], None) when the machine did not fail. A
+    library_failed that comes back from a pool process of the injection test has lost its chain:
+    pickling keeps its class and its code, stage and cls, and the pool gives it the remote traceback,
+    as text, for its cause. Its cls, the class the library raised, then decides: MemoryError or the
+    name of a builtin OSError subclass is the machine, with no exception object to go with it."""
+    chain, found = completeness.machine_cause(exc)
+    if chain:
+        return chain, found
+    if exc.code == "library_failed" and exc.cls in _MACHINE_CLASSES:
+        return [type(exc).__name__, exc.cls], None
+    return [], None
+
+
+def _machine_stop(exc: TaskError, chain: list[str], found: BaseException | None, tic: int, sector: int) -> TaskError:
     """The error that stops the job when a detection or an injection test failed because of the
-    machine: a MemoryError or OSError in the chain of ``exc`` (``chain``, from
-    completeness.machine_failure), not because of the light curve or the library. It gets the code
-    the worker records for such an exception raised directly (worker.py): data_folder for an
-    OSError, unexpected for anything else, with the class at the end of the chain and the stage of
-    ``exc``. Both texts fit a machine problem, and calling again is offered for both. The chain and
-    the traceback go to the job's log; the caller raises the error from ``exc``."""
+    machine (_machine_failure gives ``chain`` and ``found``), not because of the light curve or the
+    library. It gets the code the worker records for such an exception raised directly (worker.py):
+    data_folder for an OSError, of any module, unexpected for anything else, with the class at the
+    end of the chain and the stage of ``exc``. Without the exception itself (``found`` None), its
+    class name is looked up among the builtins. Both texts fit a machine problem, and calling again
+    is offered for both. The chain and the traceback go to the job's log; the caller raises the error
+    from ``exc``."""
     print(f"rank_flare_rates: TIC {tic} sector {sector} stopped the job: {' <- '.join(chain)}", flush=True)
     traceback.print_exception(exc)
-    found = getattr(builtins, chain[-1], None)
-    code = "data_folder" if isinstance(found, type) and issubclass(found, OSError) else "unexpected"
+    if found is not None:
+        disk = isinstance(found, OSError)
+    else:
+        named = getattr(builtins, chain[-1], None)
+        disk = isinstance(named, type) and issubclass(named, OSError)
     cls = chain[-1] if _CLASS_RE.fullmatch(chain[-1]) else exc.cls
-    return TaskError(code, exc.stage, cls)
+    return TaskError("data_folder" if disk else "unexpected", exc.stage, cls)
 
 
 def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
@@ -703,9 +750,9 @@ def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
     if exc.code == "library_failed":
         # A MemoryError or OSError anywhere in the chain is the machine, not the file or the
         # library, whatever the stage: lightkurve.read wraps every exception as Unreadable.
-        chain = completeness.machine_failure(exc)
+        chain, found = _machine_failure(exc)
         if chain:
-            raise _machine_stop(exc, chain, tic, sector) from exc
+            raise _machine_stop(exc, chain, found, tic, sector) from exc
         # lightkurve.read: the first read failed again after flares.run downloaded the file once
         # more, or the unmasked re-read for the plots failed.
         return UNREADABLE if exc.stage == "lightkurve.read" else DETECTION_FAILED
@@ -739,9 +786,9 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int) -> d
     except TaskError as exc:
         if exc.code in _CHANGED_CODES:
             raise _Changed from exc
-        chain = completeness.machine_failure(exc) if exc.code in ("baseline_differs", "library_failed") else []
+        chain, found = _machine_failure(exc) if exc.code in ("baseline_differs", "library_failed") else ([], None)
         if chain:
-            raise _machine_stop(exc, chain, tic, sector) from exc
+            raise _machine_stop(exc, chain, found, tic, sector) from exc
         if exc.code == "no_scatter":
             reason = NO_SCATTER
         elif exc.code == "baseline_differs":
@@ -851,8 +898,9 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     """Worker task: rank the stars and write runs/<ranking id>/. Returns the result. ``now`` is the
     clock the archive answers are judged by (tests pass one); by default the time of the call.
 
-    Nothing of the ranking is stored when the job stops; the pair runs and the checkpoint stay, and
-    the same request goes on from them."""
+    A stored ranking that is not current is removed before any work. Nothing of the new one is
+    stored when the job stops; the pair runs and the checkpoint stay, and the same request goes on
+    from them."""
     set_stage("params")
     params = checked_params(params)
     config = load_config()
@@ -862,6 +910,11 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     existing = find_run(home, rid, now)
     if existing is not None:
         return existing  # a ranking that is current is returned without writing anything
+    # A stored ranking that is not current is out of date for good, though it can pass find_run
+    # again while this job runs (a pair it holds as a mismatch, or as a "cannot" with a detection,
+    # rests on a detection that can be made again byte for byte, and its roster may have changed):
+    # it is removed before any work, and the ranking is built from this job's outcomes alone.
+    store.discard_run(home, rid, FILE_NAMES["result"])
     # Before any work, nothing done: until this job gets to its pairs, the position recorded is an
     # earlier job's, which get_job would show for this one.
     _at(home, checkpoint, 0, None, None, None)
@@ -901,14 +954,9 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     _at(home, checkpoint, len(pairs), len(pairs), None, None)
 
     set_stage("ranking table")
-    # A ranking stored meanwhile (by another job of the same request) is used only when its pairs
-    # are exactly these outcomes. One that is merely still current is not enough: a pair it holds
-    # as a mismatch or a "cannot" with a detection rests on runs that can be made again byte for
-    # byte, while this job measured the pair.
-    with store.building_run(home, rid, current=lambda: _same_pairs(find_run(home, rid, now), outcomes)) as (
-            build, existing):
-        if existing is not None:
-            return existing
+    # No current() for building_run: a request has one job id, so no other job builds this ranking
+    # meanwhile, and nothing stored is reused.
+    with store.building_run(home, rid) as (build, _):
         return _build(build, params, checkpoint, outcomes)
 
 
@@ -921,14 +969,6 @@ def _cannot_entry(outcome: dict) -> dict:
 def _pair_run(outcome: dict) -> dict:
     """What a pair of the ranking rests on and its status, as result.json lists it (PAIR_RUN_KEYS)."""
     return {key: outcome["record"]["status"] if key == "status" else outcome[key] for key in PAIR_RUN_KEYS}
-
-
-def _same_pairs(found: dict | None, outcomes: list[dict]) -> dict | None:
-    """``found`` when its pairs are those of ``outcomes``, run for run and status for status;
-    otherwise None."""
-    if found is not None and found["pair_runs"] == [_pair_run(outcome) for outcome in outcomes]:
-        return found
-    return None
 
 
 # ---- the ranking ----
@@ -1139,6 +1179,10 @@ def _build(build: Path, params: dict, checkpoint: dict, outcomes: list[dict]) ->
     }
     if not valid_result(result, rid):
         raise RuntimeError("the result does not have the shape valid_result expects")
+    # result.json as write_atomic writes it (ASCII, valid_result checked it), which the store would
+    # not read back over its limit: at the allowed maxima (1000 stars, 10000 pairs) it can be.
+    if len(json.dumps(result, indent=1)) > store.MAX_JSON_BYTES:
+        raise TaskError("too_many_pairs", "write run")
     store.write_atomic(build / FILE_NAMES["provenance"], provenance)
     store.write_atomic(build / FILE_NAMES["result"], result)
     return result
