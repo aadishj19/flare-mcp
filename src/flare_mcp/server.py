@@ -936,7 +936,7 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     the median flux); the draws (seed 20261130 plus the round number; amplitude log-uniform from 1
     to 30 times the scatter; FWHM log-uniform from 2 to 60 min at 120 s and from 20 s to 60 min at
     20 s); the placement (peaks inside a continuous period of the detection and within one cadence
-    of a time stamp, outside 0.05 d around every detected flare, at least 1 d apart within a round,
+    of a time stamp, outside 0.01 d around every detected flare, at least 1 d apart within a round,
     up to 1000 draws per flare, after which the flare is reported as unplaced); the bins (FWHM
     edges 2, 7, 20 and 60 min, with 20 s as a further lower edge at 20 s; amplitude/scatter edges
     1, 2.3, 5, 10 and 30); and the count of missed flares with a detection starting within one
@@ -945,7 +945,7 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     linear-algebra library.
 
     Caveats: recovery is measured away from detected flares; the reply gives the share of the
-    cleaned cadences within 0.05 d of a detected flare, where no synthetic peak is placed. A
+    cleaned cadences within 0.01 d of a detected flare, where no synthetic peak is placed. A
     synthetic flare is one template sampled at the time stamps: a flare about one cadence long has
     its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and it can be much less
     beside a hole in the data (max_sampled in injections.csv). The injected equivalent duration is

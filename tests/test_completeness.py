@@ -883,6 +883,11 @@ _SHAPES = {
     "busy": (2.0, tuple((1500.05 + 0.09 * k, 40.0) for k in range(22))),  # no room for any peak
     "quiet": (3.0, ()),  # no detected flare
 }
+# "busy" leaves no room only with a padding of 0.05 d around detected flares. At the procedure's
+# 0.01 d no light curve of these flares is covered: AltaiPony's detections of them last at most
+# about 0.06 d, and flares closer than about 0.06 d are partly taken into the detrended baseline.
+# The shape keeps 0.05 d, which is still the same code path: a run with nothing placed.
+BUSY_PAD_D = 0.05
 
 
 @pytest.mark.parametrize("shape", list(_SHAPES))
@@ -894,6 +899,8 @@ def test_every_kind_of_result_run_writes_is_read_back_as_valid(isolated_home, tm
     from flare_mcp import plots
 
     monkeypatch.setattr(flares, "MAX_CLOSEUPS", 0)
+    if shape == "busy":
+        monkeypatch.setattr(procedure, "REAL_FLARE_PAD_D", BUSY_PAD_D)
     _archive(monkeypatch, *_SHAPES[shape])
     detection = flares.prepare(f"TIC {TIC}", SECTOR, CADENCE, "altaipony", None, None, None)
     (tmp_path / "detect").mkdir()

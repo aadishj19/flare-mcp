@@ -30,7 +30,7 @@ AMPL_OVER_SCATTER = (1.0, 30.0)
 FWHM_MIN = {120: (2.0, 60.0), 20: (1 / 3, 60.0)}
 # Injected peaks keep this far from every flare the run detected, so recovery is measured on flares
 # that do not overlap a real one.
-REAL_FLARE_PAD_D = 0.05
+REAL_FLARE_PAD_D = 0.01
 # Long flares have slow tails; one day between injected peaks keeps them from overlapping.
 INJECTED_SEPARATION_D = 1.0
 MAX_TRIES = 1000

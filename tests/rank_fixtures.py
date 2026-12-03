@@ -19,8 +19,9 @@ in the default mask), so 7100 cadences are left after cleaning (C, 3 days, has 2
 "Twin A" is a second name of TIC 101, and "Nowhere" does not resolve.
 
 Calibration, with ROUNDS = 10 injection rounds and MIN_ED = 8.0 s (measured with the libraries
-pinned in uv.lock on 2026-12-02): the band [8, 16) s of TIC 101 holds 17 scored injections and 12
-are matched (passes); TIC 102 holds 16 and 11 (passes); TIC 103, whose noise is five times higher
+pinned in uv.lock on 2026-12-03, with synthetic peaks kept 0.01 d from detected flares): the band
+[8, 16) s of TIC 101 holds 17 scored injections and 12 are matched (passes); TIC 102 holds 17 and
+12 (passes); TIC 103, whose noise is five times higher
 so the same injected ED is a five times smaller amplitude over scatter, holds 12 and 3 (under 50%
 recovery, with at least 10 in the band); TIC 105 holds 2 and 2 (not tested at this size). The
 measured ED of the flares of TIC 101 is 49.0, 38.1, 3.2, 60.4 and 29.0 s, so 4 count; TIC 102 40.1

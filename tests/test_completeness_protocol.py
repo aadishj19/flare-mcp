@@ -421,8 +421,8 @@ def test_an_all_empty_table_shows_every_cell_as_empty():
     reply, text = _render(result)
     print("empty", _check_sizes(reply, text))
     assert text.count("- (0/0)") == 12 and "Misses with a detection" not in text
-    assert ("0.0% of the cleaned cadences lie within 0.05 d of a detected flare (from tstart - 0.05 d to tstop + "
-            "0.05 d), where no synthetic peak is placed.") in text
+    assert ("0.0% of the cleaned cadences lie within 0.01 d of a detected flare (from tstart - 0.01 d to tstop + "
+            "0.01 d), where no synthetic peak is placed.") in text
     assert "the publishable figures are the PDF and PNG files" in text  # the figure files are listed
     columns = reply["table"]["columns"]
     rounded = [columns.index(c) for c in ("fraction", "fraction_low", "fraction_high", "ed_inj_median_s")]
