@@ -448,19 +448,20 @@ def test_a_table_cut_short_is_a_mismatch_and_not_a_rate_of_zero(template, isolat
     assert not rank.valid_result({**result, "archive_dependent": False}, prepared["params"]["rank_run_id"])
 
 
-def test_a_flare_table_and_a_summary_cut_alike_still_disagree_with_the_largest_flares(template, isolated_home):
-    """The detection's summary count is not the only check: its top_flares must agree too."""
+def test_a_flare_table_and_a_count_cut_alike_still_disagree_with_the_largest_flares(template, isolated_home):
+    """The detection's count is not the only check: its top_flares must agree too. A detection
+    whose count was cut with its table is refused by its own check and computed again, so the
+    star keeps its flares and does not get a rate of zero."""
     pairs_only(template, isolated_home, (101,))
     detection = rf.pair_folders(isolated_home, 101)[0]
     _rewrite_csv(detection / "flares.csv", lambda rows: rows.__delitem__(slice(1, None)))
     stored = json.loads((detection / "result.json").read_text())
-    assert stored["summary"].startswith("AltaiPony found 5 flares in ") and len(stored["top_flares"]) == 5
-    stored["summary"] = stored["summary"].replace("found 5 flares", "found 0 flares", 1)
-    (detection / "result.json").write_text(json.dumps(stored))
-    assert flares.find_run(isolated_home, stored["provenance"]["run_id"]) is not None
+    assert stored["flares_total"] == len(stored["top_flares"]) == 5
+    (detection / "result.json").write_text(json.dumps({**stored, "flares_total": 0}))
+    assert flares.find_run(isolated_home, stored["provenance"]["run_id"]) is None
     _, result = ranking(isolated_home, ["TIC 101"], sectors=[11])
-    row = result["not_comparable"][0]
-    assert (row["reason"], row["flares_above"], result["ranked"]) == (rank.MISMATCH, None, [])
+    assert builds(isolated_home)[0] == "build_detection 101 11"
+    assert row_of(result, 101)["flares_above"] == rf.counted_flares(101)
 
 
 def test_a_detection_that_goes_while_a_mismatch_is_recorded_leaves_the_pair_without_counts(

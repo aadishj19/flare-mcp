@@ -135,7 +135,6 @@ RATE_MAX = 1e9  # the largest rate or interval end, per day, a stored ranking ma
 _FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z0-9_]+\.(?:csv|json|pdf|png))")
 _CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
-_FOUND_RE = re.compile(r"AltaiPony found ([0-9]{1,9}) flares? in ")  # the start of a detection's summary
 _STEP_KEYS = {"step", "library", "call", "arguments", "defaults_in_effect"}
 
 
@@ -611,12 +610,9 @@ def _detection(home: Path, did: str, checksum: str | None) -> dict:
     """The detection run's flare rows, cadences after cleaning, data checksum and table digest."""
     found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"],
                                    procedure.FLARE_COLUMNS_READ)
-    # The detection result keeps its flare count only in its summary (flares._build writes it),
-    # and top_flares holds the largest of them, up to MAX_TOP_FLARES: a table cut short or grown
-    # disagrees with both.
-    count = _FOUND_RE.match(found["summary"])
-    if count is None or len(rows) != int(count.group(1)) or (
-            len(found["top_flares"]) != min(len(rows), flares.MAX_TOP_FLARES)):
+    # A table cut short or grown disagrees with the detection's own count. find_run has already
+    # checked that count against the detection's top_flares.
+    if len(rows) != found["flares_total"]:
         raise _Mismatch
     prov = found["provenance"]
     if checksum is not None and prov["data_checksum"] != checksum:

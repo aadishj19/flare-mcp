@@ -216,7 +216,7 @@ def test_the_quality_mask_removes_flagged_cadences(archive, isolated_home, tmp_p
     spike = {2000: 60.0, 2001: 50.0}
     archive["add"](120, flares=(), spikes=spike, quality={i: 512 for i in spike})
     _, masked = detect(tmp_path, 120)
-    assert masked["top_flares"] == []
+    assert masked["top_flares"] == [] and masked["flares_total"] == len(read_csv(isolated_home, masked)[1]) == 0
     assert masked["provenance"]["steps"][0]["cadences_out"] == 2880 - 2
     assert masked["warnings"] == [flares.NEIGHBOR_WARNING]
 
@@ -224,7 +224,7 @@ def test_the_quality_mask_removes_flagged_cadences(archive, isolated_home, tmp_p
     archive["add"](120, sector=SECTOR + 1, flares=(), spikes=spike, quality={i: 4096 for i in spike})
     _, kept = detect(tmp_path, 120, sector=SECTOR + 1)
     assert kept["provenance"]["steps"][0]["cadences_out"] == 2880
-    assert len(kept["top_flares"]) == 1
+    assert len(kept["top_flares"]) == kept["flares_total"] == len(read_csv(isolated_home, kept)[1]) == 1
     assert kept["top_flares"][0]["derived_by_flare_mcp"]["n_cadences"] <= 3
     assert any("span 3 cadences or fewer (flare 1)" in w for w in kept["warnings"])
 
@@ -253,8 +253,9 @@ def test_the_flare_table_comes_through_complete_and_unchanged(archive, isolated_
             value = table[name].iloc[i]
             value = getattr(value, "value", value)
             assert float(row[j]) == float(np.asarray(value)), (i, name)  # exact, no rounding
-    # At most ten in the answer; all of them in the file.
-    assert len(result["top_flares"]) == 10
+    # At most ten in the answer; all of them in the file and in the count.
+    assert len(result["top_flares"]) == flares.MAX_TOP_FLARES == 10
+    assert result["flares_total"] == len(rows)
     assert [r["flare"] for r in result["top_flares"]] != sorted(r["flare"] for r in result["top_flares"])
 
 
@@ -724,6 +725,12 @@ def test_a_damaged_result_is_never_served(archive, isolated_home, tmp_path):
         lambda r: r["warnings"].append(5),
         lambda r: r["derived_by_flare_mcp"]["peak_snr"].update(expression="made up"),
         lambda r: r.update(top_flares=r["top_flares"] * 11),
+        lambda r: r.update(top_flares=r["top_flares"][:-1]),  # fewer than the count
+        lambda r: r.update(flares_total=r["flares_total"] + 1),
+        lambda r: r.update(flares_total=-1),
+        lambda r: r.update(flares_total=float(r["flares_total"])),
+        lambda r: r.update(flares_total=True),
+        lambda r: r.update(flares_total=None),
         lambda r: r["provenance"]["steps"].append("read"),
         lambda r: r["provenance"]["steps"][0].pop("call"),
         lambda r: r["provenance"]["steps"][0].update(diagnostic="no"),
@@ -740,6 +747,22 @@ def test_a_damaged_result_is_never_served(archive, isolated_home, tmp_path):
     assert flares.find_run(isolated_home, rid) is None
     result_file.write_text('{"summary": ')
     assert flares.find_run(isolated_home, rid) is None
+
+
+def test_a_run_stored_without_its_flare_count_is_computed_again(archive, isolated_home, tmp_path):
+    """A run stored before results carried flares_total is out of date like any other stale run:
+    no tool is given it, and the next detection replaces it."""
+    archive["add"](120)
+    prepared, good = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    assert good["flares_total"] == 3
+    old = {key: value for key, value in good.items() if key != "flares_total"}
+    (isolated_home / "runs" / rid / "result.json").write_text(json.dumps(old))
+    assert flares.find_run(isolated_home, rid) is None
+    with pytest.raises(flares.RunGone):
+        flares.current_run(isolated_home, rid, "test_qpp")
+    _, fresh = detect(tmp_path, 120)
+    assert fresh == good and flares.find_run(isolated_home, rid) == good
 
 
 def test_effective_parameters_hold_every_setting():
