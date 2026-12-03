@@ -11,8 +11,9 @@ light curves and products. With FAKE_WORKER_RANK set, the roster search and the 
 (observations.search_mast and resolve_tic) are faked too, and every fake call and build is noted in
 rank_calls.txt in FLARE_MCP_HOME. FAKE_WORKER_DOWNLOAD_FAILS_ONCE="tic:sector,..." makes the first
 download of those pairs fail. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
-raise MemoryError, a failure of the machine that stops the job. FAKE_WORKER_HOLD holds the task
-until a file exists (see held below).
+raise MemoryError, a failure of the machine that stops the job; set to "library", every search
+there raises a library_failed for a ValueError raised while handling a MemoryError instead.
+FAKE_WORKER_HOLD holds the task until a file exists (see held below).
 """
 
 import os
@@ -107,7 +108,22 @@ if os.environ.get("FAKE_WORKER_POOL_FAULT") and __name__ == "__mp_main__":
     def out_of_memory(*args, **kwargs):
         raise MemoryError
 
-    altaipony.inject = out_of_memory
+    def library_out_of_memory(*args, **kwargs):
+        """As altaipony.search wraps a ValueError the library raised while handling a MemoryError."""
+        from flare_mcp.executor import TaskError
+
+        try:
+            try:
+                raise MemoryError
+            except MemoryError:
+                raise ValueError("raised while handling the MemoryError")
+        except ValueError as exc:
+            raise TaskError("library_failed", "FlareLightCurve.detrend", type(exc).__name__) from exc
+
+    if os.environ["FAKE_WORKER_POOL_FAULT"] == "library":
+        altaipony.search = library_out_of_memory
+    else:
+        altaipony.inject = out_of_memory
 
 
 # With FAKE_WORKER_HOLD naming a file, the task waits, once the job is running, until that file

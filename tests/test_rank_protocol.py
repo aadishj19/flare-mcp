@@ -636,14 +636,18 @@ def test_a_pair_run_agrees_with_its_status_and_a_mismatch_rests_on_the_archive()
     rid = result["provenance"]["run_id"]
     assert [p["status"] for p in result["pair_runs"]] == [procedure.UNDER, procedure.PASSES]
 
-    def status(name, test=True, detection=True):
-        """Pair 0 with the status ``name``, without its injection test or its detection when asked."""
+    def status(name, test=True, detection=True, digest=True):
+        """Pair 0 with the status ``name``, without its injection test, the digest of its injection
+        table or its detection when asked. The pairs measured are those with a measured status."""
         def change(r):
             pair = r["pair_runs"][0]
             pair["status"] = name
-            if not test:
-                pair.update(completeness_run_id=None, injections_sha256=None)
+            if name not in procedure.MEASURED_STATUSES:
                 r["pairs"].update(measured=1, cannot=1)
+            if not test:
+                pair.update(completeness_run_id=None)
+            if not (test and digest):
+                pair.update(injections_sha256=None)
             if not detection:
                 pair.update(detection_run_id=None, data_checksum=None, flares_sha256=None)
         return change
@@ -656,9 +660,16 @@ def test_a_pair_run_agrees_with_its_status_and_a_mismatch_rests_on_the_archive()
 
     for change, accepted in (
         (not_archive_dependent(lambda r: None), True),  # named sectors of TIC ids, every pair measured
-        (status(rank.MISMATCH, test=False), True),
+        # A mismatch that names its detection names the injection test whose table it read, without
+        # that table's digest; one without its detection names neither.
+        (status(rank.MISMATCH, digest=False), True),
+        (status(rank.MISMATCH), False),
+        (status(rank.MISMATCH, test=False), False),
+        (status(rank.MISMATCH, test=False, detection=False), True),
+        (status(rank.MISMATCH, digest=False, detection=False), False),
         # A mismatch rests on the archive, whatever the star's reason (here none: it is ranked).
-        (not_archive_dependent(status(rank.MISMATCH, test=False)), False),
+        (not_archive_dependent(status(rank.MISMATCH, digest=False)), False),
+        (status(procedure.UNDER, digest=False), False),  # measured without the digest of its table
         (status(rank.BASELINE, test=False), True),
         (status(rank.BASELINE), False),  # a "cannot" with an injection test
         (status(procedure.UNDER, test=False), False),  # measured without one

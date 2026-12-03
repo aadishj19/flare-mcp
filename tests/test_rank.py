@@ -228,6 +228,19 @@ def test_two_targets_of_one_star_are_counted_once_under_the_first(template, isol
     assert "'Star A' -> TIC 101 and 'Twin A' -> TIC 101" in result["warnings"][0]
 
 
+def test_a_name_merged_into_an_earlier_star_keeps_the_older_of_its_two_archive_answers(template, isolated_home):
+    """'Star A' is resolved at the job's clock, an hour before the sector search of TIC 101 is
+    stamped: merged into TIC 101, it keeps the time it was resolved, so its TIC id is kept no longer
+    than the search cache keeps an answer."""
+    pairs_only(template, isolated_home, (101,))
+    earlier = datetime.now(timezone.utc) - timedelta(hours=1)
+    prepared, result = ranking(isolated_home, ["TIC 101", "Star A"], sectors=[11], now=earlier)
+    first, merged = checkpoint(isolated_home, prepared)["stars"]
+    assert (merged["status"], merged["tic_id"]) == ("resolved", 101)
+    assert rank._time(first["searched_at"]) > earlier
+    assert merged["searched_at"] == rank._stamp(earlier) == result["searched_at_oldest"]
+
+
 # ---- star-sectors that cannot be measured ----
 
 
@@ -430,23 +443,31 @@ def _from_a_pool(error):
 @pytest.mark.parametrize(("where", "cls", "code"), [
     ("here", "MemoryError", "unexpected"),
     ("here", "BadGzipFile", "data_folder"),  # an OSError subclass of a module, as worker.py records it
+    # The library's own failure in the detection without injections, before the rounds.
+    ("here", "ValueError", "library_failed"),
     ("pool", "MemoryError", "unexpected"),
     ("pool", "PermissionError", "data_folder"),
-    ("pool", "ValueError", "library_failed"),  # the library's own failure, not the machine's
+    # A round raises only when the machine failed: here a ValueError raised while handling a MemoryError.
+    ("pool", "ValueError", "unexpected"),
 ])
 def test_a_machine_failure_in_the_injection_test_stops_the_job_with_the_code_of_its_class(
     template, isolated_home, monkeypatch, where, cls, code
 ):
     """A library_failed from the injection test whose chain holds a MemoryError or an OSError stops
-    the job as the worker stops on that exception. One sent back from a pool process has lost its
-    chain and keeps only the class the library raised, in its cls."""
+    the job as the worker stops on that exception. One sent back from a pool process of the rounds
+    has lost its chain and keeps only the class the library raised, in its cls, and the job's stage
+    is still "injection rounds"; a round raises one only when the machine failed, so it stops the
+    job whatever that class. In this process the library call sets its own stage."""
     pairs_only(template, isolated_home, (105,))
 
     def run(params, folder):
         error = TaskError("library_failed", "FlareLightCurve.detrend", cls)
         if where == "pool":
+            executor.set_stage("injection rounds")
             raise _from_a_pool(error)
-        raise error from {"MemoryError": MemoryError(), "BadGzipFile": gzip.BadGzipFile("x")}[cls]
+        executor.set_stage("FlareLightCurve.detrend")
+        raise error from {"MemoryError": MemoryError(), "BadGzipFile": gzip.BadGzipFile("x"),
+                          "ValueError": ValueError("/home/someone/private")}[cls]
 
     monkeypatch.setattr(completeness, "run", run)
     with pytest.raises(TaskError) as caught:
@@ -467,13 +488,21 @@ def test_an_injection_table_cut_to_its_header_is_a_cannot_for_this_job_only(temp
     assert row_of(result, 102)["reason"] == rank.MISMATCH and builds(isolated_home) == []
     assert [r["tic_id"] for r in result["ranked"]] == [101]
     assert checkpoint(isolated_home, template["prepared"])["cannot"] == []  # looked at again next time
-    # The detection itself reads, so the star keeps its flares and days, and the pair names it.
+    # The detection itself reads, so the star keeps its flares and days, and the pair names it with
+    # the injection test whose table disagrees, without that table's digest.
     row = row_of(result, 102)
     assert row["flares_above"] == rf.counted_flares(102)
     assert row["observing_days"] == pytest.approx(rf.unflagged_cadences(102) * rf.CADENCE / DAY, rel=1e-12)
     old, new = (next(p for p in r["pair_runs"] if p["tic_id"] == 102) for r in (template["result"], result))
-    assert new == {**old, "status": rank.MISMATCH, "completeness_run_id": None, "injections_sha256": None}
+    assert new == {**old, "status": rank.MISMATCH, "injections_sha256": None}
+    assert (result["pairs"]["measured"], result["pairs"]["cannot"]) == (3, 1)
     assert result["archive_dependent"] and rank.find_run(isolated_home, params["rank_run_id"]) == result
+    # While the table is still cut, within the search cache, the ranking stays current: the same
+    # request builds nothing and writes nothing.
+    files = {path: path.stat().st_mtime_ns for path in isolated_home.rglob("*") if path.is_file()}
+    assert rank.run(params, isolated_home.parent / "job") == result
+    assert builds(isolated_home) == []
+    assert {path: path.stat().st_mtime_ns for path in isolated_home.rglob("*") if path.is_file()} == files
 
 
 def _rewrite_csv(path, change):
@@ -774,19 +803,34 @@ def _running_job(home, prepared):
         "started_mono": time.monotonic(), "time_limit_s": 3600}))
 
 
-def test_a_job_with_work_to_do_never_serves_the_ranking_stored_before_it(template, isolated_home, monkeypatch):
-    """A stored ranking that holds a pair as a mismatch rests on the detection alone. Once both runs
-    of the pair are gone it is not current, and it stays out of date: while the next job makes the
-    detection again byte for byte, neither find_run nor get_job (job_outcome) gives it as final."""
+@pytest.mark.parametrize("held", ["mismatch", "baseline"])
+def test_a_job_with_work_to_do_never_serves_the_ranking_stored_before_it(
+    template, isolated_home, monkeypatch, held
+):
+    """A stored ranking that holds a pair as a "cannot" with a detection rests on the detection
+    alone. Once both runs of the pair are gone it is not current, and it stays out of date: while
+    the next job makes the detection again byte for byte, neither find_run nor get_job
+    (job_outcome) gives it as final. A pair held as a mismatch names its injection test as well, and
+    the one made again agrees with its table, so that pair is no longer current either."""
     pairs_only(template, isolated_home, (105,))
     detection, _, injections = rf.pair_folders(isolated_home, 105)
-    table = injections / "injections.csv"
-    table.write_text(table.read_text().splitlines()[0] + "\n")
+    real_baseline = completeness._check_baseline
+    if held == "mismatch":
+        table = injections / "injections.csv"
+        table.write_text(table.read_text().splitlines()[0] + "\n")
+    else:
+        shutil.rmtree(injections)
+
+        def differs(*args):
+            raise TaskError("baseline_differs", "read run")
+
+        monkeypatch.setattr(completeness, "_check_baseline", differs)
     prepared, first = ranking(isolated_home, ["TIC 105"], sectors=[11])
     rid = prepared["params"]["rank_run_id"]
-    assert first["pair_runs"][0]["status"] == rank.MISMATCH
+    assert first["pair_runs"][0]["status"] == (rank.MISMATCH if held == "mismatch" else rank.BASELINE)
+    monkeypatch.setattr(completeness, "_check_baseline", real_baseline)
     shutil.rmtree(detection)
-    shutil.rmtree(injections)
+    shutil.rmtree(injections, ignore_errors=True)
     _running_job(isolated_home, prepared)
     seen = []
     real = rank._measure
@@ -799,10 +843,70 @@ def test_a_job_with_work_to_do_never_serves_the_ranking_stored_before_it(templat
 
     monkeypatch.setattr(rank, "_measure", measure)
     _, again = ranking(isolated_home, ["TIC 105"], sectors=[11])
-    # Every run the old ranking names is as it was read, and still it is not served.
-    assert seen == [(True, None, None)]
+    # For the baseline, every run the old ranking names is as it was read, and still it is not served.
+    assert seen == [(held == "baseline", None, None)]
     assert again["pair_runs"][0]["status"] == procedure.NOT_TESTED
     assert rank.find_run(isolated_home, rid) == again
+
+
+def test_a_mismatch_whose_runs_are_made_again_is_measured_by_the_next_job(template, isolated_home):
+    """A stored ranking that holds a pair as a mismatch is current only while that mismatch is
+    still there. Both runs of the pair are removed and a detect_flares call makes the detection
+    again byte for byte: the ranking is not current (its injection test is gone), and the next
+    job measures the pair."""
+    pairs_only(template, isolated_home, (105,))
+    detection, _, injections = rf.pair_folders(isolated_home, 105)
+    table = injections / "injections.csv"
+    table.write_text(table.read_text().splitlines()[0] + "\n")
+    prepared, first = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    assert first["pair_runs"][0]["status"] == rank.MISMATCH
+    shutil.rmtree(detection)
+    shutil.rmtree(injections)
+    assert rank.find_run(isolated_home, rid) is None
+    params = flares.build_params(105, rf.SECTOR, rf.CADENCE, altaipony.effective_parameters(rf.CADENCE))["params"]
+    flares.run(params, isolated_home.parent / "job")
+    assert flares.find_run(isolated_home, params["run_id"])["provenance"]["data_checksum"] == first["pair_runs"][0][
+        "data_checksum"]
+    assert rank.find_run(isolated_home, rid) is None
+    (isolated_home / "rank_calls.txt").unlink(missing_ok=True)
+    _, again = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert builds(isolated_home) == ["build_completeness 105 11"]
+    new = again["pair_runs"][0]
+    assert (new["status"], again["pairs"]["measured"]) == (procedure.NOT_TESTED, 1)
+    assert rank.find_run(isolated_home, rid) == again
+
+
+@pytest.mark.parametrize("held", ["mismatch", "measured"])
+def test_a_reader_never_returns_a_ranking_discarded_while_it_checks_it(template, isolated_home, monkeypatch, held):
+    """get_job reads result.json, and then a job finds the ranking out of date, removes that file
+    and makes the detection of a pair again, while the reader checks the pairs. The reader does not
+    return the old ranking: a mismatch no longer reads as one (its injection test is gone), and in
+    any case result.json is no longer the file it read."""
+    pairs_only(template, isolated_home, (105,))
+    detection, _, injections = rf.pair_folders(isolated_home, 105)
+    if held == "mismatch":
+        table = injections / "injections.csv"
+        table.write_text(table.read_text().splitlines()[0] + "\n")
+    prepared, first = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    assert (first["pair_runs"][0]["status"] == rank.MISMATCH) == (held == "mismatch")
+    assert rank.find_run(isolated_home, rid) == first
+    real = rank._pairs_current
+
+    def discarded_meanwhile(home, result):
+        store.discard_run(home, rid, rank.FILE_NAMES["result"])
+        if held == "mismatch":  # the job made the detection again, not yet the injection test
+            shutil.rmtree(detection)
+            shutil.rmtree(injections)
+            params = flares.build_params(105, rf.SECTOR, rf.CADENCE,
+                                         altaipony.effective_parameters(rf.CADENCE))["params"]
+            flares.run(params, isolated_home.parent / "job")
+            assert real(home, result) is False
+        return real(home, result)
+
+    monkeypatch.setattr(rank, "_pairs_current", discarded_meanwhile)
+    assert rank.find_run(isolated_home, rid) is None
 
 
 def test_a_job_whose_targets_resolve_otherwise_builds_its_own_ranking_from_the_same_pairs(
@@ -1029,7 +1133,7 @@ def test_a_detection_that_goes_during_the_injection_test_is_done_once_more(templ
 
 def test_a_pair_whose_runs_change_again_after_it_was_done_again_stops_the_job(template, isolated_home, monkeypatch):
     pairs_only(template, isolated_home, (105,))
-    monkeypatch.setattr(rank, "_still", lambda home, outcome: False)  # changed every time it is looked at
+    monkeypatch.setattr(rank, "_still", lambda home, entry, min_ed: False)  # changed every time it is looked at
     with pytest.raises(TaskError) as caught:
         ranking(isolated_home, ["TIC 105"], sectors=[11])
     assert (caught.value.code, caught.value.stage) == ("rank_changed", "ranking pairs")
@@ -1468,16 +1572,21 @@ def test_a_continued_job_asks_the_archive_nothing_twice_and_builds_only_what_is_
     assert list((isolated_home.parent / "user").iterdir()) == []  # the workers' HOME stays empty
 
 
-def test_a_fault_in_a_pool_pass_stops_the_job_and_no_ranking_is_stored(isolated_home, monkeypatch):
+@pytest.mark.parametrize(("fault", "error"), [
+    ("1", {"code": "unexpected", "stage": "injection rounds", "class": "MemoryError"}),
+    # A library_failed sent back from a pool process, for a ValueError raised while handling a
+    # MemoryError: the machine, not "failed on this light curve".
+    ("library", {"code": "unexpected", "stage": "FlareLightCurve.detrend", "class": "ValueError"}),
+])
+def test_a_fault_in_a_pool_pass_stops_the_job_and_no_ranking_is_stored(isolated_home, monkeypatch, fault, error):
     monkeypatch.setenv("FAKE_WORKER_RANK", "1")
-    monkeypatch.setenv("FAKE_WORKER_POOL_FAULT", "1")
+    monkeypatch.setenv("FAKE_WORKER_POOL_FAULT", fault)
     monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")
     local = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
     prepared = rank.prepare(["TIC 105"], 120, rf.MIN_ED, [11])
     rank.submit(local, load_config(), prepared)
     view = _wait(isolated_home, prepared["job_id"])
-    assert (view.state, view.error) == ("failed", {"code": "unexpected", "stage": "injection rounds",
-                                                   "class": "MemoryError"})
+    assert (view.state, view.error) == ("failed", error)
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"]) is None
     assert not store.run_dir(isolated_home, prepared["params"]["rank_run_id"]).exists()
     assert rf.calls(isolated_home).count("build_completeness 105 11") == 1

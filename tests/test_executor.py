@@ -182,8 +182,8 @@ def test_the_ranking_errors_read_without_fields_and_its_stages_exist():
     params = {"targets": ["TIC 5"], "cadence": 120, "min_ed": 8.0, "sectors": None}
     texts = {
         "too_many_pairs": "The stars have more sectors at this cadence than one ranking may run "
-                          "(FLARE_MCP_MAX_RANK_PAIRS) or than its stored result can hold. Pass fewer stars, or "
-                          "name the sectors.",
+                          "(FLARE_MCP_MAX_RANK_PAIRS) or than its stored result can hold. Pass fewer stars or "
+                          "fewer sectors.",
         "no_light_curves": "MAST returned no usable TESS light curves for one of the stars. The TIC id may be "
                            "wrong, or the archive answered incompletely. Take that star out, or try again later.",
         "rank_archive": "The archive did not answer, or a search or download failed. What is done is kept: call "

@@ -33,7 +33,7 @@ from flare_mcp import completeness_procedure as injection_procedure
 from flare_mcp import rank_procedure as procedure
 from flare_mcp.config import Config, allowed_range, load_config
 from flare_mcp.detectors import altaipony
-from flare_mcp.executor import Executor, JobView, TaskError, read_job, set_stage
+from flare_mcp.executor import Executor, JobView, TaskError, current_stage, read_job, set_stage
 from flare_mcp.executor import submit as submit_job
 from flare_mcp.provenance import job_id, library_versions, rank_run_id
 from flare_mcp.tasks import completeness, flares, observations
@@ -107,7 +107,8 @@ NO_CADENCES = "no cadences left after cleaning"
 STORED_REASONS = (SEVERAL, BAD_NAME, WRONG_STAR, UNREADABLE, DETECTION_FAILED, BASELINE, NO_SCATTER, NO_CADENCES)
 WITH_DETECTION = (BASELINE, NO_SCATTER, NO_CADENCES)
 # For this job only, never in the checkpoint: the next job measures the pair again. A ranking with
-# it is archive_dependent, so a stored one is made again once its archive answers expire.
+# it is archive_dependent, so a stored one is made again once its archive answers expire, and
+# sooner when a pair that names its runs no longer reads as a mismatch (_still).
 MISMATCH = "the stored run does not match its files"
 CANNOT_REASONS = (*STORED_REASONS, MISMATCH, procedure.NO_LIGHT_CURVE)
 STAR_REASONS = (procedure.UNDER, procedure.NOT_TESTED, procedure.NOT_RESOLVED, *CANNOT_REASONS)
@@ -701,24 +702,21 @@ def _with_detection(tic: int, sector: int, reason: str, detection: dict, min_ed:
     return _outcome(tic, sector, record, detection, store_reason=True)
 
 
-# The builtin classes a library_failed's cls can name when the machine failed (_machine_failure).
-_MACHINE_CLASSES = frozenset(name for name, value in vars(builtins).items()
-                             if isinstance(value, type) and issubclass(value, (MemoryError, OSError)))
-
-
-def _machine_failure(exc: TaskError) -> tuple[list[str], BaseException | None]:
+def _machine_failure(exc: TaskError, from_rounds: bool = False) -> tuple[list[str], BaseException | None]:
     """The class names on the way from ``exc`` to a MemoryError or OSError in its chain, with that
-    exception (completeness.machine_cause), or ([], None) when the machine did not fail. A
-    library_failed that comes back from a pool process of the injection test has lost its chain:
-    pickling keeps its class and its code, stage and cls, and the pool gives it the remote traceback,
-    as text, for its cause. Its cls, the class the library raised, then decides: MemoryError or the
-    name of a builtin OSError subclass is the machine, with no exception object to go with it."""
+    exception (completeness.machine_cause), or ([], None) when the machine did not fail.
+
+    ``from_rounds`` says that ``exc`` is a library_failed that came back from a pool process of the
+    injection rounds, which has lost its chain: pickling keeps its class and its code, stage and cls,
+    and the pool gives it the remote traceback, as text, for its cause. A round raises a
+    library_failed only when the machine failed (completeness._pass records the round's own library
+    failure in its output), so it is the machine whatever its cls, the class the library raised (a
+    ValueError raised while handling a MemoryError, say). The names then end at that class, with no
+    exception object to go with it."""
     chain, found = completeness.machine_cause(exc)
-    if chain:
+    if chain or not from_rounds:
         return chain, found
-    if exc.code == "library_failed" and exc.cls in _MACHINE_CLASSES:
-        return [type(exc).__name__, exc.cls], None
-    return [], None
+    return [type(exc).__name__, exc.cls or type(exc).__name__], None
 
 
 def _machine_stop(exc: TaskError, chain: list[str], found: BaseException | None, tic: int, sector: int) -> TaskError:
@@ -786,7 +784,14 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int) -> d
     except TaskError as exc:
         if exc.code in _CHANGED_CODES:
             raise _Changed from exc
-        chain, found = _machine_failure(exc) if exc.code in ("baseline_differs", "library_failed") else ([], None)
+        # A library_failed that leaves the job at the stage "injection rounds" came back from a pool
+        # process of the rounds: in this process, the reads and the detection without injections
+        # before the rounds, and a round, raise it from a library call that set its own stage. Those
+        # before the rounds can be the library's own failure on this light curve, and stay one unless
+        # their chain shows the machine.
+        pooled = exc.code == "library_failed" and current_stage() == "injection rounds"
+        chain, found = (_machine_failure(exc, pooled) if exc.code in ("baseline_differs", "library_failed")
+                        else ([], None))
         if chain:
             raise _machine_stop(exc, chain, found, tic, sector) from exc
         if exc.code == "no_scatter":
@@ -801,7 +806,14 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int) -> d
     detection = _detection(home, did, checksum)
     if detection["cadences"] <= 0:
         return _with_detection(tic, sector, NO_CADENCES, detection, min_ed)
-    crid = injection_params["completeness_run_id"]
+    return _tested(home, tic, sector, detection, injection_params["completeness_run_id"], min_ed)
+
+
+def _tested(home: Path, tic: int, sector: int, detection: dict, crid: str, min_ed: float) -> dict:
+    """The outcome of a pair from its detection (_detection, with cadences left) and the injection
+    table of the completeness run ``crid``. The table must read (_read_table), agree with the run's
+    counts and have no damaged cell, else _Mismatch. It reads that table and computes nothing but the
+    pair's numbers: the currency check of a mismatch repeats it (_mismatched)."""
     found, rows, sha = _read_table(home, completeness.find_run, crid, completeness.FILE_NAMES["injections"],
                                    procedure.INJECTION_COLUMNS_READ)
     counts = found["counts"]
@@ -842,14 +854,20 @@ def _held(home: Path, entry: dict, params: dict) -> dict | None:
 
 def _mismatch(home: Path, params: dict, tic: int, sector: int) -> dict:
     """A pair whose stored tables disagree with their results twice: with the detection's raw
-    counts when the detection itself reads, as for any pair whose detection finished, otherwise
-    without counts. Never kept in the checkpoint."""
+    counts when the detection itself reads, as for any pair whose detection finished, and then
+    naming the injection test this request gives the pair (completeness.build_params), whose table
+    disagrees, for the currency check (_mismatched); otherwise without counts and without runs.
+    Never kept in the checkpoint."""
     did = flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]["run_id"]
     try:
-        return {**_with_detection(tic, sector, MISMATCH, _detection(home, did, None), params["min_ed"]),
-                "store": False}
-    except (_Mismatch, _Changed):
+        detection = _detection(home, did, None)
+        injection = completeness.build_params(home, did, params["rounds"])
+        if injection["data_checksum"] != detection["data_checksum"]:
+            raise _Changed
+        outcome = _with_detection(tic, sector, MISMATCH, detection, params["min_ed"])
+    except (_Mismatch, _Changed, completeness.RunGone, completeness.DataChanged):
         return _outcome(tic, sector, procedure.sector_cannot(MISMATCH))
+    return {**outcome, "completeness_run_id": injection["completeness_run_id"], "store": False}
 
 
 def _pair(home: Path, folder: Path, params: dict, checkpoint: dict, tic: int, sector: int) -> dict:
@@ -874,21 +892,44 @@ def _pair(home: Path, folder: Path, params: dict, checkpoint: dict, tic: int, se
     raise AssertionError("unreachable")
 
 
-def _still(home: Path, outcome: dict) -> bool:
-    """The runs a pair's outcome rests on are there and their tables have the digests read."""
-    did = outcome["detection_run_id"]
+def _still(home: Path, entry: dict, min_ed: float) -> bool:
+    """The runs a pair rests on (its pair_runs entry, _pair_run) are there and their tables have the
+    digests read. A mismatch that names its runs holds only while it is still there (_mismatched)."""
+    did = entry["detection_run_id"]
     if did is None:
         return True
     found = flares.find_run(home, did)
-    if found is None or found["provenance"]["data_checksum"] != outcome["data_checksum"]:
+    if found is None or found["provenance"]["data_checksum"] != entry["data_checksum"]:
         return False
-    if _digest(store.run_dir(home, did) / flares.FILE_NAMES["flares"]) != outcome["flares_sha256"]:
+    if _digest(store.run_dir(home, did) / flares.FILE_NAMES["flares"]) != entry["flares_sha256"]:
         return False
-    crid = outcome["completeness_run_id"]
+    crid = entry["completeness_run_id"]
     if crid is None:
         return True
+    if entry["status"] == MISMATCH:
+        return _mismatched(home, entry, min_ed)
     return completeness.find_run(home, crid) is not None and _digest(
-        store.run_dir(home, crid) / completeness.FILE_NAMES["injections"]) == outcome["injections_sha256"]
+        store.run_dir(home, crid) / completeness.FILE_NAMES["injections"]) == entry["injections_sha256"]
+
+
+def _mismatched(home: Path, entry: dict, min_ed: float) -> bool:
+    """True while the read that made the pair of ``entry`` a mismatch still ends in one: its
+    detection reads as it did (the same data checksum and flare table) and the injection table of
+    its completeness run still disagrees (_tested). A run that is missing or changed, or a table that
+    now agrees, is False. Nothing is run or computed: the two runs are looked up and read."""
+    try:
+        detection = _detection(home, entry["detection_run_id"], entry["data_checksum"])
+    except (_Mismatch, _Changed):
+        return False
+    if detection["sha256"] != entry["flares_sha256"] or detection["cadences"] <= 0:
+        return False
+    try:
+        _tested(home, entry["tic_id"], entry["sector"], detection, entry["completeness_run_id"], min_ed)
+    except _Mismatch:
+        return True
+    except _Changed:
+        return False
+    return False
 
 
 # ---- worker side ----
@@ -911,9 +952,9 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     if existing is not None:
         return existing  # a ranking that is current is returned without writing anything
     # A stored ranking that is not current is out of date for good, though it can pass find_run
-    # again while this job runs (a pair it holds as a mismatch, or as a "cannot" with a detection,
-    # rests on a detection that can be made again byte for byte, and its roster may have changed):
-    # it is removed before any work, and the ranking is built from this job's outcomes alone.
+    # again while this job runs (a pair it holds as a "cannot" with a detection rests on a detection
+    # that can be made again byte for byte, and its roster may have changed): it is removed before
+    # any work, and the ranking is built from this job's outcomes alone.
     store.discard_run(home, rid, FILE_NAMES["result"])
     # Before any work, nothing done: until this job gets to its pairs, the position recorded is an
     # earlier job's, which get_job would show for this one.
@@ -940,7 +981,7 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
 
     # The runs each outcome rests on, checked once more before the ranking is written.
     for index, outcome in enumerate(outcomes):
-        if _still(home, outcome):
+        if _still(home, _pair_run(outcome), params["min_ed"]):
             continue
         tic, sector = outcome["tic_id"], outcome["sector"]
         _at(home, checkpoint, index, len(pairs), tic, sector)
@@ -948,7 +989,7 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
         set_stage("ranking pairs")
         if redo.pop("store") and not any((e["tic_id"], e["sector"]) == (tic, sector) for e in checkpoint["cannot"]):
             checkpoint["cannot"].append(_cannot_entry(redo))
-        if not _still(home, redo):
+        if not _still(home, _pair_run(redo), params["min_ed"]):
             raise TaskError("rank_changed", "ranking pairs")
         outcomes[index] = redo
     _at(home, checkpoint, len(pairs), len(pairs), None, None)
@@ -1129,7 +1170,7 @@ def _build(build: Path, params: dict, checkpoint: dict, outcomes: list[dict]) ->
     figures, plot_warnings = _plot(build, rid, ranked, not_ranked, min_ed)
     set_stage("write run")
 
-    measured = sum(1 for o in outcomes if o["completeness_run_id"] is not None)
+    measured = sum(1 for o in outcomes if o["record"]["status"] in procedure.MEASURED_STATUSES)
     pairs = {
         "total": len(outcomes),
         "measured": measured,
@@ -1373,14 +1414,16 @@ def _valid_pair_run(entry: object) -> bool:
     if not isinstance(entry, dict) or tuple(entry) != PAIR_RUN_KEYS:
         return False
     did, crid, status = entry["detection_run_id"], entry["completeness_run_id"], entry["status"]
-    detected = did is not None
+    detected, measured = did is not None, status in procedure.MEASURED_STATUSES
     return (
         _tic(entry["tic_id"])
         and _sector(entry["sector"])
-        # A measured pair has its injection test, and a reason that comes with a detection
-        # (WITH_DETECTION) has the detection.
+        # A measured pair has its injection test and the digest of its table. A mismatch that names
+        # its detection names the injection test whose table disagreed too, without a digest
+        # (_mismatched reads that table again). Any other reason has no injection test, and one that
+        # comes with a detection (WITH_DETECTION) has the detection.
         and status in SECTOR_STATUSES
-        and (crid is not None) == (status in procedure.MEASURED_STATUSES)
+        and (crid is not None) == (measured or (status == MISMATCH and detected))
         and (detected or status not in WITH_DETECTION)
         and (_run_id(did) if detected else True)
         and (crid is None or (detected and _run_id(crid)))
@@ -1389,7 +1432,7 @@ def _valid_pair_run(entry: object) -> bool:
         and (isinstance(entry["flares_sha256"], str) and _SHA_RE.fullmatch(entry["flares_sha256"]) is not None
              if detected else entry["flares_sha256"] is None)
         and (isinstance(entry["injections_sha256"], str) and _SHA_RE.fullmatch(entry["injections_sha256"]) is not None
-             if crid is not None else entry["injections_sha256"] is None)
+             if measured else entry["injections_sha256"] is None)
     )
 
 
@@ -1424,7 +1467,7 @@ def valid_result(result: object, rid: str) -> bool:
             and len({row["target"] for row in rows}) == len(rows)
             and len(set(tics)) == len(tics)
             and pairs["total"] == len(pair_runs) == sum(row["sectors_total"] for row in rows)
-            and pairs["measured"] == sum(1 for entry in pair_runs if entry["completeness_run_id"] is not None)
+            and pairs["measured"] == sum(1 for entry in pair_runs if entry["status"] in procedure.MEASURED_STATUSES)
             and pairs["cannot"] == pairs["total"] - pairs["measured"]
             and pairs["passing"] == sum(row["sectors_used"] for row in rows)
             and pairs["passing"] == sum(1 for entry in pair_runs if entry["status"] == procedure.PASSES)
@@ -1460,9 +1503,9 @@ def valid_result(result: object, rid: str) -> bool:
 
 def _pairs_current(home: Path, result: dict) -> bool:
     """Every run a pair of the ranking names is found, with the recorded data checksum and table
-    digests."""
+    digests, and a pair held as a mismatch that names its runs still reads as one (_still)."""
     for entry in result["pair_runs"]:
-        if entry["detection_run_id"] is not None and not _still(home, entry):
+        if entry["detection_run_id"] is not None and not _still(home, entry, result["min_ed_s"]):
             return False
     return True
 
@@ -1479,13 +1522,18 @@ def _listed_file(path: Path) -> bool:
 def is_current(result: dict, home: Path, now: datetime | None = None, check_age: bool = True) -> bool:
     """Every listed file is there and not empty, every pair's runs are as they were read, and
     (with ``check_age``) a ranking that rests on an archive answer is younger than the search
-    cache."""
+    cache. Last, its result.json must still be ``result``: a job that finds the ranking out of date
+    removes that file before it makes the runs of its pairs again, so a reader that read the file
+    just before can find those runs current."""
     if not all(_listed_file(home / name) for name in result["files"]):
         return False
     if check_age and result["archive_dependent"] and not _fresh(result["searched_at_oldest"], _now(now),
                                                                 load_config().search_cache_days):
         return False
-    return _pairs_current(home, result)
+    if not _pairs_current(home, result):
+        return False
+    rid = result["provenance"]["run_id"]
+    return store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"]) == result
 
 
 def _read_run(home: Path, rid: str, now: datetime | None, check_age: bool) -> dict | None:
