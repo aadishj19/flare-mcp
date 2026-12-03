@@ -972,14 +972,15 @@ def _plot(build: Path, rid: str, ranked: list[dict], not_ranked: list[dict], min
     return written, warnings
 
 
-def _archive_dependent(params: dict, outcomes: list[dict]) -> bool:
+def _archive_dependent(params: dict, unresolved: list[dict], outcomes: list[dict]) -> bool:
     """True when the ranking rests on an archive answer, so that it goes out of date with the
-    search cache: the sectors were left out (MAST listed them), a target is a name (MAST gave its
-    TIC id, or did not resolve it), or a pair has no detection (no light curve listed, or a
-    "cannot" met before a detection finished) or did not match its stored files."""
+    search cache: the sectors were left out (MAST listed them), a name was not resolved, or a pair
+    has no detection (no light curve listed, or a "cannot" met before a detection finished) or did
+    not match its stored files. A name that was resolved does not count: its TIC id is kept like
+    any other, so a ranking of named stars and named sectors stays served."""
     return (
         params["sectors"] is None
-        or any(_is_name(target) for target in params["targets"])
+        or bool(unresolved)
         or any(o["detection_run_id"] is None or o["record"]["status"] == MISMATCH for o in outcomes)
     )
 
@@ -1058,7 +1059,7 @@ def _build(build: Path, params: dict, checkpoint: dict, outcomes: list[dict]) ->
         "pairs": pairs,
         "pair_runs": [{key: outcome[key] for key in PAIR_RUN_KEYS} for outcome in outcomes],
         "searched_at_oldest": min(stamps, key=_time),
-        "archive_dependent": _archive_dependent(params, outcomes),
+        "archive_dependent": _archive_dependent(params, unresolved, outcomes),
         "declaration": procedure.DECLARATION,
         "caveat": procedure.CAVEAT,
         "warnings": _warnings(checkpoint, merged, first, outcomes) + plot_warnings,
@@ -1244,6 +1245,14 @@ def _plain_texts(value: object) -> bool:
     return True
 
 
+def _unescaped(text: str) -> bool:
+    """True when ``text`` has no double quote and no backslash, which JSON writes as two
+    characters each. run() writes neither into a summary or a warning (names are checked by
+    validate_target, which takes neither); the declared procedure texts do have quotes, but those
+    are compared with the constants and their length is fixed."""
+    return '"' not in text and "\\" not in text
+
+
 def _valid_pair_run(entry: object) -> bool:
     if not isinstance(entry, dict) or tuple(entry) != PAIR_RUN_KEYS:
         return False
@@ -1286,7 +1295,7 @@ def valid_result(result: object, rid: str) -> bool:
             return False
         keys = [(entry["tic_id"], entry["sector"]) for entry in pair_runs]
         ok = (
-            _text(result["summary"], SUMMARY_MAX)
+            _text(result["summary"], SUMMARY_MAX) and _unescaped(result["summary"])
             and result["min_ed_s"] == prov["min_ed_s"] and type(result["min_ed_s"]) is float
             and result["cadence_s"] == cadence and type(result["cadence_s"]) is int
             and result["rounds"] == prov["rounds"] and type(result["rounds"]) is int
@@ -1305,15 +1314,14 @@ def valid_result(result: object, rid: str) -> bool:
             # What makes a ranking archive_dependent (_archive_dependent), as far as the result shows it.
             and (result["archive_dependent"] or (
                 prov["sectors"] is not None
-                and len(tics) == len(rows)
-                and not any(_is_name(target) for target in targets)
+                and len(tics) == len(rows)  # no name that was not resolved
                 and all(entry["detection_run_id"] is not None for entry in pair_runs)
                 and all(row["reason"] != MISMATCH for row in rows)))
             and result["declaration"] == procedure.DECLARATION
             and result["caveat"] == procedure.CAVEAT
             and isinstance(warnings, list)
             and len(warnings) <= WARNINGS_MAX
-            and all(_text(w, WARNING_MAX) for w in warnings)
+            and all(_text(w, WARNING_MAX) and _unescaped(w) for w in warnings)
             and sum(map(len, warnings)) <= WARNINGS_TOTAL_MAX
             and _valid_files(result["files"], rid)
             and (len(prov["steps"]) == 1) == bool(ranked)

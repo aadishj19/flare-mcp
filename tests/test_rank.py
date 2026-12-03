@@ -296,8 +296,9 @@ def test_products_that_cannot_be_used_are_listed_and_not_tried_again_within_the_
     assert not any(c.startswith(("product", "search_mast")) for c in rf.calls(isolated_home))
 
     # After it the stars' archive answers are old, and the "cannot" entries go with them: both
-    # pairs are tried again.
-    after = searched + timedelta(days=7, seconds=1)
+    # pairs are tried again. The clock is past the cache period of the newest search, so of every one.
+    newest = max(datetime.fromisoformat(s["searched_at"]) for s in checkpoint(isolated_home, prepared)["stars"])
+    after = newest + timedelta(days=7, seconds=1)
     assert rank.find_run(isolated_home, rid, now=after) is None
     _, last = ranking(isolated_home, targets, sectors=[11], now=after)
     calls = rf.calls(isolated_home)
@@ -443,6 +444,40 @@ def test_a_table_cut_short_is_a_mismatch_and_not_a_rate_of_zero(template, isolat
     assert builds(isolated_home) == [] and result["archive_dependent"]
     far = datetime.now(timezone.utc) + timedelta(days=365)
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) is None
+    # A stored result that says otherwise is refused, also when the pair names its detection.
+    assert not rank.valid_result({**result, "archive_dependent": False}, prepared["params"]["rank_run_id"])
+
+
+def test_a_flare_table_and_a_summary_cut_alike_still_disagree_with_the_largest_flares(template, isolated_home):
+    """The detection's summary count is not the only check: its top_flares must agree too."""
+    pairs_only(template, isolated_home, (101,))
+    detection = rf.pair_folders(isolated_home, 101)[0]
+    _rewrite_csv(detection / "flares.csv", lambda rows: rows.__delitem__(slice(1, None)))
+    stored = json.loads((detection / "result.json").read_text())
+    assert stored["summary"].startswith("AltaiPony found 5 flares in ") and len(stored["top_flares"]) == 5
+    stored["summary"] = stored["summary"].replace("found 5 flares", "found 0 flares", 1)
+    (detection / "result.json").write_text(json.dumps(stored))
+    assert flares.find_run(isolated_home, stored["provenance"]["run_id"]) is not None
+    _, result = ranking(isolated_home, ["TIC 101"], sectors=[11])
+    row = result["not_comparable"][0]
+    assert (row["reason"], row["flares_above"], result["ranked"]) == (rank.MISMATCH, None, [])
+
+
+def test_a_detection_that_goes_while_a_mismatch_is_recorded_leaves_the_pair_without_counts(
+    isolated_home, monkeypatch
+):
+    def mismatch(*args):
+        raise rank._Mismatch
+
+    def gone(*args):
+        raise rank._Changed
+
+    monkeypatch.setattr(rank, "_measure", mismatch)
+    monkeypatch.setattr(rank, "_detection", gone)
+    _, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    row = result["not_comparable"][0]
+    assert (row["reason"], row["flares_above"], result["pair_runs"][0]["detection_run_id"]) == (
+        rank.MISMATCH, None, None)
 
 
 def test_a_damaged_flare_cell_after_a_detection_is_a_mismatch_each_time(template, isolated_home, monkeypatch):
@@ -481,10 +516,11 @@ def test_a_ranking_that_rests_on_the_archive_goes_out_of_date_with_the_search_ca
     assert rank.find_run(isolated_home, rid) == old
     assert rank.find_run(isolated_home, rid, now=searched + timedelta(days=6.9)) == old
     assert rank.find_run(isolated_home, rid, now=searched - timedelta(seconds=1)) is None  # an answer from the future
-    later = searched + timedelta(days=7, seconds=1)
-    assert rank.find_run(isolated_home, rid, now=later) is None
-    # Redone at that clock: every star is searched again (the search cache is cleared, as it would
-    # have expired too), and no pair is built.
+    assert rank.find_run(isolated_home, rid, now=searched + timedelta(days=7, seconds=1)) is None
+    # Redone past the cache period of the newest search: every star is searched again (the search
+    # cache is cleared, as it would have expired too), and no pair is built.
+    saved = checkpoint(isolated_home, template["prepared"])
+    later = max(datetime.fromisoformat(s["searched_at"]) for s in saved["stars"]) + timedelta(days=7, seconds=1)
     shutil.rmtree(isolated_home / "mast" / "searches")
     new = rank.run(params, isolated_home.parent / "job", now=later)
     calls = rf.calls(isolated_home)
@@ -501,13 +537,17 @@ def test_a_ranking_of_named_sectors_of_tic_ids_does_not_rest_on_the_archive(temp
     assert not result["archive_dependent"]
     far = datetime.now(timezone.utc) + timedelta(days=365)
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) == result
-    # A name rests on the archive even with named sectors: MAST resolved it, or did not. So does a
-    # pair that could not be measured before a detection finished (two products listed).
-    for targets in (["Star A"], ["TIC 101", "Nowhere"], ["TIC 104"]):
+    # A name that was resolved keeps its TIC id like any other: the ranking stays served.
+    prepared, result = ranking(isolated_home, ["Star A"], sectors=[11])
+    assert not result["archive_dependent"]
+    assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) == result
+    # A name that was not resolved rests on the archive even with named sectors, and so does a pair
+    # that could not be measured before a detection finished (two products listed).
+    for targets in (["TIC 101", "Nowhere"], ["TIC 104"]):
         prepared, result = ranking(isolated_home, targets, sectors=[11])
         assert result["archive_dependent"], targets
         assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"], now=far) is None
-    assert not rank.valid_result({**result, "archive_dependent": False}, prepared["params"]["rank_run_id"])
+        assert not rank.valid_result({**result, "archive_dependent": False}, prepared["params"]["rank_run_id"])
 
 
 def test_a_replaced_data_file_makes_the_ranking_stale_and_only_that_pair_is_built_again(template, isolated_home):

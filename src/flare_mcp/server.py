@@ -1311,11 +1311,12 @@ async def rank_flare_rates(
     back to it later. Each star-sector is stored as it finishes: if the job reaches its time limit
     (FLARE_MCP_JOB_TIME_LIMIT_S) or the archive fails, call rank_flare_rates again with the same
     arguments to continue with what is left. A repeated call returns a stored ranking at once while
-    it is current. A ranking that rests on what the archive answered (sectors left out, a target
-    given as a name, a named sector without a light curve, a star-sector that could not be
-    measured before its detection finished or whose stored files did not match) is made again,
-    from the stored runs, once its oldest archive search is older than the search cache; then
-    such star-sectors are tried again.
+    it is current. A ranking that rests on what the archive answered (sectors left out, a name
+    not resolved, a named sector without a light curve, a star-sector that could not be measured
+    before its detection finished or whose stored files did not match) is made again, from the
+    stored runs, once its oldest archive search is older than the search cache; then each star
+    whose own archive search is that old is searched again, and its star-sectors that could not be
+    measured before a detection finished are tried again.
     """
     try:
         config = load_config()
@@ -1394,7 +1395,9 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
     job_id: the 16-character id the tool returned. The state is one of starting, running, done,
     failed, timed_out (stopped at the job time limit) or dead (the worker process ended without
     recording a result, for example because it was killed). For a done job the tool's full result
-    is returned, read with the same checks as a repeated call of that tool; if it is no longer
+    is returned, read with the same checks as a repeated call of that tool, except that a finished
+    rank_flare_rates job returns its ranking also once its archive searches are older than the
+    search cache (a repeated call then makes the ranking again); if it is no longer
     available, calling the tool again with the same arguments computes it again. For a failed,
     timed-out or dead job the reason, the stage that failed, the exception class name and the name
     of the job's log file are returned; calling the tool again with the same arguments starts the

@@ -537,6 +537,18 @@ def test_text_that_is_not_printable_ascii_is_refused_so_every_reply_stays_small(
             other = json.loads(json.dumps(plain))
             change(other)
             assert not rank.valid_result(other, rid), repr(text)
+    # A double quote or a backslash is printable ASCII but written as two characters in JSON: run()
+    # writes neither into a summary or a warning.
+    for text in ('"', "\\"):
+        for change in (lambda r: r.update(warnings=[text * rank.WARNING_MAX] * 3),
+                       lambda r: r.update(summary=r["summary"][:-1] + text)):
+            other = json.loads(json.dumps(plain))
+            change(other)
+            assert not rank.valid_result(other, rid), repr(text)
+    quoted = json.loads(json.dumps(plain))
+    quoted["warnings"] = ['"' * rank.WARNING_MAX] * 3
+    assert len(json.dumps(server._rank_compact(quoted, "e" * 16, 0))) > len(json.dumps(server._rank_compact(
+        plain, "e" * 16, 0))) + 1700  # what a stored ranking with them would add to the reply
 
 
 def test_impossible_numbers_are_refused():
@@ -583,8 +595,10 @@ async def test_the_tool_description_says_what_stops_a_ranking_and_what_makes_it_
         text)
     assert 'listed for it as "no SPOC light curve at this cadence"' in text
     assert "the measured ED is usually lower than the injected ED" in text and "falls below" not in text
-    assert ("a target given as a name, a named sector without a light curve, a star-sector that could not be measured "
-            "before its detection finished or whose stored files did not match) is made again") in text
+    assert ("(sectors left out, a name not resolved, a named sector without a light curve, a star-sector that could "
+            "not be measured before its detection finished or whose stored files did not match) is made again") in text
+    assert "then each star whose own archive search is that old is searched again" in text
+    assert "given as a name" not in text
 
 
 @pytest.mark.anyio

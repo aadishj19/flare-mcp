@@ -78,9 +78,11 @@ STAR_KEYS = (
 # MIN_FRACTION as a fraction of whole numbers, so the test compares integers only.
 _PASS = Fraction(MIN_FRACTION)
 # A number cell as Python's csv writer gives a float (repr), or an integer: ASCII digits only, and
-# nan or inf (any case) for a value that is not finite.
-_NUMBER_RE = re.compile(r"[+-]?(?:(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|nan|inf|infinity)",
+# nan or inf (any case) for a value that is not finite. The fraction is one optional group, so a
+# long run of digits is matched in one pass; a cell longer than NUMBER_CELL_MAX is refused before.
+_NUMBER_RE = re.compile(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|nan|inf|infinity)",
                         re.IGNORECASE | re.ASCII)
+NUMBER_CELL_MAX = 64  # repr of a float has at most 24 characters
 
 
 def procedure() -> dict:
@@ -212,12 +214,13 @@ def _number(value: object, column: str) -> float | None:
     """A cell as a finite float, or None when it is empty or not finite. Any other text, and a
     missing cell (None from a short row), is a damaged table and raises ValueError. Only the plain
     decimal spellings of _NUMBER_RE are read: float() also takes underscores ("1_0"), spaces and
-    digits of other scripts, which no table writer here produces."""
+    digits of other scripts, which no table writer here produces, and no cell is longer than
+    NUMBER_CELL_MAX characters."""
     if value is None:
         raise ValueError(f"a {column} cell is missing")
     if value == "":
         return None
-    if not isinstance(value, str) or _NUMBER_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or len(value) > NUMBER_CELL_MAX or _NUMBER_RE.fullmatch(value) is None:
         raise ValueError(f"a {column} cell is not a number")
     number = float(value)
     return number if math.isfinite(number) else None

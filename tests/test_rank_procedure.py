@@ -129,6 +129,12 @@ def test_a_damaged_cell_raises():
             _sector([], flares=(cell,))
         with pytest.raises(ValueError):
             _sector([_inj(cell)])
+    with pytest.raises(ValueError):
+        _sector([], flares=("1" * 100000 + "x",))  # refused by its length, before any matching
+    assert p._NUMBER_RE.fullmatch("1" * 100000 + "x") is None  # the pattern alone, in one pass
+    with pytest.raises(ValueError):
+        _sector([], flares=("1" * 65,))
+    assert _sector([], flares=("1" * 64,))["flares_above"] == 1
     record = _sector([], flares=("10", "+10.", ".5e1", "1E+1", "-1e-3", "NaN", "-Infinity"))
     assert (record["flares_total"], record["flares_above"], record["flares_without_ed"]) == (7, 4, 2)
 
