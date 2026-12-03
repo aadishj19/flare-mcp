@@ -11,7 +11,8 @@ light curves and products. With FAKE_WORKER_RANK set, the roster search and the 
 (observations.search_mast and resolve_tic) are faked too, and every fake call and build is noted in
 rank_calls.txt in FLARE_MCP_HOME. FAKE_WORKER_DOWNLOAD_FAILS_ONCE="tic:sector,..." makes the first
 download of those pairs fail. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
-raise MemoryError, a failure of the machine that stops the job.
+raise MemoryError, a failure of the machine that stops the job. FAKE_WORKER_HOLD holds the task
+until a file exists (see held below).
 """
 
 import os
@@ -109,6 +110,22 @@ if os.environ.get("FAKE_WORKER_POOL_FAULT") and __name__ == "__mp_main__":
     altaipony.inject = out_of_memory
 
 
+# With FAKE_WORKER_HOLD naming a file, the task waits, once the job is running, until that file
+# exists (at most HOLD_MAX_S), so a test can read the tool's first reply before the job gets on.
+HOLD = os.environ.get("FAKE_WORKER_HOLD")
+HOLD_MAX_S = 120.0
+
+
+def held(task):
+    def run(params, folder):
+        ends = time.monotonic() + HOLD_MAX_S
+        while not Path(HOLD).exists() and time.monotonic() < ends:
+            time.sleep(0.05)
+        return task(params, folder)
+
+    return run
+
+
 # Guarded: test_qpp's fit processes come from a fork server, which imports the main module of the
 # worker again (as every multiprocessing start method but fork does). Only the worker itself
 # reads the arguments and fakes the archive.
@@ -121,4 +138,6 @@ if __name__ == "__main__":
         observations.resolve_tic = rank_fixtures.resolve_tic
         observations.search_mast = rank_fixtures.search_mast
         flares._build, completeness._build = rank_fixtures.counting_builds(flares, completeness)
+    if HOLD:
+        worker.TASKS = {name: held(task) for name, task in worker.TASKS.items()}
     sys.exit(worker.main())

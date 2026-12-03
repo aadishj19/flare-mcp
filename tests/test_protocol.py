@@ -52,7 +52,7 @@ async def test_list_and_call_tools():
         assert server.mcp.version == __version__
         tools = await client.list_tools()
         assert [t.name for t in tools.tools] == [
-            "find_observations", "detect_flares", "test_qpp", "estimate_completeness", "get_job"
+            "find_observations", "detect_flares", "test_qpp", "estimate_completeness", "rank_flare_rates", "get_job"
         ]
         assert "Downloads nothing" in tools.tools[0].description
 

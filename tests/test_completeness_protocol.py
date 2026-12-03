@@ -178,7 +178,8 @@ async def test_get_job_on_stopped_completeness_jobs_says_what_to_do(worker_home,
         assert refused.is_error and "Call detect_flares again, then estimate_completeness" in refused.content[0].text
         unknown = await client.call_tool("get_job", {"job_id": "e" * 16})
         assert unknown.is_error
-        assert "Job ids come from detect_flares, test_qpp and estimate_completeness." in unknown.content[0].text
+        assert ("Job ids come from detect_flares, test_qpp, estimate_completeness and rank_flare_rates."
+                in unknown.content[0].text)
 
 
 def test_the_run_time_is_a_rough_estimate_in_plain_words(monkeypatch):
