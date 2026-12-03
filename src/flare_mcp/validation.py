@@ -142,6 +142,58 @@ def validate_rounds(value: object, maximum: int) -> int | None:
     return number
 
 
+def stored_target(parsed: int | str) -> str:
+    """The text a checked target is stored as: 'TIC 5' for a TIC id, the cleaned name otherwise.
+    validate_target gives the same value back for it, so a stored target passes the same check."""
+    return f"TIC {parsed}" if isinstance(parsed, int) else parsed
+
+
+def validate_targets(value: object, maximum: int) -> list[str]:
+    """A list of 1 to ``maximum`` targets, each checked as validate_target does and stored as
+    stored_target gives it. The same star written twice ('TIC 05' and 'tic5') is refused."""
+    if not isinstance(value, list):
+        raise InvalidInput(f"targets must be a list of TIC ids or star names, {_got(value)}")
+    if not 1 <= len(value) <= maximum:
+        raise InvalidInput(f"targets must hold 1 to {maximum} stars, got {len(value)}")
+    stored: list[str] = []
+    for item in value:
+        text = stored_target(validate_target(item))
+        if text in stored:
+            raise InvalidInput(f"targets name {short_repr(text)} twice. Give each star once.")
+        stored.append(text)
+    return stored
+
+
+MIN_ED_RANGE_S = (0.001, 1_000_000)
+
+
+def validate_min_ed(value: object) -> float:
+    """The flare size floor of a ranking: an equivalent duration in seconds, a plain finite number
+    (not a boolean, not text) from 0.001 to 1,000,000, returned as a float."""
+    low, high = MIN_ED_RANGE_S
+    if type(value) not in (int, float):
+        raise InvalidInput(f"min_ed must be a number of seconds, {_got(value)}")
+    # Compared before any conversion: a float cannot hold a very large integer, and nan fails both.
+    if not (low <= value <= high):
+        raise InvalidInput(f"min_ed must be between {low:g} and {high:g} seconds, got {short_repr(value)}")
+    return float(value)
+
+
+def validate_sectors(value: object, maximum: int) -> list[int] | None:
+    """None (every sector the stars have at the cadence) or a list of 1 to ``maximum`` distinct
+    sectors, each checked as validate_sector does, returned sorted."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise InvalidInput(f"sectors must be a list of sector numbers or left out, {_got(value)}")
+    if not 1 <= len(value) <= maximum:
+        raise InvalidInput(f"sectors must hold 1 to {maximum} sectors, got {len(value)}")
+    numbers = [validate_sector(item) for item in value]
+    if len(set(numbers)) != len(numbers):
+        raise InvalidInput("sectors names a sector twice. Give each sector once.")
+    return sorted(numbers)
+
+
 def validate_mission(mission: object) -> str:
     if mission not in MISSIONS:
         raise InvalidInput(f"mission must be one of {', '.join(MISSIONS)}, got {short_repr(mission)}")

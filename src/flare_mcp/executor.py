@@ -71,6 +71,8 @@ STAGES = (
     "verdict",
     "injection rounds",
     "recovery table",
+    "ranking pairs",
+    "ranking table",
 )
 # Every error a job can record, with the text the user sees. The fields come from the job's
 # checked parameters and the tool that started it, never from the error itself.
@@ -116,6 +118,23 @@ ERROR_TEMPLATES = {
     ),
     "no_scatter": (
         "The light curve of this run has no usable flux level or scatter, so synthetic flares cannot be scaled."
+    ),
+    "too_many_pairs": (
+        "The stars have more sectors at this cadence than one ranking may run (FLARE_MCP_MAX_RANK_PAIRS). Pass "
+        "fewer stars, or name the sectors."
+    ),
+    "no_light_curves": (
+        "MAST returned no TESS light curves for one of the stars. The TIC id may be wrong, or the archive answered "
+        "incompletely. Take that star out, or try again later."
+    ),
+    "rank_archive": (
+        "The archive did not answer, or a search or download failed. What is done is kept: call again later to "
+        "continue."
+    ),
+    "rank_changed": "The files of one star-sector changed while the ranking ran. Call again.",
+    "disk_full": (
+        "The flare-mcp data folder is at its size limit (FLARE_MCP_MAX_DISK_GB). Free space and call again to "
+        "continue."
     ),
 }
 _CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")

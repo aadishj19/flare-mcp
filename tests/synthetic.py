@@ -35,15 +35,17 @@ def write_spoc_file(
     quality: dict | None = None,
     seed: int = 1,
     oscillation: tuple | None = None,
+    noise: float = NOISE,
 ):
     """Write a light curve with a slow modulation, white noise and the given flares
     ((peak time in BTJD, amplitude in e-/s), each with an instant rise and an exponential
     decay). ``spikes`` adds a value to single cadences by index, ``quality`` sets QUALITY bits.
     ``oscillation`` = (period in s, fraction of the flare amplitude) adds a sinusoid that starts
-    at each flare's peak and decays with it."""
+    at each flare's peak and decays with it. ``noise`` is the standard deviation of the white
+    noise in e-/s, also written as the flux uncertainty."""
     rng = np.random.default_rng(seed)
     t = times(cadence, days)
-    flux = LEVEL * (1 + 0.01 * np.sin(2 * np.pi * (t - START_BTJD) / 1.3)) + rng.normal(0, NOISE, t.size)
+    flux = LEVEL * (1 + 0.01 * np.sin(2 * np.pi * (t - START_BTJD) / 1.3)) + rng.normal(0, noise, t.size)
     for peak, amplitude in flares:
         after = t >= peak
         decay = np.exp(-(t[after] - peak) / DECAY_DAYS)
@@ -56,7 +58,7 @@ def write_spoc_file(
     flags = np.zeros(t.size, dtype=np.int32)
     for index, bits in (quality or {}).items():
         flags[index] = bits
-    error = np.full(t.size, NOISE, dtype=np.float32)
+    error = np.full(t.size, noise, dtype=np.float32)
     columns = [
         fits.Column("TIME", "D", unit="BJD - 2457000, days", array=t),
         fits.Column("TIMECORR", "E", unit="d", array=np.zeros(t.size)),

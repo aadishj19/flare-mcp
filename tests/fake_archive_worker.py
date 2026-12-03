@@ -5,6 +5,13 @@ Run as ``python fake_archive_worker.py <seconds> <task> <job folder>``: the sear
 sector 7 has twelve flares at 120 s; sector 8 has seventy-five flares and many short spikes at
 20 s; sector 9 has no flares; sector 10 has one flare with a 60 s oscillation; sector 11 has three
 flares over 14 days at 120 s. Every detection run is counted in detections.txt in FLARE_MCP_HOME.
+
+The stars of the rank_flare_rates tests (rank_fixtures.STARS, TIC 101 to 109) get their own
+light curves and products. With FAKE_WORKER_RANK set, the roster search and the name resolver
+(observations.search_mast and resolve_tic) are faked too, and every fake call and build is noted in
+rank_calls.txt in FLARE_MCP_HOME. FAKE_WORKER_DOWNLOAD_FAILS_ONCE="tic:sector,..." makes the first
+download of those pairs fail. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
+raise MemoryError, a failure of the machine that stops the job.
 """
 
 import os
@@ -14,10 +21,11 @@ from pathlib import Path
 
 from astropy.table import Table
 
+import rank_fixtures
 import synthetic
 from flare_mcp import worker
 from flare_mcp.detectors import altaipony
-from flare_mcp.tasks import flares
+from flare_mcp.tasks import completeness, flares, observations
 
 DELAY_S = 0.0  # set from the arguments below, when run as the worker
 DAYS = {120: 4.0, 20: 1.5}
@@ -32,6 +40,8 @@ NAMES = ["author", "exptime", "sequence_number", "target_name", "productFilename
 
 def search(tic_id, sector):
     time.sleep(DELAY_S)
+    if tic_id in rank_fixtures.STARS:
+        return rank_fixtures.product_search(tic_id, sector)
     if sector == 99:
         return Table(names=NAMES)
     rows = [
@@ -51,6 +61,8 @@ def download(rows, folder):
     name = str(rows[0]["productFilename"])
     cadence = 20 if "_fast" in name else 120
     tic, sector = int(rows[0]["target_name"]), int(rows[0]["sequence_number"])
+    if tic in rank_fixtures.STARS:
+        return rank_fixtures.download(rows, folder)
     spec = {"days": DAYS[cadence], "flares": PEAKS[cadence]}
     if sector == 7 and cadence == 120:
         spec["flares"] = MANY
@@ -86,6 +98,17 @@ if FIT_STARTED:
     afino.fit = marked_fit
 
 
+# Also outside the guard, for the same reason: the injection passes of estimate_completeness run in
+# pool processes that import this module again, under the name __mp_main__. Only those processes
+# fail, not the worker.
+if os.environ.get("FAKE_WORKER_POOL_FAULT") and __name__ == "__mp_main__":
+
+    def out_of_memory(*args, **kwargs):
+        raise MemoryError
+
+    altaipony.inject = out_of_memory
+
+
 # Guarded: test_qpp's fit processes come from a fork server, which imports the main module of the
 # worker again (as every multiprocessing start method but fork does). Only the worker itself
 # reads the arguments and fakes the archive.
@@ -94,4 +117,8 @@ if __name__ == "__main__":
     flares._search = search
     flares._download = download
     altaipony.detect = counted_detect
+    if os.environ.get("FAKE_WORKER_RANK"):
+        observations.resolve_tic = rank_fixtures.resolve_tic
+        observations.search_mast = rank_fixtures.search_mast
+        flares._build, completeness._build = rank_fixtures.counting_builds(flares, completeness)
     sys.exit(worker.main())

@@ -4,6 +4,7 @@
     mast/tess/<product file>     downloaded light curves, each appearing only when complete
     runs/<run id>/               one finished detection, built elsewhere and renamed into place
     jobs/<job id>/               params.json, status.json, result.json and log.txt of one job
+    rank/<ranking id>.json       what a rank_flare_rates request has done so far, kept across jobs
 
 Every function that turns an id or a file name into a path checks it first, so nothing taken
 from a request can point outside these folders. The locks are fcntl.flock locks on files, so
@@ -86,6 +87,13 @@ def job_dir(home: Path, job_id: str) -> Path:
 
 def run_dir(home: Path, run_id: str) -> Path:
     return home / "runs" / validate_run_id(run_id)
+
+
+def rank_checkpoint(home: Path, rank_run_id: str) -> Path:
+    """The checkpoint of a rank_flare_rates request. It lives outside the job folder, which is
+    removed when a failed job is started again, and is counted by disk_use_bytes like every file
+    under ``home``."""
+    return home / "rank" / f"{validate_run_id(rank_run_id)}.json"
 
 
 def data_file(home: Path, product: str) -> Path:

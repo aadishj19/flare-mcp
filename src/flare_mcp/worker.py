@@ -44,10 +44,17 @@ def _estimate_completeness(params: dict, folder: Path) -> dict:
     return completeness.run(params, folder)
 
 
+def _rank_flare_rates(params: dict, folder: Path) -> dict:
+    from flare_mcp.tasks import rank
+
+    return rank.run(params, folder)
+
+
 TASKS: dict[str, Callable[[dict, Path], dict]] = {
     "detect_flares": _detect_flares,
     "test_qpp": _test_qpp,
     "estimate_completeness": _estimate_completeness,
+    "rank_flare_rates": _rank_flare_rates,
 }
 
 
