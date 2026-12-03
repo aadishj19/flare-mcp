@@ -217,9 +217,10 @@ async def _get_job_texts(job_ids):
 @pytest.mark.anyio
 async def test_get_job_says_how_far_a_ranking_got_while_running_failed_or_timed_out(isolated_home, monkeypatch):
     rf.settings(monkeypatch)
-    failed = {"state": "failed", "finished_at": 1.0,
+    ran = {"started_at": 1.0, "started_mono": 1.0}  # what the worker records when it starts
+    failed = {"state": "failed", "finished_at": 1.0, **ran,
               "error": {"code": "rank_archive", "stage": "download", "class": "ConnectionError"}}
-    timed_out = {"state": "timed_out", "finished_at": 1.0, "time_limit_s": 3600, "by": "worker"}
+    timed_out = {"state": "timed_out", "finished_at": 1.0, "time_limit_s": 3600, "by": "worker", **ran}
     two = rank.prepare(["TIC 101", "TIC 102"], 120, rf.MIN_ED, [rf.SECTOR])["params"]
     # Recorded time limit 150 s: one star-sector (105 s) fits, the two do not.
     _job_folder(isolated_home, "a" * 16, two, _running_status(), time_limit_s=150)
@@ -261,6 +262,26 @@ async def test_get_job_says_where_a_dead_ranking_stopped(isolated_home, monkeypa
 
 
 @pytest.mark.anyio
+async def test_a_job_whose_worker_has_not_run_shows_no_progress_of_an_earlier_job(isolated_home, monkeypatch):
+    """The checkpoint keeps the position of the request's last job, and a job's worker resets it
+    when it starts (rank.run). A new job that is still starting, or that stopped before its worker
+    ran, must not show the earlier job's position as its own."""
+    rf.settings(monkeypatch)
+    two = rank.prepare(["TIC 101", "TIC 102"], 120, rf.MIN_ED, [rf.SECTOR])["params"]
+    starting = {"state": "starting", "submitted_at": 1.0, "submitted_mono": time.monotonic(), "time_limit_s": 3600}
+    never_ran = {"state": "failed", "finished_at": 1.0,
+                 "error": {"code": "worker_start", "stage": "start", "class": "OSError"}}
+    _job_folder(isolated_home, "a" * 16, two, starting)
+    _job_folder(isolated_home, "b" * 16, two, never_ran)
+    _checkpoint(isolated_home, two, {"done": 1, "total": 2, "tic_id": 102, "sector": 11})
+    texts = await _get_job_texts(("a" * 16, "b" * 16))
+    assert texts["a" * 16].startswith(f"Job {'a' * 16} is starting. ")
+    for text in texts.values():
+        assert "star-sectors done" not in text and "stopped at" not in text, text
+    assert "Calling rank_flare_rates again with the same arguments starts it again" in texts["b" * 16]
+
+
+@pytest.mark.anyio
 async def test_a_stopped_ranking_that_cannot_help_by_running_again_does_not_offer_it(isolated_home):
     params = rank.prepare(["TIC 108"], 120, rf.MIN_ED, None)["params"]
     for job_id, code in (("a" * 16, "too_many_pairs"), ("b" * 16, "no_light_curves")):
@@ -270,6 +291,8 @@ async def test_a_stopped_ranking_that_cannot_help_by_running_again_does_not_offe
         for job_id, code in (("a" * 16, "too_many_pairs"), ("b" * 16, "no_light_curves")):
             text = (await client.call_tool("get_job", {"job_id": job_id})).content[0].text
             assert executor.ERROR_TEMPLATES[code] in text and "Calling rank_flare_rates again" not in text, text
+            if code == "no_light_curves":  # also when every row MAST returned had to be left out
+                assert "MAST returned no usable TESS light curves for one of the stars." in text
 
 
 def test_the_run_time_compares_one_star_sector_and_the_total_with_the_time_limit(monkeypatch):
@@ -322,12 +345,13 @@ def _sector_record(status, flares_above, cadences, matched=None):
 
 
 def _constructed(ranked, not_ranked, sectors, figures=True, min_ed=12.345678901234567, versions=None,
-                 name_length=40, merged=True):
+                 name_length=40, merged=True, failed_rounds=True):
     """A ranking shaped as rank.run writes it, that rank.valid_result accepts: ``ranked`` stars with
     passing sectors, then ``not_ranked`` stars under 50% recovery in every sector, all with names of
     ``name_length`` characters and 11-digit TIC ids, each measured in every one of ``sectors``. Its
     warnings are those rank.run writes: names matched by position, flares without ed_rec, archive
-    rows left out, with ``merged`` targets merged into every star, and without ``figures`` the plot."""
+    rows left out, failed injection rounds, with ``merged`` targets merged into every star, and
+    without ``figures`` the plot."""
     cadence, rounds = 120, 48
     count = ranked + not_ranked
     targets = [_name(i, name_length) for i in range(count)]
@@ -341,7 +365,7 @@ def _constructed(ranked, not_ranked, sectors, figures=True, min_ed=12.3456789012
         version = versions[:100]
     rid = provenance.rank_run_id(**{k: v for k, v in params.items() if k != "rank_run_id"},
                                  libraries=libraries, project_version=version)
-    stars = []
+    stars, pair_runs = [], []
     for i, (target, tic) in enumerate(zip(targets, tics)):
         records = {}
         for j, sector in enumerate(sectors):
@@ -350,13 +374,11 @@ def _constructed(ranked, not_ranked, sectors, figures=True, min_ed=12.3456789012
             else:
                 status = procedure.UNDER
             records[sector] = _sector_record(status, (3 * i + j) % 7, 7100 + 13 * i + j)
+            pair_runs.append({"tic_id": tic, "sector": sector, "status": status, "detection_run_id": f"{i:08x}{j:08x}",
+                              "completeness_run_id": f"{j:08x}{i:08x}", "data_checksum": "sha256:" + "f" * 64,
+                              "flares_sha256": "e" * 64, "injections_sha256": "d" * 64})
         stars.append({**procedure.star_numbers(records, cadence), "tic_id": tic, "target": target})
     rows = [{c: star[c] for c in rank.RANKING_COLUMNS} for star in procedure.order(stars)]
-    pair_runs = [
-        {"tic_id": tic, "sector": sector, "detection_run_id": f"{i:08x}{j:08x}",
-         "completeness_run_id": f"{j:08x}{i:08x}", "data_checksum": "sha256:" + "f" * 64, "flares_sha256": "e" * 64, "injections_sha256": "d" * 64}
-        for i, tic in enumerate(tics) for j, sector in enumerate(sectors)
-    ]
     ranked_rows = [row for row in rows if row["comparable"]]
     passing = sum(row["sectors_used"] for row in rows)
     pairs = {"total": len(pair_runs), "measured": len(pair_runs), "cannot": 0, "passing": passing}
@@ -364,14 +386,15 @@ def _constructed(ranked, not_ranked, sectors, figures=True, min_ed=12.3456789012
                             for t, tic in zip(targets, tics)]}
     first = {tic: {"skipped_rows": 3} for tic in tics}
     merged = [(f"Twin {t[5:]}", t, tic) for t, tic in zip(targets, tics)] if merged else []
-    outcomes = [{"record": {"flares_without_ed": 2}}] * len(pair_runs)
+    outcomes = [{"record": {"flares_without_ed": 2}, "failed_rounds": int(failed_rounds)}] * len(pair_runs)
     warnings = rank._warnings(checkpoint, merged, first, outcomes)
     if not figures:
         warnings.append("These plots could not be drawn, so they are missing from the files: the ranking plot.")
     names = [*rank.FILE_NAMES.values(), *(rank.FIGURE_FILES if figures else ())]
     result = {
         "summary": (
-            f"rank_flare_rates on {count} stars at {cadence} s with min_ed {min_ed:g} s: {len(ranked_rows)} ranked "
+            f"rank_flare_rates on {count} stars at {cadence} s with min_ed {procedure.floor_text(min_ed)} s: "
+            f"{len(ranked_rows)} ranked "
             f"and {count - len(ranked_rows)} not ranked. {pairs['total']} star-sectors, {pairs['measured']} measured, "
             f"{passing} passed the 50% recovery test. Ranking id {rid}."
         ),
@@ -428,12 +451,14 @@ def test_twenty_stars_with_long_names_and_hundreds_of_sectors_give_a_small_reply
     """Every warning a ranking writes, at its cap, 40-character names, 300 sectors and library versions
     of 200 characters: fewer rows are shown, so that both the text and the data stay small."""
     result = _constructed(20, 0, HUNDREDS, figures=False, versions="9" * 200)
-    assert len(result["warnings"]) == 5 and all(len(w) <= rank.WARNING_MAX for w in result["warnings"])
+    assert len(result["warnings"]) == rank.WARNINGS_MAX == 6
+    assert all(len(w) <= rank.WARNING_MAX for w in result["warnings"])
     assert sum(" more" in w for w in result["warnings"]) == 2  # names and merged targets cut to their cap
     reply, text = _render(result)
     print("twenty stars", _check_sizes(reply, text))
     shown, _ = _first_rows_in_order(reply, result)
-    assert 10 <= len(shown) < 20  # 20 do not fit with all of this (see the next test)
+    # 20 do not fit with all of this (see the next test); 9 do, with all six kinds of warning.
+    assert 9 <= len(shown) < 20
     hidden = 20 - len(shown)
     assert (f"Not shown here: {hidden} ranked and 0 not ranked; runs/{result['provenance']['run_id']}/ranking.csv "
             "has every star.") in text
@@ -455,17 +480,23 @@ def test_twenty_stars_with_long_names_and_hundreds_of_sectors_give_a_small_reply
 def test_twenty_stars_show_in_full_when_no_target_was_merged():
     """With the default 20 targets no target can be merged into another while 20 stars are listed. Then
     20 names of up to 25 characters, all matched by position, show in full, and 40-character ones
-    nearly so."""
-    result = _constructed(20, 0, [11, 12, 13], figures=False, name_length=25, merged=False)
+    nearly so. When injection rounds failed as well, that warning leaves room for 20 names of up to
+    18 characters."""
+    result = _constructed(20, 0, [11, 12, 13], figures=False, name_length=25, merged=False, failed_rounds=False)
     reply, text = _render(result)
     print("twenty stars, 25 characters", _check_sizes(reply, text))
     shown, _ = _first_rows_in_order(reply, result)
     assert len(shown) == 20 and "Not shown here" not in text
     assert f"1. {shown[0]['target']} (TIC {shown[0]['tic_id']}): " in text
-    result = _constructed(20, 0, [11, 12, 13], figures=False, name_length=40, merged=False)
+    result = _constructed(20, 0, [11, 12, 13], figures=False, name_length=40, merged=False, failed_rounds=False)
     reply, text = _render(result)
     _check_sizes(reply, text)
     assert len(_first_rows_in_order(reply, result)[0]) >= 15
+    for length, least in ((18, 20), (25, 18)):
+        result = _constructed(20, 0, [11, 12, 13], figures=False, name_length=length, merged=False)
+        reply, text = _render(result)
+        _check_sizes(reply, text)
+        assert len(_first_rows_in_order(reply, result)[0]) >= least, length
 
 
 def test_raised_limits_show_the_ranked_stars_first_and_count_the_rest():
@@ -565,6 +596,15 @@ def test_impossible_numbers_are_refused():
     other = json.loads(json.dumps(result))
     other["ranked"][0].update(band_matched=row["band_injected"] + 1)
     assert not rank.valid_result(other, rid)
+    for ratio, accepted in ((rank.ED_RATIO_MAX, True), (rank.ED_RATIO_MAX * 1.01, False), (float("inf"), False)):
+        other = json.loads(json.dumps(result))
+        other["ranked"][0].update(ed_ratio_median=ratio)
+        assert rank.valid_result(other, rid) is accepted, ratio
+    # With the sectors named, every pair is one of them.
+    assert [p["sector"] for p in result["pair_runs"]] == [11, 12] and result["provenance"]["sectors"] == [11, 12]
+    other = json.loads(json.dumps(result))
+    other["pair_runs"][1].update(sector=13)
+    assert not rank.valid_result(other, rid)
 
 
 @pytest.mark.anyio
@@ -591,8 +631,9 @@ async def test_the_tool_description_says_what_stops_a_ranking_and_what_makes_it_
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
     text = " ".join(tools["rank_flare_rates"].description.split())
-    assert "A star for which MAST returns no TESS light curve at all is different: the job stops (no_light_curves)" in (
-        text)
+    assert ("A star for which MAST returns no usable TESS light curve at all (none, or only rows left out because "
+            "their sector, cadence or year was missing or not usable) is different: the job stops (no_light_curves)"
+            ) in text
     assert 'listed for it as "no SPOC light curve at this cadence"' in text
     assert "the measured ED is usually lower than the injected ED" in text and "falls below" not in text
     assert ("(sectors left out, a name not resolved, a named sector without a light curve, a star-sector that could "

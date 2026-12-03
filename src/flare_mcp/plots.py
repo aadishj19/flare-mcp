@@ -20,6 +20,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
+from flare_mcp.rank_procedure import floor_text  # noqa: E402
+
 MM_PER_INCH = 25.4
 # Okabe & Ito (2008)
 BLACK, ORANGE, SKY_BLUE, GREEN, BLUE, VERMILLION = "#000000", "#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00"
@@ -244,7 +246,7 @@ def ranking(
         else:
             ax.set_yticks([])
             ax.text(0.5, 0.5, "No star passed the test", transform=ax.transAxes, ha="center", va="center")
-        label = f"Flares with measured ED >= {min_ed:g} s per day"
+        label = f"Flares with measured ED >= {floor_text(min_ed)} s per day"
         if not_ranked:
             import textwrap
 

@@ -331,7 +331,8 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
     # The worker count and time limit the job was started with, which another server may have set
     # differently.
     run_time, check = _run_time(task, params, executor.launch_workers(home, job_id), _launch_time_limit(home, job_id))
-    progress = _TASKS[task].progress(home, params, False)
+    # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
+    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False)
     summary = (
         f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
         f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
@@ -362,8 +363,9 @@ def _stopped(
     job_id: str, view: executor.JobView, params: dict | None, task: str = "detect_flares", problem: str | None = None
 ) -> tuple[str, dict]:
     """What a failed, timed-out or dead job reports: the reason from the fixed vocabulary, the
-    stage, the exception class name, how far the job got (for a ranking, from its checkpoint) and
-    where the full log is. Never text from the log. When the job cannot simply run again
+    stage, the exception class name, how far the job got (for a ranking, from its checkpoint, and
+    only when the job's worker started: before that the checkpoint holds an earlier job's progress)
+    and where the full log is. Never text from the log. When the job cannot simply run again
     (``problem``, or its own error, is run_gone or data_changed), it says what to do instead; after
     an error in _NOT_AGAIN it does not offer to start it again."""
     reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
@@ -379,7 +381,9 @@ def _stopped(
         again = f" Calling {task} again with the same arguments starts it again, and it goes on from what is done."
     else:
         again = f" Calling {task} again with the same arguments starts it again."
-    progress = _TASKS[task].progress(load_config().home, params, True)
+    # started_mono is recorded by the worker when it starts, so a job without it never ran.
+    started = view.started_mono is not None
+    progress = _TASKS[task].progress(load_config().home, params, True) if started else ""
     summary = (
         f"Job {job_id} {view.state.replace('_', ' ')}: {reason}{' ' + progress if progress else ''}{again} The full "
         f"log is {log_file} in the flare-mcp data folder."
@@ -1141,7 +1145,8 @@ def _rank_text(reply: dict) -> str:
     lines.extend(f"Warning: {w}" for w in reply["warnings"])
     prov = reply["provenance"]
     lines.append(
-        f"{prov['cadence_s']} s cadence, min_ed {reply['min_ed_s']:g} s, sectors: {prov['sectors']}, "
+        f"{prov['cadence_s']} s cadence, min_ed {rank_procedure.floor_text(reply['min_ed_s'])} s, sectors: "
+        f"{prov['sectors']}, "
         f"{prov['rounds']} injection round{'' if prov['rounds'] == 1 else 's'} per star-sector. Oldest archive search "
         f"{prov['searched_at_oldest']}. Detection: {', '.join(prov['calls'])}."
     )
@@ -1259,7 +1264,8 @@ async def rank_flare_rates(
     duration in seconds from 0.001 to 1000000. sectors: optional, a list of TESS sectors. Left out, every
     sector in which MAST lists a SPOC light curve of the star at this cadence is used; a named
     sector that a star does not have is listed for it as "no SPOC light curve at this cadence".
-    A star for which MAST returns no TESS light curve at all is different: the job stops
+    A star for which MAST returns no usable TESS light curve at all (none, or only rows left out
+    because their sector, cadence or year was missing or not usable) is different: the job stops
     (no_light_curves), since the TIC id may be wrong or the archive may have answered
     incompletely; take that star out or try again later. One ranking runs at most 60 star-sectors (unless configured otherwise): with named sectors,
     more stars times sectors are refused at once; without, the job stops when the archive lists

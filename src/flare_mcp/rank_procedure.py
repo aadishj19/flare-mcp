@@ -192,6 +192,14 @@ CAVEAT = (
 )
 
 
+def floor_text(min_ed: float) -> str:
+    """min_ed as the summary, the reply and the plot print it: the shortest text that reads back
+    as the same float (repr), with no ".0" on a whole number. Rounded, a floor of 8.000001 would
+    read as 8 while a flare of exactly 8 s is not counted."""
+    text = repr(float(min_ed))
+    return text.removesuffix(".0")
+
+
 def _check_cadence(cadence: object) -> int:
     if type(cadence) not in (int, float) or cadence not in CADENCES:
         raise ValueError(f"cadence must be 20 or 120 s, got {cadence!r}")

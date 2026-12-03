@@ -124,8 +124,8 @@ ERROR_TEMPLATES = {
         "fewer stars, or name the sectors."
     ),
     "no_light_curves": (
-        "MAST returned no TESS light curves for one of the stars. The TIC id may be wrong, or the archive answered "
-        "incompletely. Take that star out, or try again later."
+        "MAST returned no usable TESS light curves for one of the stars. The TIC id may be wrong, or the archive "
+        "answered incompletely. Take that star out, or try again later."
     ),
     "rank_archive": (
         "The archive did not answer, or a search or download failed. What is done is kept: call again later to "
