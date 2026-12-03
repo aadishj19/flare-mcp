@@ -70,7 +70,8 @@ FILE_NAMES = {
     "result": "result.json",
 }
 RESULT_KEYS = {
-    "summary", "flare_columns", "top_flares", "files", "provenance", "warnings", "notes", "derived_by_flare_mcp"
+    "summary", "flares_total", "flare_columns", "top_flares", "files", "provenance", "warnings", "notes",
+    "derived_by_flare_mcp",
 }
 LIST_AT_MOST = 10  # flare numbers or figure names listed in one warning
 _PARAM_KEYS = {"mission", "tic_id", "sector", "cadence", "parameters", "target_name", "run_id"}
@@ -92,6 +93,13 @@ def prepare(
     thresholds = [validate_threshold(value, name) for value, name in ((n1, "n1"), (n2, "n2"), (n3, "n3"))]
     parameters = altaipony.effective_parameters(cadence, *thresholds)
     tic_id = parsed if isinstance(parsed, int) else observations.resolve_tic(parsed)
+    return build_params(tic_id, sector, cadence, parameters, None if isinstance(parsed, int) else parsed)
+
+
+def build_params(tic_id: int, sector: int, cadence: int, parameters: dict, target_name: str | None = None) -> dict:
+    """The params and job id of a request whose values are already checked and whose star is
+    resolved, as prepare() builds them. rank_flare_rates uses it too, so its detections get the
+    same run ids as a detect_flares call."""
     libraries = library_versions()
     rid = run_id(
         mission=MISSION, tic_id=tic_id, sector=sector, cadence=cadence, parameters=parameters, libraries=libraries
@@ -102,7 +110,7 @@ def prepare(
         "sector": sector,
         "cadence": cadence,
         "parameters": parameters,
-        "target_name": None if isinstance(parsed, int) else parsed,
+        "target_name": target_name,
         "run_id": rid,
     }
     return {"params": params, "job_id": job_id(TASK, params, libraries=libraries)}
@@ -367,7 +375,9 @@ def _valid_provenance(prov: object, rid: str) -> bool:
 
 def valid_result(result: object, rid: str) -> bool:
     """True if ``result`` has exactly the shape run() writes, for run ``rid``. Anything else read
-    back from disk is treated as missing, never served."""
+    back from disk is treated as missing, never served. flares_total is the number of rows of
+    flares.csv, and top_flares holds the largest of them, up to MAX_TOP_FLARES: a result stored
+    before flares_total existed has another shape, so it is not served and is computed again."""
     try:
         validate_run_id(rid)
         if not isinstance(result, dict) or set(result) != RESULT_KEYS:
@@ -387,9 +397,10 @@ def valid_result(result: object, rid: str) -> bool:
         )
         ok = (
             _text(result["summary"])
+            and _int(result["flares_total"])
             and columns_ok
             and isinstance(result["top_flares"], list)
-            and len(result["top_flares"]) <= MAX_TOP_FLARES
+            and len(result["top_flares"]) == min(result["flares_total"], MAX_TOP_FLARES)
             and all(_valid_row(row) and set(row) == {"flare", *columns, "derived_by_flare_mcp"}
                     for row in result["top_flares"])
             and files_ok
@@ -739,6 +750,7 @@ def _build(home: Path, build: Path, params: dict, product: str, path: Path, flc:
     names += [FILE_NAMES["provenance"], FILE_NAMES["result"]]
     result = {
         "summary": summary,
+        "flares_total": len(flare_rows),
         "flare_columns": columns,
         "top_flares": top,
         "files": [f"runs/{rid}/{name}" for name in names],

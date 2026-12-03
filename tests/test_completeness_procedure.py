@@ -158,10 +158,23 @@ def test_a_peak_near_a_detected_flare_is_rejected_with_both_padded_ends_included
     tstart, tstop = float(c[500]), float(c[520])
     avoid = [(tstart, tstop)]
     assert _reason((tstart + tstop) / 2, t, periods, avoid) == "near a detected flare"
-    assert _reason(tstart - 0.05, t, periods, avoid) == "near a detected flare"
-    assert _reason(tstop + 0.05, t, periods, avoid) == "near a detected flare"
-    assert _reason(tstop + 0.051, t, periods, avoid) is None
-    assert _reason(tstart - 0.051, t, periods, avoid) is None
+    assert _reason(tstart - 0.01, t, periods, avoid) == "near a detected flare"
+    assert _reason(tstop + 0.01, t, periods, avoid) == "near a detected flare"
+    assert _reason(tstop + 0.011, t, periods, avoid) is None
+    assert _reason(tstart - 0.011, t, periods, avoid) is None
+
+
+def test_the_padding_around_a_detected_flare_is_0_01_d():
+    # The padding was 0.05 d; on real light curves 0.01 d recovered as many flares and excluded far
+    # fewer injections. A peak 0.02 d from a detected flare is now placed, one 0.005 d away is not.
+    t, periods, c = _placement_grid()
+    tstart, tstop = float(c[500]), float(c[520])
+    avoid = [(tstart, tstop)]
+    assert p.REAL_FLARE_PAD_D == 0.01
+    for peak in (tstart - 0.02, tstop + 0.02):
+        assert _reason(peak, t, periods, avoid) is None
+    for peak in (tstart - 0.005, tstop + 0.005):
+        assert _reason(peak, t, periods, avoid) == "near a detected flare"
 
 
 def test_a_peak_less_than_a_day_from_another_peak_of_the_round_is_rejected():
@@ -253,8 +266,8 @@ def test_a_late_start_is_a_detection_starting_after_the_peak_within_one_cadence(
 
 def test_overlapping_padded_intervals_are_counted_once():
     t = np.arange(1000) * 0.001 + 0.0005
-    # Padded by 0.05 d: [0.05, 0.25] and [0.10, 0.35], whose union [0.05, 0.35] holds 300 cadences.
-    assert p.excluded_share(t, [(0.1, 0.2), (0.15, 0.3)]) == pytest.approx(0.3)
+    # Padded by 0.01 d: [0.09, 0.21] and [0.14, 0.31], whose union [0.09, 0.31] holds 220 cadences.
+    assert p.excluded_share(t, [(0.1, 0.2), (0.15, 0.3)]) == pytest.approx(0.22)
     assert p.excluded_share(t, []) == 0.0
     assert p.excluded_share(np.array([]), [(0.1, 0.2)]) == 0.0
     assert type(p.excluded_share(t, [(0.1, 0.2)])) is float
@@ -389,7 +402,7 @@ def test_the_procedure_goes_into_an_id_and_through_json_unchanged():
     assert p.procedure(120.0) == p.procedure(120)
     assert p.procedure(120) == {
         "revision": 1, "model": "mendoza2022", "base_seed": 20261130, "flares_per_round": 10,
-        "ampl_over_scatter": [1.0, 30.0], "fwhm_min": [2.0, 60.0], "real_flare_pad_d": 0.05,
+        "ampl_over_scatter": [1.0, 30.0], "fwhm_min": [2.0, 60.0], "real_flare_pad_d": 0.01,
         "injected_separation_d": 1.0, "max_tries": 1000, "ampl_edges": [1.0, 2.3, 5.0, 10.0, 30.0],
         "fwhm_edges_min": [2.0, 7.0, 20.0, 60.0], "interval": "wilson", "confidence_level": 0.68269,
         "pass_threads": 1, "flux_dtype": "sum in float64, stored in the dtype lightkurve read",
@@ -423,8 +436,8 @@ def test_the_numbers_in_the_text_come_from_the_constants():
     assert "between ln 1 and ln 30" in d20["draws"]
     assert f"up to {p.MAX_TRIES} peak times" in d20["placement"]
     assert "one nominal cadence (20 s)" in d20["placement"] and "one nominal cadence (120 s)" in d120["placement"]
-    assert "tstart - 0.05 to tstop + 0.05" in d20["placement"] and "less than 1 d from a peak" in d20["placement"]
-    assert "excluded_cadence_share is the number of cleaned cadences whose time stamp lies within 0.05 d" in (
+    assert "tstart - 0.01 to tstop + 0.01" in d20["placement"] and "less than 1 d from a peak" in d20["placement"]
+    assert "excluded_cadence_share is the number of cleaned cadences whose time stamp lies within 0.01 d" in (
         d20["placement"])
     assert "FWHM edges 1/3, 2, 7, 20, 60 min" in d20["table"] and "FWHM edges 2, 7, 20, 60 min" in d120["table"]
     assert "edges 1, 2.3, 5, 10, 30" in d20["table"]
@@ -432,10 +445,10 @@ def test_the_numbers_in_the_text_come_from_the_constants():
     assert "peak < tstart <= peak + 20 s" in d20["late_start"]
     assert "one thread of the linear-algebra library" in d20["threads"]
     assert "1/3-60 min" in p.short(20)["draws"] and "2-60 min" in p.short(120)["draws"]
-    # The bounds as the rules apply them (the placement tests): a peak exactly 0.05 d from a detected
+    # The bounds as the rules apply them (the placement tests): a peak exactly 0.01 d from a detected
     # flare is rejected, one exactly 1 d from another peak of the same round accepted.
     for cadence in (20, 120):
-        assert "over 0.05 d from detected flares, 1 d apart in a round" in p.short(cadence)["placement"]
+        assert "over 0.01 d from detected flares, 1 d apart in a round" in p.short(cadence)["placement"]
 
 
 def test_the_caveat_covers_its_five_points_and_stays_short():

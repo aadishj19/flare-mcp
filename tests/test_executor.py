@@ -177,6 +177,30 @@ def test_a_disk_error_is_told_apart_from_other_errors(local, isolated_home):
     assert "could not read or write a file (OSError)" in executor.describe(view.error, None, JOB_A)
 
 
+def test_the_ranking_errors_read_without_fields_and_its_stages_exist():
+    # A ranking's parameters have no tic_id, sector or cadence of one star, so its texts use no field.
+    params = {"targets": ["TIC 5"], "cadence": 120, "min_ed": 8.0, "sectors": None}
+    texts = {
+        "too_many_pairs": "The stars have more sectors at this cadence than one ranking may run "
+                          "(FLARE_MCP_MAX_RANK_PAIRS) or than its stored result can hold. Pass fewer stars or "
+                          "fewer sectors.",
+        "no_light_curves": "MAST returned no usable TESS light curves for one of the stars. The TIC id may be "
+                           "wrong, or the archive answered incompletely. Take that star out, or try again later.",
+        "rank_archive": "The archive did not answer, or a search or download failed. What is done is kept: call "
+                        "again later to continue.",
+        "rank_changed": "The files of one star-sector changed while the ranking ran. Call again.",
+        "disk_full": "The flare-mcp data folder is at its size limit (FLARE_MCP_MAX_DISK_GB). Free space and call "
+                     "again to continue.",
+    }
+    for code, text in texts.items():
+        assert executor.ERROR_TEMPLATES[code] == text
+        error = executor.TaskError(code, "ranking pairs").record()
+        assert executor.describe(error, params, JOB_A, "rank_flare_rates") == text
+    assert {"ranking pairs", "ranking table"} <= set(executor.STAGES)
+    executor.set_stage("ranking table")
+    executor.set_stage("start")
+
+
 def test_a_task_error_is_a_code_rendered_from_the_job_parameters(local, isolated_home):
     executor.submit(local, config(), "refuse", JOB_A, {})
     view = wait(isolated_home, JOB_A)
@@ -745,5 +769,5 @@ def test_worker_refuses_unknown_tasks_and_folders(tmp_path, capsys, isolated_hom
 def test_the_command_is_the_fixed_worker_module():
     command = executor.LocalExecutor().command
     assert command == [sys.executable, "-P", "-m", "flare_mcp.worker"]
-    assert set(worker.TASKS) == {"detect_flares", "test_qpp", "estimate_completeness"}
+    assert set(worker.TASKS) == {"detect_flares", "test_qpp", "estimate_completeness", "rank_flare_rates"}
     assert Path(sys.executable).exists()

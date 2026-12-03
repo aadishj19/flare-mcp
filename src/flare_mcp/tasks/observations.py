@@ -291,6 +291,7 @@ def find_observations(target: str) -> dict:
             "lightkurve_version": cached["lightkurve_version"],
             "searched_at": cached["searched_at"],
             "from_cache": from_cache,
+            "skipped_rows": cached["skipped_rows"],
             "flare_mcp_version": __version__,
         },
         "warnings": warnings,

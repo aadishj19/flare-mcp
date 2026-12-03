@@ -1,6 +1,7 @@
 """MCP tool definitions. No science code lives here."""
 
 import base64
+import json
 import os
 import sys
 import threading
@@ -21,10 +22,15 @@ from pydantic import WithJsonSchema
 _TEXT = Annotated[Any, WithJsonSchema({"type": "string"})]
 _INT = Annotated[Any, WithJsonSchema({"type": "integer"})]
 _OPTIONAL_INT = Annotated[Any, WithJsonSchema({"anyOf": [{"type": "integer"}, {"type": "null"}]})]
+_TEXT_LIST = Annotated[Any, WithJsonSchema({"type": "array", "items": {"type": "string"}})]
+_NUMBER = Annotated[Any, WithJsonSchema({"type": "number"})]
+_OPTIONAL_INT_LIST = Annotated[
+    Any, WithJsonSchema({"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]})
+]
 
-from flare_mcp import __version__, completeness_procedure, derived, executor, qpp_procedure, store
-from flare_mcp.config import Config, ConfigError, load_config
-from flare_mcp.tasks import completeness, flares, observations, qpp
+from flare_mcp import __version__, completeness_procedure, derived, executor, qpp_procedure, rank_procedure, store
+from flare_mcp.config import Config, ConfigError, allowed_range, load_config
+from flare_mcp.tasks import completeness, flares, observations, qpp, rank
 from flare_mcp.validation import InvalidInput, validate_job_id
 
 # Errors whose message is written for the user. Anything else is a bug and is not dressed up.
@@ -259,17 +265,20 @@ def _reply(summary: str, data: dict, warnings: list[str]) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=structured)
 
 
-def _run_time(task: str, params: dict | None, workers: int | None = None) -> tuple[str, str]:
-    """(typical run time in words, when to check) for a job of ``task``. ``workers`` is the
-    worker_processes setting the job was started with; this server's own when not known."""
-    return _TASKS[task].run_time(params, workers)
+def _run_time(
+    task: str, params: dict | None, workers: int | None = None, time_limit: float | None = None
+) -> tuple[str, str]:
+    """(typical run time in words, when to check) for a job of ``task``. ``workers`` and
+    ``time_limit`` are the worker_processes and job_time_limit_s settings the job was started
+    with; this server's own when not known."""
+    return _TASKS[task].run_time(params, workers, time_limit)
 
 
-def _flares_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+def _flares_run_time(params: dict | None, workers: int | None, time_limit: float | None = None) -> tuple[str, str]:
     return TYPICAL_RUN_TIME, "after about a minute"
 
 
-def _qpp_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+def _qpp_run_time(params: dict | None, workers: int | None, time_limit: float | None = None) -> tuple[str, str]:
     seeds = len(params["seeds"]) if params else load_config().qpp_seeds_default
     workers = workers or load_config().worker_processes
     minutes = _minutes(qpp.expected_run_time_s(seeds, workers))
@@ -279,7 +288,9 @@ def _qpp_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
     return text, f"after about {minutes}"
 
 
-def _completeness_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+def _completeness_run_time(
+    params: dict | None, workers: int | None, time_limit: float | None = None
+) -> tuple[str, str]:
     """The estimate at the job's cadence, or the range over both cadences with the default number of
     rounds when the parameters cannot be read."""
     config = load_config()
@@ -300,15 +311,32 @@ def _minutes(seconds: float) -> str:
     return "1 minute" if count == 1 else f"{count} minutes"
 
 
+def _launch_time_limit(home, job_id: str) -> float | None:
+    """The job_time_limit_s setting the job was started with, as recorded in its params.json, or
+    None when it cannot be read or is not a plain number inside the setting's allowed range."""
+    payload = store.read_json(store.job_dir(home, job_id) / "params.json")
+    value = payload.get("time_limit_s") if isinstance(payload, dict) else None
+    low, high = allowed_range("job_time_limit_s")
+    # Compared before any conversion: an integer too large for a float (JSON can hold one) is
+    # compared exactly, and NaN fails both comparisons.
+    if type(value) not in (int, float) or not low <= value <= high:
+        return None
+    return float(value)
+
+
 def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str = "detect_flares",
              params: dict | None = None) -> CallToolResult:
     since = f", started {time.monotonic() - view.started_mono:.0f} s ago" if view.started_mono else ""
-    # The worker count the job was started with, which another server may have set differently.
-    run_time, check = _run_time(task, params, executor.launch_workers(load_config().home, job_id))
+    home = load_config().home
+    # The worker count and time limit the job was started with, which another server may have set
+    # differently.
+    run_time, check = _run_time(task, params, executor.launch_workers(home, job_id), _launch_time_limit(home, job_id))
+    # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
+    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False)
     summary = (
-        f"Job {job_id} is {view.state}{since}. {NO_POLLING} Typical run time: {run_time}. Check once "
-        f"{check} with get_job(job_id='{job_id}'). Calling {task} again with the same arguments finds the "
-        "same job."
+        f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
+        f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
+        "arguments finds the same job."
     )
     return _reply(summary, {"job_id": job_id, "state": view.state}, warnings)
 
@@ -316,7 +344,7 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
 # Error codes after which calling the same tool again cannot help: detect_flares must run first.
 _NEEDS_DETECTION = ("run_gone", "data_changed")
 # Error codes after which calling the same tool again cannot help either, and the error text says why.
-_NOT_AGAIN = ("baseline_differs", "no_scatter")
+_NOT_AGAIN = ("baseline_differs", "no_scatter", "too_many_pairs", "no_light_curves")
 
 
 def _gone(job_id: str, warnings: list[str], task: str = "detect_flares", problem: str | None = None) -> CallToolResult:
@@ -335,10 +363,11 @@ def _stopped(
     job_id: str, view: executor.JobView, params: dict | None, task: str = "detect_flares", problem: str | None = None
 ) -> tuple[str, dict]:
     """What a failed, timed-out or dead job reports: the reason from the fixed vocabulary, the
-    stage, the exception class name and where the full log is. Never text from the log. When the
-    job cannot simply run again (``problem``, or its own error, is run_gone or data_changed), it
-    says what to do instead; after baseline_differs or no_scatter it does not offer to start it
-    again."""
+    stage, the exception class name, how far the job got (for a ranking, from its checkpoint, and
+    only when the job's worker started: before that the checkpoint holds an earlier job's progress)
+    and where the full log is. Never text from the log. When the job cannot simply run again
+    (``problem``, or its own error, is run_gone or data_changed), it says what to do instead; after
+    an error in _NOT_AGAIN it does not offer to start it again."""
     reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
     log_file = f"jobs/{job_id}/log.txt"
     code = (view.error or {}).get("code")
@@ -348,11 +377,16 @@ def _stopped(
         again = " " + executor.ERROR_TEMPLATES[problem].format(tool=task)
     elif code in _NOT_AGAIN:
         again = ""
+    elif task == rank.TASK:
+        again = f" Calling {task} again with the same arguments starts it again, and it goes on from what is done."
     else:
         again = f" Calling {task} again with the same arguments starts it again."
+    # started_mono is recorded by the worker when it starts, so a job without it never ran.
+    started = view.started_mono is not None
+    progress = _TASKS[task].progress(load_config().home, params, True) if started else ""
     summary = (
-        f"Job {job_id} {view.state.replace('_', ' ')}: {reason}{again} The full log is {log_file} in the "
-        "flare-mcp data folder."
+        f"Job {job_id} {view.state.replace('_', ' ')}: {reason}{' ' + progress if progress else ''}{again} The full "
+        f"log is {log_file} in the flare-mcp data folder."
     )
     data = {
         "job_id": job_id,
@@ -906,7 +940,7 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     the median flux); the draws (seed 20261130 plus the round number; amplitude log-uniform from 1
     to 30 times the scatter; FWHM log-uniform from 2 to 60 min at 120 s and from 20 s to 60 min at
     20 s); the placement (peaks inside a continuous period of the detection and within one cadence
-    of a time stamp, outside 0.05 d around every detected flare, at least 1 d apart within a round,
+    of a time stamp, outside 0.01 d around every detected flare, at least 1 d apart within a round,
     up to 1000 draws per flare, after which the flare is reported as unplaced); the bins (FWHM
     edges 2, 7, 20 and 60 min, with 20 s as a further lower edge at 20 s; amplitude/scatter edges
     1, 2.3, 5, 10 and 30); and the count of missed flares with a detection starting within one
@@ -915,7 +949,7 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     linear-algebra library.
 
     Caveats: recovery is measured away from detected flares; the reply gives the share of the
-    cleaned cadences within 0.05 d of a detected flare, where no synthetic peak is placed. A
+    cleaned cadences within 0.01 d of a detected flare, where no synthetic peak is placed. A
     synthetic flare is one template sampled at the time stamps: a flare about one cadence long has
     its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and it can be much less
     beside a hole in the data (max_sampled in injections.csv). The injected equivalent duration is
@@ -965,13 +999,360 @@ async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> 
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], completeness.TASK)[0])
 
 
+# ---- rank_flare_rates ----
+
+# The most star rows a ranking reply shows, ranked stars first; ranking.csv has every star. Fewer
+# are shown when the text or the structured data would otherwise reach _RANK_REPLY_MAX characters
+# (long names together with long warnings), so each stays under the 6000 a reply may have.
+_RANK_ROWS_SHOWN = 20
+_RANK_REPLY_MAX = 5900
+_RANKED_COLUMNS = [
+    "rank", "target", "tic_id", "rate_per_day", "rate_low", "rate_high", "overlaps_next", "flares_above",
+    "observing_days", "sectors_used/total", "band_matched/injected", "ed_ratio_median",
+]
+_NOT_RANKED_COLUMNS = ["target", "tic_id", "flares_above", "observing_days", "reason"]
+# The requested sectors are written as ranges ("1-13, 27"); longer than this, only their count and span.
+_SECTORS_SHOWN_MAX = 80
+
+
+def _sector_ranges(sectors: list[int] | None) -> str:
+    if sectors is None:
+        return "every sector with a SPOC light curve at the cadence"
+    spans: list[list[int]] = []
+    for sector in sectors:  # sorted and distinct, as prepare() stores them
+        if spans and sector == spans[-1][1] + 1:
+            spans[-1][1] = sector
+        else:
+            spans.append([sector, sector])
+    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+    if len(text) <= _SECTORS_SHOWN_MAX:
+        return text
+    return f"{len(sectors)} sectors from {sectors[0]} to {sectors[-1]} (provenance.json lists them)"
+
+
+def _rank_compact(result: dict, job_id: str | None, shown: int = _RANK_ROWS_SHOWN) -> dict:
+    """The ranking reply: at most ``shown`` star rows, ranked stars first, rounded to 4 significant
+    digits, without the per-sector rows, the full declaration and the long provenance, which stay
+    in ranking.csv, ranking_sectors.csv, result.json and provenance.json. Of the detection's calls
+    it lists detrend and find_flares with their arguments; provenance.json has every setting."""
+    prov = result["provenance"]
+    rid = prov["run_id"]
+    libraries = prov["libraries"]
+    folder = f"runs/{rid}/"
+    ranked = result["ranked"][:shown]
+    rest = result["not_comparable"][: shown - len(ranked)]
+    detection = prov["parameters"]
+    calls = [
+        f"FlareLightCurve.detrend({_arguments(detection['detrend'])})",
+        f"FlareLightCurve.find_flares({_arguments(detection['find_flares'])})",
+    ]
+    return {
+        "summary": result["summary"],
+        "min_ed_s": result["min_ed_s"],
+        "ranked": {
+            "columns": _RANKED_COLUMNS,
+            "rows": [
+                [
+                    row["rank"], row["target"], row["tic_id"], _significant(row["rate_per_day"]),
+                    _significant(row["rate_low"]), _significant(row["rate_high"]), row["overlaps_next"],
+                    row["flares_above"], _significant(row["observing_days"]),
+                    f"{row['sectors_used']}/{row['sectors_total']}", f"{row['band_matched']}/{row['band_injected']}",
+                    _significant(row["ed_ratio_median"]),
+                ]
+                for row in ranked
+            ],
+        },
+        "not_comparable": {
+            "columns": _NOT_RANKED_COLUMNS,
+            "rows": [
+                [row["target"], row["tic_id"], row["flares_above"], _significant(row["observing_days"]), row["reason"]]
+                for row in rest
+            ],
+        },
+        "not_shown": {
+            "ranked": len(result["ranked"]) - len(ranked),
+            "not_comparable": len(result["not_comparable"]) - len(rest),
+            "file": folder + rank.FILE_NAMES["ranking"],
+        },
+        "pairs": result["pairs"],
+        "procedure": dict(rank_procedure.SHORT),
+        "caveat": result["caveat"],
+        "warnings": result["warnings"],
+        "files": {"folder": folder, "names": [f.removeprefix(folder) for f in result["files"]]},
+        "provenance": {
+            "run_id": rid,
+            "cadence_s": result["cadence_s"],
+            "sectors": _sector_ranges(prov["sectors"]),
+            "rounds": result["rounds"],
+            "searched_at_oldest": result["searched_at_oldest"],
+            "calls": calls,
+            "altaipony_commit": _shown_version(libraries.get("altaipony", {}).get("commit")),
+            "lightkurve_version": _shown_version(libraries.get("lightkurve", {}).get("version")),
+            "astropy_version": _shown_version(libraries.get("astropy", {}).get("version")),
+            "flare_mcp_version": _shown_version(prov["flare_mcp_version"]),
+        },
+        "job_id": job_id,
+        "state": "done",
+    }
+
+
+def _star_name(row: dict) -> str:
+    """The target as given, with its TIC id when the target is a name that was resolved."""
+    if row["tic_id"] is None or row["target"] == f"TIC {row['tic_id']}":
+        return row["target"]
+    return f"{row['target']} (TIC {row['tic_id']})"
+
+
+def _rank_text(reply: dict) -> str:
+    """The compact reply as short text, one line per star shown."""
+    lines = [reply["summary"]]
+    labels = rank_procedure.LABELS
+    ranked = [dict(zip(reply["ranked"]["columns"], values)) for values in reply["ranked"]["rows"]]
+    rest = [dict(zip(reply["not_comparable"]["columns"], values)) for values in reply["not_comparable"]["rows"]]
+    if ranked:
+        lines.append(
+            "Ranked, highest rate first: rank. target: rate per day [interval] (* when the interval reaches the next "
+            "star's); flares in days; sectors passed/all; test matched/injected; ED ratio. "
+            f"Rate: {labels['rate']}. Test: {labels['test']}. ED ratio: {labels['ed_ratio']}."
+        )
+    for row in ranked:
+        ratio = "-" if row["ed_ratio_median"] is None else f"{row['ed_ratio_median']:g}"
+        lines.append(
+            f"{row['rank']}. {_star_name(row)}: {row['rate_per_day']:g} [{row['rate_low']:g}, {row['rate_high']:g}]"
+            f"{'*' if row['overlaps_next'] else ''}; {row['flares_above']} in {row['observing_days']:g} d; "
+            f"{row['sectors_used/total']}; {row['band_matched/injected']}; {ratio}"
+        )
+    if rest:
+        lines.append("Not ranked: target: flares >= min_ed in days, over the sectors with a detection; reason.")
+    for row in rest:
+        # A star with a detection has both counts (rank.valid_result); one without has neither.
+        count = "" if row["flares_above"] is None else f"{row['flares_above']} in {row['observing_days']:g} d; "
+        lines.append(f"{_star_name(row)}: {count}{row['reason']}")
+    hidden = reply["not_shown"]
+    if hidden["ranked"] or hidden["not_comparable"]:
+        lines.append(
+            f"Not shown here: {hidden['ranked']} ranked and {hidden['not_comparable']} not ranked; "
+            f"{hidden['file']} has every star."
+        )
+    pairs = reply["pairs"]
+    lines.append(
+        f"Star-sectors: {pairs['total']}, {pairs['measured']} measured, {pairs['cannot']} could not be measured, "
+        f"{pairs['passing']} passed."
+    )
+    lines.append("How the ranking was made (each step in full in provenance.json):")
+    lines.extend(f"  {name}: {short}" for name, short in reply["procedure"].items())
+    lines.append(reply["caveat"])
+    lines.extend(f"Warning: {w}" for w in reply["warnings"])
+    prov = reply["provenance"]
+    lines.append(
+        f"{prov['cadence_s']} s cadence, min_ed {rank_procedure.floor_text(reply['min_ed_s'])} s, sectors: "
+        f"{prov['sectors']}, "
+        f"{prov['rounds']} injection round{'' if prov['rounds'] == 1 else 's'} per star-sector. Oldest archive search "
+        f"{prov['searched_at_oldest']}. Detection: {', '.join(prov['calls'])}."
+    )
+    lines.append(
+        f"AltaiPony commit {prov['altaipony_commit']}, lightkurve {prov['lightkurve_version']}, astropy "
+        f"{prov['astropy_version']}, flare-mcp {prov['flare_mcp_version']}."
+    )
+    files = reply["files"]
+    figures = "; the publishable figures are the PDF and PNG files" if any(
+        name.endswith(".pdf") for name in files["names"]) else ""
+    lines.append(
+        f"Files in {files['folder']} of the flare-mcp data folder: {', '.join(files['names'])}. ranking.csv has "
+        f"every star and ranking_sectors.csv every star-sector at full precision{figures}; provenance.json is the "
+        "full record."
+    )
+    return "\n".join(lines)
+
+
+def _rank_reply(result: dict, job_id: str | None) -> tuple[dict, str]:
+    """The compact reply and its text with as many star rows, up to _RANK_ROWS_SHOWN, as keep both
+    under _RANK_REPLY_MAX characters (the structured data measured as JSON)."""
+    for shown in range(_RANK_ROWS_SHOWN, 0, -1):
+        reply = _rank_compact(result, job_id, shown)
+        text = _rank_text(reply)
+        if max(len(text), len(json.dumps(reply))) < _RANK_REPLY_MAX:
+            return reply, text
+    reply = _rank_compact(result, job_id, 0)
+    return reply, _rank_text(reply)
+
+
+async def _finished_rank(config: Config, result: dict, job_id: str | None) -> CallToolResult:
+    shown, text = _rank_reply(result, job_id)
+    content: list = [TextContent(type="text", text=text)]
+    png = await anyio.to_thread.run_sync(_read_preview, config, result)
+    if png is not None:
+        content.append(ImageContent(type="image", data=base64.b64encode(png).decode("ascii"), mime_type="image/png"))
+    return CallToolResult(content=content, structured_content=shown)
+
+
+def _prepare_rank(config: Config, args: tuple) -> tuple[dict, dict | None]:
+    prepared = rank.prepare(*args)
+    return prepared, rank.find_run(config.home, prepared["params"]["rank_run_id"])
+
+
+def _rank_run_time(params: dict | None, workers: int | None, time_limit: float | None = None) -> tuple[str, str]:
+    """The time of one star-sector whose runs are not stored, at the job's cadence (the range over
+    both cadences with the default rounds when the parameters cannot be read), and an upper
+    estimate of the total when the sectors were named. Compared with the job's time limit."""
+    config = load_config()
+    rounds = params["rounds"] if params else config.injection_rounds_default
+    workers = workers or config.worker_processes
+    limit = time_limit or config.job_time_limit_s
+    cadences = [params["cadence"]] if params else sorted(completeness.SECONDS_PER_BATCH)
+    one = [rank.expected_run_time_s(1, workers, cadence, rounds) for cadence in cadences]
+    low, high = _minutes(min(one)), _minutes(max(one))
+    span = low if low == high else f"{low.split()[0]} to {high}"
+    passes = f"{rounds} round{'' if rounds == 1 else 's'}" + ("" if params else " (the default)")
+    text = (
+        f"about {span} for each star-sector whose runs are not stored yet, a rough estimate (the detection, then "
+        f"{passes} of the injection test, {min(workers, rounds)} at a time); one whose runs are stored takes seconds"
+    )
+    check = f"after about {span} for each star-sector"
+    if params is None:
+        return text, check
+    total = None
+    if params["sectors"] is not None:
+        pairs = len(params["targets"]) * len(params["sectors"])
+        total = rank.expected_run_time_s(pairs, workers, params["cadence"], rounds)
+        text += f". For the {pairs} star-sector{'' if pairs == 1 else 's'} asked for, at most about {_minutes(total)}"
+        check = f"after about {_minutes(min(total, limit))}"
+    if one[0] > limit:
+        text += (
+            f". One star-sector alone takes longer than this job's time limit of {limit:g} s, so the limit "
+            "(FLARE_MCP_JOB_TIME_LIMIT_S) is too short for this cadence on this machine"
+        )
+    elif total is not None and total > limit:
+        text += (
+            f". That is more than this job's time limit of {limit:g} s: the job may stop at the limit, and calling "
+            f"{rank.TASK} again with the same arguments continues with what is done"
+        )
+    return text, check
+
+
+def _rank_progress(home, params: dict | None, stopped: bool) -> str:
+    """How far the request's jobs got, from its checkpoint when that is valid for the request:
+    "N of M star-sectors done." once the pairs are known, and for a stopped job where it stopped."""
+    position = rank.checkpoint_position(home, params) if params else None
+    if position is None:
+        return ""
+    parts = []
+    if position["total"] is not None:
+        parts.append(f"{position['done']} of {position['total']} star-sector{'' if position['total'] == 1 else 's'} "
+                     "done.")
+    if stopped and position["tic_id"] is not None:
+        sector = "" if position["sector"] is None else f", sector {position['sector']}"
+        parts.append(f"It stopped at TIC {position['tic_id']}{sector}.")
+    return " ".join(parts)
+
+
+def _no_progress(home, params: dict | None, stopped: bool) -> str:
+    return ""
+
+
+@mcp.tool()
+async def rank_flare_rates(
+    targets: _TEXT_LIST, cadence: _INT, min_ed: _NUMBER, sectors: _OPTIONAL_INT_LIST = None
+) -> CallToolResult:
+    """Rank stars by their rate of flares above an equivalent-duration floor that you choose, from
+    a detection and an injection test of every star and sector.
+
+    targets: a list of 1 to 20 stars (unless configured otherwise), each a TIC id such as
+    'TIC 441420236' or a star name such as 'AU Mic', as for find_observations. The same star
+    written twice is refused; two targets that turn out to be one TIC id are counted once, under
+    the first, with a warning. cadence: 120 or 20 (seconds). min_ed: the floor, an equivalent
+    duration in seconds from 0.001 to 1000000. sectors: optional, a list of TESS sectors. Left out, every
+    sector in which MAST lists a SPOC light curve of the star at this cadence is used; a named
+    sector that a star does not have is listed for it as "no SPOC light curve at this cadence".
+    A star for which MAST returns no usable TESS light curve at all (none, or only rows left out
+    because their sector, cadence or year was missing or not usable) is different: the job stops
+    (no_light_curves), since the TIC id may be wrong or the archive may have answered
+    incompletely; take that star out or try again later. One ranking runs at most 60 star-sectors (unless configured otherwise): with named sectors,
+    more stars times sectors are refused at once; without, the job stops when the archive lists
+    more.
+
+    For every star-sector the job runs the detection of detect_flares with its default thresholds
+    and then the injection test of estimate_completeness with its default number of rounds. Both are
+    stored as ordinary runs with the run ids those tools give, so runs already stored are used as
+    they are, and those tools return the ranking's runs at once.
+
+    Which library does what: lightkurve reads each SPOC file as detect_flares does; AltaiPony
+    detrends, finds the flares and measures their equivalent duration (ed_rec), and its
+    match_flares decides which synthetic flares were recovered; astropy's poisson_conf_interval
+    (frequentist-confidence, sigma=1) gives the interval of each rate. flare-mcp's own steps are
+    declared in every result: the count (flares whose measured ed_rec is finite and at least
+    min_ed, used as measured, with no correction); the observing time (the cadences left after
+    cleaning times the cadence); the 50% test (a sector passes when at least 10 scored injections
+    have an injected ED in [min_ed, 2 x min_ed) and at least half of them are matched, reported as
+    the "matched injections with injected ED in [min_ed, 2 x min_ed)"); the pooling (one rate per
+    star: the counted flares and the cadences of the sectors that pass are added up, and the
+    sectors that do not pass are left out of its rate); the rate ("detections with measured ED >=
+    min_ed per day of observing time in the sectors that passed"); the order (highest rate first,
+    compared exactly, then by TIC id; equal rates share a rank); and the ED ratio, reported only
+    and applied to nothing (the median of the "measured over injected ED of the matched injections
+    whose measured ED is >= min_ed"). A star without a passing sector is not ranked: it is listed
+    apart with the flares and observing time of its sectors that have a detection, and the reason.
+
+    Caveats: the rate is not corrected for missed flares, and the measured ED is usually lower
+    than the injected ED, by a share that differs from star to star, so one min_ed is not the same true
+    flare size on every star. The interval is the counting uncertainty only, so stars whose
+    intervals overlap are not separated, and an equivalent duration is relative to the star's own
+    brightness, not an energy.
+
+    The reply is kept short: a summary, at most 20 stars, fewer when long star names and warnings
+    would make it too long (ranked stars first, each with its rank, rate, interval, whether the
+    interval reaches the next star's, flares, observing days, passing sectors out of all, the
+    test's matched out of injected and the ED ratio, rounded to 4 significant digits; the stars not
+    ranked with their counts and reason), the count of stars not shown, the star-sector counts,
+    one line per step, the caveat, warnings, a compact provenance
+    and the paths of the files, relative to the flare-mcp data folder: ranking.csv (every star),
+    ranking_sectors.csv (every star-sector with its status), the ranking plot and provenance.json.
+
+    Always a background job. A star-sector whose runs are not stored takes the detection (about
+    25 s) and the injection test (about 6 s for each batch of rounds at 120 s and 17 s at 20 s,
+    several rounds at a time), a rough estimate; one whose runs are stored takes seconds. The reply
+    gives the job id, the time per star-sector and, when sectors are named, an upper estimate of
+    the total. The job runs by itself on this machine and keeps running if the client is closed.
+    Do not call get_job in a loop: check once after the expected run time, or let the user come
+    back to it later. Each star-sector is stored as it finishes: if the job reaches its time limit
+    (FLARE_MCP_JOB_TIME_LIMIT_S) or the archive fails, call rank_flare_rates again with the same
+    arguments to continue with what is left. A repeated call returns a stored ranking at once while
+    it is current. A ranking that rests on what the archive answered (sectors left out, a name
+    not resolved, a named sector without a light curve, a star-sector that could not be measured
+    before its detection finished or whose stored files did not match) is made again, from the
+    stored runs, once its oldest archive search is older than the search cache; then each star
+    whose own archive search is that old is searched again, and its star-sectors that could not be
+    measured before a detection finished are tried again.
+    """
+    try:
+        config = load_config()
+        args = (targets, cadence, min_ed, sectors)
+        prepared, existing = await anyio.to_thread.run_sync(_prepare_rank, config, args)
+        if existing is not None:
+            return await _finished_rank(config, existing, None)
+        view = await anyio.to_thread.run_sync(rank.submit, EXECUTOR, config, prepared)
+    except _USER_ERRORS as exc:
+        raise ToolError(str(exc)) from exc
+    job = prepared["job_id"]
+    view, params, result = await anyio.to_thread.run_sync(rank.job_outcome, config.home, job)
+    if result is not None:
+        return await _finished_rank(config, result, job)
+    if view is not None and view.state in executor.LIVE:
+        return _waiting(job, view, [], rank.TASK, prepared["params"])
+    if view is not None and view.state == "done":
+        return _gone(job, [], rank.TASK)
+    raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], rank.TASK)[0])
+
+
 class _Task(NamedTuple):
     """What get_job needs to know about the jobs of one tool: the task module (job_outcome,
-    request_warnings, params_problem), how a finished result is shown and the run-time estimate."""
+    request_warnings, params_problem), how a finished result is shown, the run-time estimate and
+    how far a job got (empty when the task keeps no record of that)."""
 
     module: Any
     finish: Callable[[Config, dict, str | None, list[str]], Awaitable[CallToolResult]]
-    run_time: Callable[[dict | None, int | None], tuple[str, str]]
+    run_time: Callable[[dict | None, int | None, float | None], tuple[str, str]]
+    progress: Callable[[Any, dict | None, bool], str]
 
 
 async def _finished_qpp_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
@@ -988,11 +1369,21 @@ async def _finished_completeness_job(
     return await _finished_completeness(config, result, job_id)
 
 
+async def _finished_rank_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
+    """_finished_rank with the signature of _finished. A ranking's warnings are in its result
+    (rank.request_warnings has none)."""
+    return await _finished_rank(config, result, job_id)
+
+
 _TASKS = {
-    flares.TASK: _Task(flares, _finished, _flares_run_time),
-    qpp.TASK: _Task(qpp, _finished_qpp_job, _qpp_run_time),
-    completeness.TASK: _Task(completeness, _finished_completeness_job, _completeness_run_time),
+    flares.TASK: _Task(flares, _finished, _flares_run_time, _no_progress),
+    qpp.TASK: _Task(qpp, _finished_qpp_job, _qpp_run_time, _no_progress),
+    completeness.TASK: _Task(completeness, _finished_completeness_job, _completeness_run_time, _no_progress),
+    rank.TASK: _Task(rank, _finished_rank_job, _rank_run_time, _rank_progress),
 }
+
+
+_JOB_IDS_COME_FROM = "Job ids come from detect_flares, test_qpp, estimate_completeness and rank_flare_rates."
 
 
 def _job_task(home, job_id: str) -> str | None:
@@ -1004,22 +1395,26 @@ def _job_task(home, job_id: str) -> str | None:
 
 @mcp.tool()
 async def get_job(job_id: _TEXT) -> CallToolResult:
-    """Report the state of a job that detect_flares, test_qpp or estimate_completeness started,
-    with its result when it is done.
+    """Report the state of a job that detect_flares, test_qpp, estimate_completeness or
+    rank_flare_rates started, with its result when it is done.
 
     job_id: the 16-character id the tool returned. The state is one of starting, running, done,
     failed, timed_out (stopped at the job time limit) or dead (the worker process ended without
     recording a result, for example because it was killed). For a done job the tool's full result
-    is returned, read with the same checks as a repeated call of that tool; if it is no longer
+    is returned, read with the same checks as a repeated call of that tool, except that a finished
+    rank_flare_rates job returns its ranking also once its archive searches are older than the
+    search cache (a repeated call then makes the ranking again); if it is no longer
     available, calling the tool again with the same arguments computes it again. For a failed,
     timed-out or dead job the reason, the stage that failed, the exception class name and the name
     of the job's log file are returned; calling the tool again with the same arguments starts the
-    job again, unless the reason says what to do instead.
+    job again, unless the reason says what to do instead. For a rank_flare_rates job the reply also
+    says, once that is known, how many star-sectors are done and, for a stopped job, at which star
+    it stopped; calling rank_flare_rates again goes on from what is done.
 
     A job runs by itself on this machine and keeps running if the client is closed. Do not call
     get_job in a loop: a detect_flares job needs about a minute on first use of a sector, a
-    test_qpp or estimate_completeness job the time its reply gave, so check once after that, or
-    let the user come back to it later.
+    test_qpp, estimate_completeness or rank_flare_rates job the time its reply gave, so check once
+    after that, or let the user come back to it later.
     """
     try:
         config = load_config()
@@ -1029,10 +1424,7 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
     task = await anyio.to_thread.run_sync(_job_task, config.home, job_id)
     if task is None:
         if await anyio.to_thread.run_sync(executor.read_job, config.home, job_id) is None:
-            raise ToolError(
-                f"There is no job with id {job_id}. Job ids come from detect_flares, test_qpp and "
-                "estimate_completeness."
-            )
+            raise ToolError(f"There is no job with id {job_id}. {_JOB_IDS_COME_FROM}")
         raise ToolError(
             f"The parameters of job {job_id} cannot be read, so it is not known which tool started it. Call that "
             "tool again with the same arguments."
@@ -1040,9 +1432,7 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
     entry = _TASKS[task]
     view, params, result = await anyio.to_thread.run_sync(entry.module.job_outcome, config.home, job_id)
     if view is None:
-        raise ToolError(
-            f"There is no job with id {job_id}. Job ids come from detect_flares, test_qpp and estimate_completeness."
-        )
+        raise ToolError(f"There is no job with id {job_id}. {_JOB_IDS_COME_FROM}")
     warnings = entry.module.request_warnings(params)
     if result is not None:
         return await entry.finish(config, result, job_id, warnings)

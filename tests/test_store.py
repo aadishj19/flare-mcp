@@ -326,6 +326,34 @@ def test_placing_a_run_replaces_a_stale_one(isolated_home):
     assert _visible(final.parent) == [GOOD_ID]  # nothing left aside
 
 
+def test_discarding_a_run_removes_only_its_result_and_under_the_build_lock(isolated_home, monkeypatch):
+    """The rest of the folder stays until the next build replaces it, and the file is removed while
+    the lock building_run holds is held: another hold of it is refused at that moment."""
+    import fcntl
+
+    final = store.run_dir(isolated_home, GOOD_ID)
+    with store.building_run(isolated_home, GOOD_ID) as (build, _):
+        (build / "result.json").write_text("{}")
+        (build / "ranking.csv").write_text("x")
+    held = []
+    real_unlink = store.Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        with open(store._run_lock(isolated_home, GOOD_ID), "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(path.name)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(store.Path, "unlink", unlink)
+    store.discard_run(isolated_home, GOOD_ID, "result.json")
+    assert held == ["result.json"]
+    assert sorted(p.name for p in final.iterdir()) == ["ranking.csv"]
+
+
 @pytest.mark.parametrize("with_run", [False, True])
 def test_leftovers_of_a_killed_build_are_removed_by_the_next(isolated_home, with_run):
     runs = store.run_dir(isolated_home, GOOD_ID).parent

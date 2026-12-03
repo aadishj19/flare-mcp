@@ -212,6 +212,40 @@ def completeness_run_id(
     )
 
 
+def rank_run_id(
+    *,
+    targets: list,
+    cadence: int,
+    min_ed: float,
+    sectors: list | None,
+    parameters: dict,
+    rounds: int,
+    procedure: dict,
+    completeness_procedure: dict,
+    libraries: dict | None = None,
+    project_version: str = __version__,
+) -> str:
+    """Id of one rank_flare_rates result: the targets as stored, the cadence, the size floor, the
+    sectors asked for, the detection settings, the number of injection rounds, every setting of
+    the ranking and of the injection test, and the library and project versions. The number of
+    worker processes is not in it."""
+    return _digest(
+        {
+            "kind": "ranking",
+            "targets": targets,
+            "cadence": cadence,
+            "min_ed": min_ed,
+            "sectors": sectors,
+            "parameters": _require_dict(parameters, "parameters"),
+            "rounds": rounds,
+            "procedure": _require_dict(procedure, "procedure"),
+            "completeness_procedure": _require_dict(completeness_procedure, "completeness_procedure"),
+            "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
+            "flare_mcp": project_version,
+        }
+    )
+
+
 def home_relative(path: Path, home: Path) -> str:
     """Path as stored in provenance: relative to FLARE_MCP_HOME, so it holds no username."""
     return Path(path).resolve().relative_to(Path(home).resolve()).as_posix()

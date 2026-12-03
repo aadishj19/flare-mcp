@@ -166,6 +166,56 @@ def test_rounds():
     assert len(str(caught.value)) < 200
 
 
+def test_targets():
+    assert v.validate_targets(["tic 05", " AU   Mic ", "TIC 441420236"], 20) == ["TIC 5", "AU Mic", "TIC 441420236"]
+    for stored in v.validate_targets(["tic 05", "AU  Mic"], 20):
+        assert v.stored_target(v.validate_target(stored)) == stored  # a stored target passes again
+    assert v.validate_targets(["TIC 1"], 1) == ["TIC 1"]
+    for bad, says in (
+        ([], "1 to 20 stars, got 0"),
+        ([f"TIC {i}" for i in range(1, 22)], "1 to 20 stars, got 21"),
+        ("TIC 5", "must be a list"),
+        (("TIC 5",), "must be a list"),
+        (["TIC 05", "tic5"], "'TIC 5' twice"),
+        (["AU Mic", "AU  Mic"], "'AU Mic' twice"),
+        (["TIC 5", 5], "must be text"),
+        (["TIC 0"], "not a valid TIC id"),
+    ):
+        with pytest.raises(InvalidInput, match=says):
+            v.validate_targets(bad, 20)
+
+
+def test_min_ed():
+    assert [v.validate_min_ed(x) for x in (0.001, 5, 8.5, 1_000_000)] == [0.001, 5.0, 8.5, 1_000_000.0]
+    assert type(v.validate_min_ed(5)) is float
+    for bad in (0, 0.0009, -1.0, 1_000_000.5, float("nan"), float("inf"), -float("inf"), 10**400):
+        with pytest.raises(InvalidInput, match="min_ed must be between 0.001 and 1e\\+06 seconds"):
+            v.validate_min_ed(bad)
+    for bad in (True, False, "5", None, [5]):
+        with pytest.raises(InvalidInput, match="min_ed must be a number of seconds"):
+            v.validate_min_ed(bad)
+    with pytest.raises(InvalidInput) as caught:
+        v.validate_min_ed(10**5000)
+    assert len(str(caught.value)) < 200
+
+
+def test_sectors():
+    assert v.validate_sectors(None, 60) is None
+    assert v.validate_sectors([12, 1, 11], 60) == [1, 11, 12]
+    for bad, says in (
+        ([], "1 to 60 sectors, got 0"),
+        (list(range(1, 62)), "1 to 60 sectors, got 61"),
+        ((11,), "must be a list"),
+        ("11", "must be a list"),
+        ([11, 11], "twice"),
+        ([0], "sector"),
+        ([True], "sector"),
+        ([11.0], "sector"),
+    ):
+        with pytest.raises(InvalidInput, match=says):
+            v.validate_sectors(bad, 60)
+
+
 @pytest.mark.parametrize(
     ("check", "pasted"),
     [

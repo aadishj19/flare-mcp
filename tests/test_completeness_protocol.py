@@ -178,7 +178,8 @@ async def test_get_job_on_stopped_completeness_jobs_says_what_to_do(worker_home,
         assert refused.is_error and "Call detect_flares again, then estimate_completeness" in refused.content[0].text
         unknown = await client.call_tool("get_job", {"job_id": "e" * 16})
         assert unknown.is_error
-        assert "Job ids come from detect_flares, test_qpp and estimate_completeness." in unknown.content[0].text
+        assert ("Job ids come from detect_flares, test_qpp, estimate_completeness and rank_flare_rates."
+                in unknown.content[0].text)
 
 
 def test_the_run_time_is_a_rough_estimate_in_plain_words(monkeypatch):
@@ -420,8 +421,8 @@ def test_an_all_empty_table_shows_every_cell_as_empty():
     reply, text = _render(result)
     print("empty", _check_sizes(reply, text))
     assert text.count("- (0/0)") == 12 and "Misses with a detection" not in text
-    assert ("0.0% of the cleaned cadences lie within 0.05 d of a detected flare (from tstart - 0.05 d to tstop + "
-            "0.05 d), where no synthetic peak is placed.") in text
+    assert ("0.0% of the cleaned cadences lie within 0.01 d of a detected flare (from tstart - 0.01 d to tstop + "
+            "0.01 d), where no synthetic peak is placed.") in text
     assert "the publishable figures are the PDF and PNG files" in text  # the figure files are listed
     columns = reply["table"]["columns"]
     rounded = [columns.index(c) for c in ("fraction", "fraction_low", "fraction_high", "ed_inj_median_s")]

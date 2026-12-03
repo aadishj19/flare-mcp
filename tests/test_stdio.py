@@ -140,7 +140,9 @@ def test_stdout_carries_only_json_rpc(isolated_home):
         assert init["result"]["serverInfo"]["version"]
         _send(proc, {"id": 2, "method": "tools/list"})
         tools = [t["name"] for t in _reply(proc, lines)["result"]["tools"]]
-        assert tools == ["find_observations", "detect_flares", "test_qpp", "estimate_completeness", "get_job"]
+        assert tools == [
+            "find_observations", "detect_flares", "test_qpp", "estimate_completeness", "rank_flare_rates", "get_job"
+        ]
         _call(proc, 3, target="../x")
         call = _reply(proc, lines)
         assert call["result"]["isError"] is True

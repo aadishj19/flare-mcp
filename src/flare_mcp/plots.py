@@ -20,6 +20,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
+from flare_mcp.rank_procedure import floor_text  # noqa: E402
+
 MM_PER_INCH = 25.4
 # Okabe & Ito (2008)
 BLACK, ORANGE, SKY_BLUE, GREEN, BLUE, VERMILLION = "#000000", "#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00"
@@ -194,6 +196,67 @@ def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
             path.unlink(missing_ok=True)
         failed.append(what)
         return []
+
+
+# At most this many stars that were not ranked are named under the ranking plot; the rest are counted.
+NAMED_BELOW = 10
+# The rate axis is logarithmic when the positive rates span at least this factor and none is zero.
+LOG_SPAN = 20
+
+
+def ranking(
+    stem: Path,
+    *,
+    stars: list[dict],
+    not_ranked: list[str],
+    min_ed: float,
+    description: str,
+    preview: bool = False,
+    journal: str = DEFAULT_JOURNAL,
+) -> list[Path]:
+    """rank_flare_rates's ranked stars, one row each, the highest rate at the top: the rate per day
+    as a point with its counting interval as a horizontal bar, and the flare count and observing
+    days at the right. ``stars`` rows carry target, rate_per_day, rate_low, rate_high, flares_above
+    and observing_days, in rank order; ``not_ranked`` names the stars that were not ranked, which
+    are listed in a line under the plot."""
+    preset = JOURNALS[journal]
+    count = len(stars)
+    height = min(230.0, 30.0 + 7.0 * max(count, 1))
+    with plt.rc_context(_style(preset)):
+        fig, ax = _figure(preset, height, 1)
+        rates = [s["rate_per_day"] for s in stars]
+        positive = [r for r in rates if r > 0]
+        log = bool(positive) and len(positive) == len(rates) and max(positive) >= LOG_SPAN * min(positive)
+        if stars:
+            y = np.arange(count)[::-1]
+            below = [s["rate_per_day"] - s["rate_low"] for s in stars]
+            above = [s["rate_high"] - s["rate_per_day"] for s in stars]
+            ax.errorbar(rates, y, xerr=[np.maximum(below, 0.0), np.maximum(above, 0.0)], fmt="o", ms=3, capsize=1.5,
+                        color=BLUE, ecolor=BLUE, label="rate with 1-sigma counting interval")
+            ax.set_yticks(y)
+            ax.set_yticklabels([s["target"] for s in stars])
+            ax.set_ylim(-0.7, count - 0.3)
+            for row, star in zip(y, stars):
+                ax.text(1.02, row, f"{star['flares_above']} in {star['observing_days']:.1f} d", va="center",
+                        ha="left", transform=ax.get_yaxis_transform(), fontsize=preset.font_size_pt - 2)
+            if log:
+                ax.set_xscale("log")
+            else:
+                ax.set_xlim(left=0)
+        else:
+            ax.set_yticks([])
+            ax.text(0.5, 0.5, "No star passed the test", transform=ax.transAxes, ha="center", va="center")
+        label = f"Flares with measured ED >= {floor_text(min_ed)} s per day"
+        if not_ranked:
+            import textwrap
+
+            shown = ", ".join(not_ranked[:NAMED_BELOW])
+            if len(not_ranked) > NAMED_BELOW:
+                shown += f" and {len(not_ranked) - NAMED_BELOW} more"
+            # Under the axis label, wrapped to the column, so the layout keeps it inside the figure.
+            label += "\n" + "\n".join(textwrap.wrap(f"Not ranked: {shown}", 60))
+        ax.set_xlabel(label)
+        return _save(fig, stem, description, preset, preview=preview)
 
 
 # Line styles of the four QPP windows (tau = 0 to 3), so they differ without color.

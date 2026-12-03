@@ -28,9 +28,10 @@ AMPL_OVER_SCATTER = (1.0, 30.0)
 # The shortest FWHM is one cadence at 20 s; at 120 s it stays at the 2 min of the Phase 0 script
 # (spikes/v8_completeness.py), one cadence there too.
 FWHM_MIN = {120: (2.0, 60.0), 20: (1 / 3, 60.0)}
-# Injected peaks keep this far from every flare the run detected, so recovery is measured on flares
-# that do not overlap a real one.
-REAL_FLARE_PAD_D = 0.05
+# An injected peak is never placed in [tstart - REAL_FLARE_PAD_D, tstop + REAL_FLARE_PAD_D] of a flare
+# the run detected. Only the peak is kept out: the tail of a wide synthetic flare can still reach a
+# detected flare.
+REAL_FLARE_PAD_D = 0.01
 # Long flares have slow tails; one day between injected peaks keeps them from overlapping.
 INJECTED_SEPARATION_D = 1.0
 MAX_TRIES = 1000

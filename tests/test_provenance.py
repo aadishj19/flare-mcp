@@ -126,7 +126,8 @@ def test_run_and_job_payloads_carry_their_kind(monkeypatch):
     provenance.run_id(**BASE)
     provenance.job_id("detect_flares", {}, libraries=LIBS)
     provenance.completeness_run_id(**COMPLETENESS)
-    assert [p["kind"] for p in seen] == ["run", "job", "completeness"]
+    provenance.rank_run_id(**RANK)
+    assert [p["kind"] for p in seen] == ["run", "job", "completeness", "ranking"]
 
 
 COMPLETENESS = dict(
@@ -161,6 +162,48 @@ def test_completeness_run_id_changes_with_every_input_and_nothing_else():
         assert provenance.completeness_run_id(**other) != first, name
     with pytest.raises(TypeError, match="procedure must be a dict"):
         provenance.completeness_run_id(**{**COMPLETENESS, "procedure": [1]})
+
+
+RANK = dict(
+    targets=["TIC 5", "AU Mic"],
+    cadence=120,
+    min_ed=5.0,
+    sectors=None,
+    parameters={"find_flares": {"N1": 3}},
+    rounds=48,
+    procedure={"revision": 1, "pass_fraction": 0.5},
+    completeness_procedure={"revision": 1, "base_seed": 20261130},
+    libraries=LIBS,
+    project_version="0.1.0",
+)
+
+
+def test_rank_run_id_changes_with_every_input_and_nothing_else():
+    first = provenance.rank_run_id(**RANK)
+    assert validate_run_id(first)
+    shuffled = {**RANK, "procedure": dict(reversed(list(RANK["procedure"].items())))}
+    assert provenance.rank_run_id(**shuffled) == first
+    assert provenance.rank_run_id(**{**RANK, "min_ed": 5}) == first  # an integral float is its int
+    changes = {
+        "targets": lambda o: o.__setitem__("targets", ["TIC 5"]),
+        "target order": lambda o: o.__setitem__("targets", ["AU Mic", "TIC 5"]),
+        "cadence": lambda o: o.__setitem__("cadence", 20),
+        "min_ed": lambda o: o.__setitem__("min_ed", 5.5),
+        "sectors": lambda o: o.__setitem__("sectors", [1]),
+        "parameters": lambda o: o["parameters"]["find_flares"].__setitem__("N1", 4),
+        "rounds": lambda o: o.__setitem__("rounds", 47),
+        "procedure": lambda o: o["procedure"].__setitem__("pass_fraction", 0.6),
+        "completeness procedure": lambda o: o["completeness_procedure"].__setitem__("base_seed", 1),
+        "library version": lambda o: o["libraries"]["lightkurve"].__setitem__("version", "2.6.1"),
+        "project version": lambda o: o.__setitem__("project_version", "0.1.1"),
+    }
+    for name, change in changes.items():
+        other = copy.deepcopy(RANK)
+        change(other)
+        assert provenance.rank_run_id(**other) != first, name
+    for name in ("parameters", "procedure", "completeness_procedure"):
+        with pytest.raises(TypeError, match=f"{name} must be a dict"):
+            provenance.rank_run_id(**{**RANK, name: [1]})
 
 
 def test_numpy_scalars_are_refused():

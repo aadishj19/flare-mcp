@@ -386,20 +386,20 @@ def test_the_chain_of_an_exception_is_followed_to_its_end_and_a_loop_ends_it():
     looped.__context__, other.__context__ = other, looped
     # Without the check against looking at an exception twice, the walk stops at CHAIN_LINKS_MAX and
     # answers yes, so this fails at once instead of filling the memory.
-    assert completeness._machine_failure(looped) == []
+    assert completeness.machine_failure(looped) == []
     deep = ValueError("c")
     deep.__cause__ = TypeError("d")
     deep.__cause__.__context__ = MemoryError()
-    assert completeness._machine_failure(deep) == ["ValueError", "TypeError", "MemoryError"]
+    assert completeness.machine_failure(deep) == ["ValueError", "TypeError", "MemoryError"]
 
 
 def test_a_machine_error_inside_an_exception_group_counts_and_a_chain_past_the_bound_does_too():
-    assert completeness._machine_failure(ExceptionGroup("a", [ValueError("b"), MemoryError()])) == [
+    assert completeness.machine_failure(ExceptionGroup("a", [ValueError("b"), MemoryError()])) == [
         "ExceptionGroup", "MemoryError"]
     nested = ValueError("c")
     nested.__cause__ = ExceptionGroup("d", [KeyError("e"), ExceptionGroup("f", [OSError("/home/someone/private")])])
-    assert completeness._machine_failure(nested) == ["ValueError", "ExceptionGroup", "ExceptionGroup", "OSError"]
-    assert completeness._machine_failure(ExceptionGroup("g", [ValueError("h")])) == []
+    assert completeness.machine_failure(nested) == ["ValueError", "ExceptionGroup", "ExceptionGroup", "OSError"]
+    assert completeness.machine_failure(ExceptionGroup("g", [ValueError("h")])) == []
 
     def chain(length):
         first = link = ValueError("0")
@@ -408,8 +408,8 @@ def test_a_machine_error_inside_an_exception_group_counts_and_a_chain_past_the_b
             link = link.__context__
         return first
 
-    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX)) == []
-    assert completeness._machine_failure(chain(completeness.CHAIN_LINKS_MAX + 1)) == [
+    assert completeness.machine_failure(chain(completeness.CHAIN_LINKS_MAX)) == []
+    assert completeness.machine_failure(chain(completeness.CHAIN_LINKS_MAX + 1)) == [
         "ValueError", f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
 
 
@@ -428,12 +428,12 @@ def test_a_wide_exception_group_is_looked_at_only_up_to_the_bound():
                 yield error
 
     cautious = [f"more than {completeness.CHAIN_LINKS_MAX} exceptions"]
-    assert completeness._machine_failure(Counted("wide", [error])) == ["Counted", *cautious]
+    assert completeness.machine_failure(Counted("wide", [error])) == ["Counted", *cautious]
     assert touched <= completeness.CHAIN_LINKS_MAX
     wide = ExceptionGroup("wide", [error] * 100_000)
     tracemalloc.start()
     try:
-        assert completeness._machine_failure(wide) == ["ExceptionGroup", *cautious]
+        assert completeness.machine_failure(wide) == ["ExceptionGroup", *cautious]
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -741,6 +741,13 @@ def test_a_repeated_request_reuses_the_result(templates, isolated_home, tmp_path
     assert _estimate(templates["run_id"], tmp_path)[1] == templates["result"]
 
 
+def test_build_params_gives_what_prepare_gives(templates, isolated_home):
+    copy_of(templates, isolated_home)
+    params = completeness.build_params(isolated_home, templates["run_id"], ROUNDS)
+    assert params == completeness.prepare(templates["run_id"], ROUNDS)["params"]
+    assert params["completeness_run_id"] == templates["result"]["provenance"]["run_id"]
+
+
 def test_a_long_local_build_version_finishes_and_is_found_again(isolated_home, tmp_path, monkeypatch):
     # A local build's lightkurve version of 70 characters, which the reply cuts and provenance.json
     # keeps in full. The ids depend on the versions, so the detection run is made again here, with
@@ -876,6 +883,11 @@ _SHAPES = {
     "busy": (2.0, tuple((1500.05 + 0.09 * k, 40.0) for k in range(22))),  # no room for any peak
     "quiet": (3.0, ()),  # no detected flare
 }
+# "busy" leaves no room only with a padding of 0.05 d around detected flares. At the procedure's
+# 0.01 d no light curve of these flares is covered: AltaiPony's detections of them last at most
+# about 0.06 d, and flares closer than about 0.06 d are partly taken into the detrended baseline.
+# The shape keeps 0.05 d, which is still the same code path: a run with nothing placed.
+BUSY_PAD_D = 0.05
 
 
 @pytest.mark.parametrize("shape", list(_SHAPES))
@@ -887,6 +899,8 @@ def test_every_kind_of_result_run_writes_is_read_back_as_valid(isolated_home, tm
     from flare_mcp import plots
 
     monkeypatch.setattr(flares, "MAX_CLOSEUPS", 0)
+    if shape == "busy":
+        monkeypatch.setattr(procedure, "REAL_FLARE_PAD_D", BUSY_PAD_D)
     _archive(monkeypatch, *_SHAPES[shape])
     detection = flares.prepare(f"TIC {TIC}", SECTOR, CADENCE, "altaipony", None, None, None)
     (tmp_path / "detect").mkdir()

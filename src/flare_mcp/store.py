@@ -4,6 +4,7 @@
     mast/tess/<product file>     downloaded light curves, each appearing only when complete
     runs/<run id>/               one finished detection, built elsewhere and renamed into place
     jobs/<job id>/               params.json, status.json, result.json and log.txt of one job
+    rank/<ranking id>.json       what a rank_flare_rates request has done so far, kept across jobs
 
 Every function that turns an id or a file name into a path checks it first, so nothing taken
 from a request can point outside these folders. The locks are fcntl.flock locks on files, so
@@ -86,6 +87,13 @@ def job_dir(home: Path, job_id: str) -> Path:
 
 def run_dir(home: Path, run_id: str) -> Path:
     return home / "runs" / validate_run_id(run_id)
+
+
+def rank_checkpoint(home: Path, rank_run_id: str) -> Path:
+    """The checkpoint of a rank_flare_rates request. It lives outside the job folder, which is
+    removed when a failed job is started again, and is counted by disk_use_bytes like every file
+    under ``home``."""
+    return home / "rank" / f"{validate_run_id(rank_run_id)}.json"
 
 
 def data_file(home: Path, product: str) -> Path:
@@ -193,6 +201,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _run_lock(home: Path, run_id: str) -> Path:
+    """Held while a run is built (building_run) or discarded (discard_run)."""
+    return run_dir(home, run_id).parent / ".locks" / f"{run_id}.lock"
+
+
+def discard_run(home: Path, run_id: str, name: str) -> None:
+    """Remove the file ``name`` of run ``run_id``, the result its readers check, under the lock
+    building_run holds, so that no reader takes the run as finished any more. The rest of the
+    folder stays until the next build of the run replaces it."""
+    with file_lock(_run_lock(home, run_id)):
+        (run_dir(home, run_id) / name).unlink(missing_ok=True)
+
+
 def swap_lock(home: Path, run_id: str) -> Path:
     """Held only while a stale run is swapped for a new one (two renames). A reader that finds
     no run waits on it once, so it never sees the moment between the renames."""
@@ -213,7 +234,7 @@ def building_run(home: Path, run_id: str, current: Callable[[], object] | None =
     """
     final = run_dir(home, run_id)
     build, old = final.parent / f".build-{run_id}", final.parent / f".old-{run_id}"
-    with file_lock(final.parent / ".locks" / f"{run_id}.lock"):
+    with file_lock(_run_lock(home, run_id)):
         existing = current() if current is not None else None
         if existing is not None:
             yield None, existing
