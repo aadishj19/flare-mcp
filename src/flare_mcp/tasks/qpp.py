@@ -21,6 +21,7 @@ from flare_mcp.config import Config, allowed_range, load_config
 from flare_mcp.detectors import afino
 from flare_mcp.executor import Executor, JobView, TaskError, read_job, set_stage
 from flare_mcp.executor import submit as submit_job
+from flare_mcp.pool import run_in_processes
 from flare_mcp.provenance import build_record, job_id, library_versions, qpp_run_id
 from flare_mcp.tasks import flares
 from flare_mcp.validation import (
@@ -98,40 +99,12 @@ def _flare_row(home: Path, detection_run_id: str, flare: int) -> tuple[float, fl
     return tstart, tstop, len(body)
 
 
-class RunGone(InvalidInput):
-    """The detection run is missing, damaged or out of date (error code run_gone)."""
-
-
-class DataChanged(InvalidInput):
-    """The detection run is there, but its light-curve file no longer has the recorded checksum
-    (error code data_changed)."""
-
-
-_AGAIN = "Call detect_flares again, then test_qpp with the run id it returns."
-
-
-def _current_detection(home: Path, detection_run_id: str) -> dict:
-    """The detection run, if it is valid, its files and data file are intact, and it is the run
-    detect_flares would give now (the same check get_job applies to a detection job)."""
-    detection = flares.find_run(home, detection_run_id)
-    if detection is None:
-        stored = store.read_json(store.run_dir(home, detection_run_id) / flares.FILE_NAMES["result"])
-        if flares.valid_result(stored, detection_run_id) and all((home / f).is_file() for f in stored["files"]):
-            raise DataChanged(
-                f"The light-curve file of detect_flares run {detection_run_id} changed or is gone since the run "
-                f"was made, so its flare times may no longer fit it. {_AGAIN}"
-            )
-        raise RunGone(f"There is no current detect_flares run with id {detection_run_id}. {_AGAIN}")
-    if not flares.made_with_installed_libraries(detection, detection_run_id):
-        raise RunGone(
-            f"detect_flares run {detection_run_id} was made with other library versions than the ones installed "
-            f"now, so it is out of date. {_AGAIN}"
-        )
-    return detection
+RunGone = flares.RunGone
+DataChanged = flares.DataChanged
 
 
 def _build_params(home: Path, detection_run_id: str, flare: int, seeds: int) -> dict:
-    prov = _current_detection(home, detection_run_id)["provenance"]
+    prov = flares.current_run(home, detection_run_id, TASK)["provenance"]
     if prov["cadence_s"] != procedure.CADENCE_S:
         raise InvalidInput(
             f"test_qpp needs a 20 s detect_flares run, and run {detection_run_id} is at {prov['cadence_s']} s. At "
@@ -376,7 +349,8 @@ def valid_result(result: object, qrid: str) -> bool:
             and type(prov.get("flare")) is int
         )
         return bool(ok) and bool(json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8"))
-    except (ValueError, TypeError, RecursionError, KeyError, AttributeError):
+    # OverflowError: math.isfinite of an integer too large for a float, which JSON can hold.
+    except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError):
         return False
 
 
@@ -409,53 +383,13 @@ def _fit_one(task: tuple) -> dict:
 
 # Imported once by the fork server, so each fit process starts with AFINO and numpy loaded.
 _PRELOAD = ["flare_mcp.tasks.qpp", "afino.afino_main_analysis3", "afino.afino_series"]
-_WATCH_S = 0.25
-
-
-def _follow_parent(worker: int, worker_start: int | None) -> None:
-    """Initializer of every fit process: a thread that ends the process as soon as the worker
-    that asked for the fits is gone (or its fork server, the process's own parent, is)."""
-    import os
-    import threading
-    import time
-
-    from flare_mcp.executor import pid_alive
-
-    parent = os.getppid()
-
-    def watch() -> None:
-        while os.getppid() == parent and pid_alive(worker, worker_start):
-            time.sleep(_WATCH_S)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True).start()
 
 
 def _run_fits(tasks: list[tuple], workers: int) -> list[dict]:
-    """Every fit, in the order of ``tasks``. Each fit seeds numpy itself, so running them in
-    separate processes gives the same numbers as running them one after the other.
-
-    The fit processes come from a fork server, a fresh process that holds none of the worker's
-    open files (the run lock among them) and none of its threads, and each one ends itself when
-    the worker is gone, so a worker killed alone leaves nothing behind that could keep the run
-    lock or go on computing."""
-    if workers <= 1 or len(tasks) <= 1:
-        return [_fit_one(t) for t in tasks]
-    import multiprocessing
-    import os
-    from concurrent.futures import ProcessPoolExecutor
-
-    from flare_mcp.executor import process_start
-
-    context = multiprocessing.get_context("forkserver")
-    context.set_forkserver_preload(_PRELOAD)
-    with ProcessPoolExecutor(
-        max_workers=min(workers, len(tasks)),
-        mp_context=context,
-        initializer=_follow_parent,
-        initargs=(os.getpid(), process_start(os.getpid())),
-    ) as pool:
-        return list(pool.map(_fit_one, tasks))
+    """Every fit, in the order of ``tasks``, in fit processes from pool.run_in_processes (see
+    there why they cannot outlive the worker). Each fit seeds numpy itself, so running them in
+    separate processes gives the same numbers as running them one after the other."""
+    return run_in_processes(_fit_one, tasks, workers, _PRELOAD)
 
 
 def analyze(time_btjd: object, flux: object, tstart: float, tstop: float, seeds: list[int], workers: int) -> dict:

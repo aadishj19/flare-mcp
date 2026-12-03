@@ -125,7 +125,42 @@ def test_run_and_job_payloads_carry_their_kind(monkeypatch):
     monkeypatch.setattr(provenance, "_digest", lambda payload: seen.append(payload) or "0" * 16)
     provenance.run_id(**BASE)
     provenance.job_id("detect_flares", {}, libraries=LIBS)
-    assert [p["kind"] for p in seen] == ["run", "job"]
+    provenance.completeness_run_id(**COMPLETENESS)
+    assert [p["kind"] for p in seen] == ["run", "job", "completeness"]
+
+
+COMPLETENESS = dict(
+    detection_run_id="0123456789abcdef",
+    data_checksum="sha256:" + "a" * 64,
+    rounds=48,
+    procedure={"revision": 1, "base_seed": 20261130, "fwhm_min": [2, 60]},
+    libraries=LIBS,
+    project_version="0.1.0",
+)
+
+
+def test_completeness_run_id_changes_with_every_input_and_nothing_else():
+    first = provenance.completeness_run_id(**COMPLETENESS)
+    assert validate_run_id(first)
+    shuffled = {**COMPLETENESS, "procedure": dict(reversed(list(COMPLETENESS["procedure"].items())))}
+    assert provenance.completeness_run_id(**shuffled) == first
+    as_floats = copy.deepcopy(COMPLETENESS)
+    as_floats["procedure"]["fwhm_min"] = [2.0, 60.0]
+    assert provenance.completeness_run_id(**as_floats) == first
+    changes = {
+        "detection run": lambda o: o.__setitem__("detection_run_id", "fedcba9876543210"),
+        "data file": lambda o: o.__setitem__("data_checksum", "sha256:" + "b" * 64),
+        "rounds": lambda o: o.__setitem__("rounds", 47),
+        "procedure": lambda o: o["procedure"].__setitem__("base_seed", 1),
+        "library version": lambda o: o["libraries"]["lightkurve"].__setitem__("version", "2.6.1"),
+        "project version": lambda o: o.__setitem__("project_version", "0.1.1"),
+    }
+    for name, change in changes.items():
+        other = copy.deepcopy(COMPLETENESS)
+        change(other)
+        assert provenance.completeness_run_id(**other) != first, name
+    with pytest.raises(TypeError, match="procedure must be a dict"):
+        provenance.completeness_run_id(**{**COMPLETENESS, "procedure": [1]})
 
 
 def test_numpy_scalars_are_refused():

@@ -5,9 +5,9 @@ import os
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import anyio
 from mcp.server.mcpserver import MCPServer
@@ -22,9 +22,9 @@ _TEXT = Annotated[Any, WithJsonSchema({"type": "string"})]
 _INT = Annotated[Any, WithJsonSchema({"type": "integer"})]
 _OPTIONAL_INT = Annotated[Any, WithJsonSchema({"anyOf": [{"type": "integer"}, {"type": "null"}]})]
 
-from flare_mcp import __version__, derived, executor, qpp_procedure, store
+from flare_mcp import __version__, completeness_procedure, derived, executor, qpp_procedure, store
 from flare_mcp.config import Config, ConfigError, load_config
-from flare_mcp.tasks import flares, observations, qpp
+from flare_mcp.tasks import completeness, flares, observations, qpp
 from flare_mcp.validation import InvalidInput, validate_job_id
 
 # Errors whose message is written for the user. Anything else is a bug and is not dressed up.
@@ -262,15 +262,37 @@ def _reply(summary: str, data: dict, warnings: list[str]) -> CallToolResult:
 def _run_time(task: str, params: dict | None, workers: int | None = None) -> tuple[str, str]:
     """(typical run time in words, when to check) for a job of ``task``. ``workers`` is the
     worker_processes setting the job was started with; this server's own when not known."""
-    if task == qpp.TASK:
-        seeds = len(params["seeds"]) if params else load_config().qpp_seeds_default
-        workers = workers or load_config().worker_processes
-        minutes = _minutes(qpp.expected_run_time_s(seeds, workers))
-        fits = len(qpp_procedure.TAUS) * seeds
-        text = (f"about {minutes}, a rough estimate ({fits} AFINO fits of about {qpp.SECONDS_PER_FIT:g} s each, "
-                f"{min(workers, fits)} at a time, plus reading and plots)")
-        return text, f"after about {minutes}"
+    return _TASKS[task].run_time(params, workers)
+
+
+def _flares_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
     return TYPICAL_RUN_TIME, "after about a minute"
+
+
+def _qpp_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+    seeds = len(params["seeds"]) if params else load_config().qpp_seeds_default
+    workers = workers or load_config().worker_processes
+    minutes = _minutes(qpp.expected_run_time_s(seeds, workers))
+    fits = len(qpp_procedure.TAUS) * seeds
+    text = (f"about {minutes}, a rough estimate ({fits} AFINO fits of about {qpp.SECONDS_PER_FIT:g} s each, "
+            f"{min(workers, fits)} at a time, plus reading and plots)")
+    return text, f"after about {minutes}"
+
+
+def _completeness_run_time(params: dict | None, workers: int | None) -> tuple[str, str]:
+    """The estimate at the job's cadence, or the range over both cadences with the default number of
+    rounds when the parameters cannot be read."""
+    config = load_config()
+    rounds = params["rounds"] if params else config.injection_rounds_default
+    workers = workers or config.worker_processes
+    cadences = [params["cadence"]] if params else sorted(completeness.SECONDS_PER_BATCH)
+    seconds = [completeness.expected_run_time_s(rounds, workers, cadence) for cadence in cadences]
+    low, high = _minutes(min(seconds)), _minutes(max(seconds))
+    span = low if low == high else f"{low.split()[0]} to {high}"
+    passes = f"{rounds} round{'' if rounds == 1 else 's'}" + ("" if params else " (the default)")
+    text = (f"about {span}, a rough estimate ({passes} of detrending and search, {min(workers, rounds)} at a time, "
+            "plus the run without injections and the plot)")
+    return text, f"after about {span}"
 
 
 def _minutes(seconds: float) -> str:
@@ -293,13 +315,15 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
 
 # Error codes after which calling the same tool again cannot help: detect_flares must run first.
 _NEEDS_DETECTION = ("run_gone", "data_changed")
+# Error codes after which calling the same tool again cannot help either, and the error text says why.
+_NOT_AGAIN = ("baseline_differs", "no_scatter")
 
 
 def _gone(job_id: str, warnings: list[str], task: str = "detect_flares", problem: str | None = None) -> CallToolResult:
     """A done job whose result is no longer available. ``problem`` is the error code that says
     why its parameters cannot be used any more, when that is known."""
     if problem in _NEEDS_DETECTION:
-        then = executor.ERROR_TEMPLATES[problem]
+        then = executor.ERROR_TEMPLATES[problem].format(tool=task)
     else:
         then = (f"Its files were removed or its data file changed. Calling {task} again with the same arguments "
                 "computes it again.")
@@ -313,13 +337,17 @@ def _stopped(
     """What a failed, timed-out or dead job reports: the reason from the fixed vocabulary, the
     stage, the exception class name and where the full log is. Never text from the log. When the
     job cannot simply run again (``problem``, or its own error, is run_gone or data_changed), it
-    says what to do instead."""
-    reason = executor.describe(view.error, params, job_id) if view.error else _STOPPED.get(view.state, "")
+    says what to do instead; after baseline_differs or no_scatter it does not offer to start it
+    again."""
+    reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
     log_file = f"jobs/{job_id}/log.txt"
-    if (view.error or {}).get("code") in _NEEDS_DETECTION:
+    code = (view.error or {}).get("code")
+    if code in _NEEDS_DETECTION:
         again = ""
     elif problem in _NEEDS_DETECTION:
-        again = " " + executor.ERROR_TEMPLATES[problem]
+        again = " " + executor.ERROR_TEMPLATES[problem].format(tool=task)
+    elif code in _NOT_AGAIN:
+        again = ""
     else:
         again = f" Calling {task} again with the same arguments starts it again."
     summary = (
@@ -421,7 +449,8 @@ async def detect_flares(
     minute, or let the user come back to it later. Calling detect_flares again with the same
     arguments finds the same job; only one job runs for one request.
 
-    This tool does not test for quasi-periodic pulsations and does not estimate completeness.
+    This tool does not test for quasi-periodic pulsations and does not estimate completeness;
+    test_qpp and estimate_completeness do, on the run id it returns.
     """
     entered = time.monotonic()
     args = (target, sector, cadence, method, n1, n2, n3)
@@ -594,7 +623,7 @@ def _qpp_text(reply: dict) -> str:
 
 
 def _read_preview(config: Config, result: dict) -> bytes | None:
-    """The one screen-size preview of a QPP result, if it is there and readable."""
+    """The one screen-size preview of a QPP or completeness result, if it is there and readable."""
     name = next((f for f in result["files"] if f.endswith(plots_preview_suffix())), None)
     if name is None:
         return None
@@ -680,21 +709,303 @@ async def test_qpp(run_id: _TEXT, flare: _INT, seeds: _OPTIONAL_INT = None) -> C
     if view is not None and view.state in executor.LIVE:
         return _waiting(job, view, [], qpp.TASK, prepared["params"])
     if view is not None and view.state == "done":
-        return _gone(job, [], qpp.TASK)
+        problem = await anyio.to_thread.run_sync(qpp.params_problem, config.home, job)
+        return _gone(job, [], qpp.TASK, problem)
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], qpp.TASK)[0])
+
+
+# Table values rounded to 4 significant digits in a reply; recovery.csv has them at full precision.
+_ROUNDED = ("fraction", "fraction_low", "fraction_high", "ed_inj_median_s")
+_BOUNDS = {
+    "fwhm": ("fwhm_lo_min", "fwhm_hi_min"),
+    "ampl_over_scatter": ("ampl_over_scatter_lo", "ampl_over_scatter_hi"),
+}
+
+
+def _significant(value: float | None) -> float | None:
+    return None if value is None else float(f"{value:.4g}")
+
+
+# The most characters of a library version, commit or flare-mcp version a completeness reply shows,
+# to keep it under 6000 characters. A local build's version can be longer: it is cut to this length,
+# ending in "...", and provenance.json holds it in full.
+_VERSION_SHOWN_MAX = 64
+
+
+def _shown_version(value: object) -> object:
+    if isinstance(value, str) and len(value) > _VERSION_SHOWN_MAX:
+        return value[: _VERSION_SHOWN_MAX - 3] + "..."
+    return value
+
+
+def _recovery_table(cells: list[dict]) -> dict:
+    """The table of a reply. Each bin's bounds are given once, and each row names its bins by their
+    index, so the four bounds are not repeated in every row (recovery.csv has them in every row)."""
+    bins = {axis: list(dict.fromkeys((cell[lo], cell[hi]) for cell in cells)) for axis, (lo, hi) in _BOUNDS.items()}
+    values = [c for c in completeness_procedure.CELL_KEYS if c not in _BOUNDS["fwhm"] + _BOUNDS["ampl_over_scatter"]]
+    return {
+        "fwhm_bins_min": [[_significant(lo), _significant(hi)] for lo, hi in bins["fwhm"]],
+        "ampl_over_scatter_bins": [[_significant(lo), _significant(hi)] for lo, hi in bins["ampl_over_scatter"]],
+        "columns": ["fwhm_bin", "ampl_over_scatter_bin", *values],
+        "rows": [
+            [
+                *(bins[axis].index((cell[lo], cell[hi])) for axis, (lo, hi) in _BOUNDS.items()),
+                *(_significant(cell[c]) if c in _ROUNDED else cell[c] for c in values),
+            ]
+            for cell in cells
+        ],
+    }
+
+
+def _completeness_compact(result: dict, job_id: str | None) -> dict:
+    """The completeness reply: the stored result without the full declaration and the long
+    provenance, which stay in result.json and provenance.json. Per-flare rows are only in
+    injections.csv. To keep the reply under 6000 characters, it lists only the detection's calls
+    that were given arguments (a detection step records cadences_out, an injection step does not):
+    the injection calls' arguments are settings of the procedure, which its lines state.
+    provenance.json lists every call; the files give its path, so there is no full_record."""
+    prov = result["provenance"]
+    libraries = prov["libraries"]
+    calls = [f"{s['call']}({_arguments(s['arguments'])})" for s in prov["steps"]
+             if s["arguments"] and "cadences_out" in s]
+    return {
+        "summary": result["summary"],
+        "counts": result["counts"],
+        "scatter": result["scatter"],
+        "flux_level": {"value": result["flux_level"], "unit": prov["flux_level"]["unit"]},
+        "excluded_cadence_share": result["excluded_cadence_share"],
+        "table": _recovery_table(result["table"]),
+        "procedure": completeness_procedure.short(prov["cadence_s"]),
+        "caveat": result["caveat"],
+        "warnings": result["warnings"],
+        "files": {
+            "folder": f"runs/{prov['run_id']}/",
+            "names": [f.removeprefix(f"runs/{prov['run_id']}/") for f in result["files"]],
+        },
+        "provenance": {
+            "run_id": prov["run_id"],
+            "detection_run_id": prov["detection_run_id"],
+            "tic_id": prov["tic_id"],
+            "sector": prov["sector"],
+            "cadence_s": prov["cadence_s"],
+            "data_file": prov["data_file"],
+            "data_checksum": prov["data_checksum"],
+            "rounds": prov["rounds"],
+            "base_seed": prov["parameters"]["procedure"]["base_seed"],
+            "calls": calls,
+            "altaipony_commit": _shown_version(libraries.get("altaipony", {}).get("commit")),
+            "lightkurve_version": _shown_version(libraries.get("lightkurve", {}).get("version")),
+            "astropy_version": _shown_version(libraries.get("astropy", {}).get("version")),
+            "flare_mcp_version": _shown_version(prov["flare_mcp_version"]),
+        },
+        "job_id": job_id,
+        "state": "done",
+    }
+
+
+def _completeness_text(reply: dict) -> str:
+    """The compact reply as short text, one line per FWHM bin. Fractions are computed from the counts
+    and rounded for reading; recovery.csv has them at full precision with their intervals."""
+    lines = [reply["summary"]]
+    table = reply["table"]
+    cells = [dict(zip(table["columns"], values)) for values in table["rows"]]
+    fwhm = [completeness_procedure.fwhm_label(lo, hi) for lo, hi in table["fwhm_bins_min"]]
+    amplitudes = ", ".join(f"{lo:g}-{hi:g}" for lo, hi in table["ampl_over_scatter_bins"])
+    lines.append(f"Fraction recovered (recovered/injected) in the amplitude/scatter bins {amplitudes}:")
+    for i, name in enumerate(fwhm):
+        shown = [
+            f"{c['recovered'] / c['injected']:.2f} ({c['recovered']}/{c['injected']})" if c["injected"] else "- (0/0)"
+            for c in cells
+            if c["fwhm_bin"] == i
+        ]
+        lines.append(f"{name}: {', '.join(shown)}")
+    level, pad = reply["flux_level"], completeness_procedure.REAL_FLARE_PAD_D
+    lines.append(
+        f"Scatter {reply['scatter']:.4g} of the flux, flux level {level['value']:.6g} {level['unit']}. "
+        f"{reply['excluded_cadence_share']:.1%} of the cleaned cadences lie within {pad:g} d of a detected flare "
+        f"(from tstart - {pad:g} d to tstop + {pad:g} d), where no synthetic peak is placed."
+    )
+    late = [
+        f"{name}: {', '.join(str(c['detection_starts_after_peak']) for c in cells if c['fwhm_bin'] == i)}"
+        for i, name in enumerate(fwhm)
+        if any(c["detection_starts_after_peak"] for c in cells if c["fwhm_bin"] == i)
+    ]
+    if late:
+        lines.append(
+            "Misses with a detection starting within one cadence after the peak, in the same bins: "
+            + "; ".join(late) + "."
+        )
+    lines.append("How the result was made, one line per step (each step in full in provenance.json):")
+    lines.extend(f"  {name}: {short}" for name, short in reply["procedure"].items())
+    lines.append(reply["caveat"])
+    lines.extend(f"Warning: {w}" for w in reply["warnings"])
+    prov = reply["provenance"]
+    lines.append(
+        f"detect_flares run {prov['detection_run_id']}: TIC {prov['tic_id']}, sector {prov['sector']}, "
+        f"{prov['cadence_s']} s. Data file {prov['data_file']}, {prov['data_checksum']}. {prov['rounds']} "
+        f"round{'' if prov['rounds'] == 1 else 's'}, seed {prov['base_seed']} + round."
+    )
+    lines.extend(f"Call: {call}" for call in prov["calls"])
+    lines.append(
+        f"AltaiPony commit {prov['altaipony_commit']}, lightkurve {prov['lightkurve_version']}, astropy "
+        f"{prov['astropy_version']}, flare-mcp {prov['flare_mcp_version']}. Run id {prov['run_id']}."
+    )
+    files = reply["files"]
+    lines.append(f"Files in {files['folder']} of the flare-mcp data folder: {', '.join(files['names'])}.")
+    figures = "; the publishable figures are the PDF and PNG files" if any(
+        name.endswith(".pdf") for name in files["names"]) else ""
+    lines.append(
+        "injections.csv has every synthetic flare and recovery.csv the table at full precision with the interval "
+        f"of each fraction{figures}. The full record, with every call, is in {files['folder']}provenance.json."
+    )
+    return "\n".join(lines)
+
+
+async def _finished_completeness(config: Config, result: dict, job_id: str | None) -> CallToolResult:
+    shown = _completeness_compact(result, job_id)
+    content: list = [TextContent(type="text", text=_completeness_text(shown))]
+    png = await anyio.to_thread.run_sync(_read_preview, config, result)
+    if png is not None:
+        content.append(ImageContent(type="image", data=base64.b64encode(png).decode("ascii"), mime_type="image/png"))
+    return CallToolResult(content=content, structured_content=shown)
+
+
+def _prepare_completeness(config: Config, args: tuple) -> tuple[dict, dict | None]:
+    prepared = completeness.prepare(*args)
+    return prepared, completeness.find_run(config.home, prepared["params"]["completeness_run_id"])
+
+
+@mcp.tool()
+async def estimate_completeness(run_id: _TEXT, rounds: _OPTIONAL_INT = None) -> CallToolResult:
+    """Estimate which flares the detection of a finished detect_flares run can find: add synthetic
+    flares to its light curve, run its detection again, and report the fraction recovered against
+    flare amplitude and duration.
+
+    run_id: the run id a detect_flares call returned, at 20 s or 120 s cadence. The run must be
+    current: one made with other library versions, or whose light-curve file has changed, is
+    refused, so call detect_flares again. rounds: optional, how many rounds (48 by default, at
+    most 100 unless configured otherwise). Each round adds up to 10 synthetic flares to one copy of
+    the light curve and runs the detection on that copy; a short light curve can take fewer, and a
+    round in which none could be placed runs no detection.
+
+    Which library does what: lightkurve reads the same data file the detection run used, with
+    quality bitmask 17087, and drops cadences without flux or without a flux uncertainty, as
+    detect_flares does. AltaiPony's flare_model ("mendoza2022") gives the shape of each synthetic
+    flare, with the drawn amplitude and FWHM passed unchanged as its ampl and fwhm arguments, and
+    clipped_stats of the raw flux gives the flux level the shape is multiplied by. The flares are
+    added to the raw flux before detrending. AltaiPony then detrends and finds flares with the
+    run's own detrend and find_flares settings, template_equivalent_duration gives the equivalent
+    duration of each synthetic flare, and match_flares decides which ones were recovered. astropy's
+    binom_conf_interval gives the Wilson interval of each fraction (confidence level 0.68269,
+    about one standard deviation). Before any flare is added, the detection runs once without
+    injections, and its flare start and stop times must be those of the run's flare table, in the
+    same order, or the job fails.
+
+    flare-mcp's own steps are declared in every result: the scatter (1.4826 times the median
+    absolute deviation of the first differences of the detrended flux, divided by sqrt(2) and by
+    the median flux); the draws (seed 20261130 plus the round number; amplitude log-uniform from 1
+    to 30 times the scatter; FWHM log-uniform from 2 to 60 min at 120 s and from 20 s to 60 min at
+    20 s); the placement (peaks inside a continuous period of the detection and within one cadence
+    of a time stamp, outside 0.05 d around every detected flare, at least 1 d apart within a round,
+    up to 1000 draws per flare, after which the flare is reported as unplaced); the bins (FWHM
+    edges 2, 7, 20 and 60 min, with 20 s as a further lower edge at 20 s; amplitude/scatter edges
+    1, 2.3, 5, 10 and 30); and the count of missed flares with a detection starting within one
+    cadence after the peak, which match_flares counts as misses. That count is reported only and
+    does not change the fractions. Each pass of detrending and search runs with one thread of the
+    linear-algebra library.
+
+    Caveats: recovery is measured away from detected flares; the reply gives the share of the
+    cleaned cadences within 0.05 d of a detected flare, where no synthetic peak is placed. A
+    synthetic flare is one template sampled at the time stamps: a flare about one cadence long has
+    its largest sample at 0.51 to 0.95 of ampl on an uninterrupted grid, and it can be much less
+    beside a hole in the data (max_sampled in injections.csv). The injected equivalent duration is
+    AltaiPony's left sum over the samples of the continuous period that holds the peak: the sum
+    covers only the time stamps of that period, so the part of a flare before the period's first
+    time stamp or after its last is left out, and next to a hole in the data it can be too large or
+    too small. A recovery at the smallest amplitudes can be a chance overlap.
+
+    The reply is kept short: a summary, the counts (requested, placed, unplaced, scored,
+    recovered, failed rounds), the scatter, the flux level, the excluded share, the table (the
+    bounds of each bin once, then one row per FWHM bin and amplitude bin with the indexes of its
+    two bins, its counts, and the fraction, its interval and the median injected equivalent
+    duration rounded to 4 significant digits), one line per step, the caveat, warnings, a
+    compact provenance (data file and checksum, the detection's library calls that were given
+    arguments, the library versions, the run ids) and the paths of the files, relative to the
+    flare-mcp data folder: injections.csv (every synthetic flare, placed or not, with what the
+    detection found for it), recovery.csv (the table at full precision), the recovery plot and
+    provenance.json (the full record, with every call and every step in full). When some flares
+    were scored, a warning names the cells with fewer than 10 scored flares; when none was scored,
+    a warning says that every cell is empty.
+
+    Always a background job: at most one pass of detrending and search per round (a round with no
+    placed flare runs none), several at a time, about 6 s for each batch at 120 s and 17 s at 20 s,
+    plus the run without injections and the plot (a rough estimate); the reply gives the job id and
+    the expected run time. The job runs by itself on this machine and keeps running if the client is
+    closed. Do not call get_job in a loop: check once after the expected run time, or let the user
+    come back to it later. A repeated call returns a stored result at once, also one in which some
+    rounds failed (its warnings say so).
+    """
+    try:
+        config = load_config()
+        prepared, existing = await anyio.to_thread.run_sync(_prepare_completeness, config, (run_id, rounds))
+        if existing is not None:
+            return await _finished_completeness(config, existing, None)
+        view = await anyio.to_thread.run_sync(completeness.submit, EXECUTOR, config, prepared)
+    except _USER_ERRORS as exc:
+        raise ToolError(str(exc)) from exc
+    job = prepared["job_id"]
+    view, params, result = await anyio.to_thread.run_sync(completeness.job_outcome, config.home, job)
+    if result is not None:
+        return await _finished_completeness(config, result, job)
+    if view is not None and view.state in executor.LIVE:
+        return _waiting(job, view, [], completeness.TASK, prepared["params"])
+    if view is not None and view.state == "done":
+        problem = await anyio.to_thread.run_sync(completeness.params_problem, config.home, job)
+        return _gone(job, [], completeness.TASK, problem)
+    raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], completeness.TASK)[0])
+
+
+class _Task(NamedTuple):
+    """What get_job needs to know about the jobs of one tool: the task module (job_outcome,
+    request_warnings, params_problem), how a finished result is shown and the run-time estimate."""
+
+    module: Any
+    finish: Callable[[Config, dict, str | None, list[str]], Awaitable[CallToolResult]]
+    run_time: Callable[[dict | None, int | None], tuple[str, str]]
+
+
+async def _finished_qpp_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
+    """_finished_qpp with the signature of _finished. A QPP reply carries no request warnings
+    (qpp.request_warnings has none)."""
+    return await _finished_qpp(config, result, job_id)
+
+
+async def _finished_completeness_job(
+    config: Config, result: dict, job_id: str | None, warnings: list[str]
+) -> CallToolResult:
+    """_finished_completeness with the signature of _finished. A completeness reply carries no
+    request warnings (completeness.request_warnings has none)."""
+    return await _finished_completeness(config, result, job_id)
+
+
+_TASKS = {
+    flares.TASK: _Task(flares, _finished, _flares_run_time),
+    qpp.TASK: _Task(qpp, _finished_qpp_job, _qpp_run_time),
+    completeness.TASK: _Task(completeness, _finished_completeness_job, _completeness_run_time),
+}
 
 
 def _job_task(home, job_id: str) -> str | None:
     """The tool that started the job, read with the same locked re-read as the job's state, or
     None when it cannot be read. Never a guess."""
     task = executor.read_task(home, job_id)
-    return task if task in (flares.TASK, qpp.TASK) else None
+    return task if task in _TASKS else None
 
 
 @mcp.tool()
 async def get_job(job_id: _TEXT) -> CallToolResult:
-    """Report the state of a job that detect_flares or test_qpp started, with its result when it
-    is done.
+    """Report the state of a job that detect_flares, test_qpp or estimate_completeness started,
+    with its result when it is done.
 
     job_id: the 16-character id the tool returned. The state is one of starting, running, done,
     failed, timed_out (stopped at the job time limit) or dead (the worker process ended without
@@ -703,12 +1014,12 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
     available, calling the tool again with the same arguments computes it again. For a failed,
     timed-out or dead job the reason, the stage that failed, the exception class name and the name
     of the job's log file are returned; calling the tool again with the same arguments starts the
-    job again.
+    job again, unless the reason says what to do instead.
 
     A job runs by itself on this machine and keeps running if the client is closed. Do not call
     get_job in a loop: a detect_flares job needs about a minute on first use of a sector, a
-    test_qpp job the time its reply gave, so check once after that, or let the user come back to
-    it later.
+    test_qpp or estimate_completeness job the time its reply gave, so check once after that, or
+    let the user come back to it later.
     """
     try:
         config = load_config()
@@ -718,23 +1029,26 @@ async def get_job(job_id: _TEXT) -> CallToolResult:
     task = await anyio.to_thread.run_sync(_job_task, config.home, job_id)
     if task is None:
         if await anyio.to_thread.run_sync(executor.read_job, config.home, job_id) is None:
-            raise ToolError(f"There is no job with id {job_id}. Job ids come from detect_flares and test_qpp.")
+            raise ToolError(
+                f"There is no job with id {job_id}. Job ids come from detect_flares, test_qpp and "
+                "estimate_completeness."
+            )
         raise ToolError(
             f"The parameters of job {job_id} cannot be read, so it is not known which tool started it. Call that "
             "tool again with the same arguments."
         )
-    module = qpp if task == qpp.TASK else flares
-    view, params, result = await anyio.to_thread.run_sync(module.job_outcome, config.home, job_id)
+    entry = _TASKS[task]
+    view, params, result = await anyio.to_thread.run_sync(entry.module.job_outcome, config.home, job_id)
     if view is None:
-        raise ToolError(f"There is no job with id {job_id}. Job ids come from detect_flares and test_qpp.")
-    warnings = module.request_warnings(params)
+        raise ToolError(
+            f"There is no job with id {job_id}. Job ids come from detect_flares, test_qpp and estimate_completeness."
+        )
+    warnings = entry.module.request_warnings(params)
     if result is not None:
-        if task == qpp.TASK:
-            return await _finished_qpp(config, result, job_id)
-        return await _finished(config, result, job_id, warnings)
+        return await entry.finish(config, result, job_id, warnings)
     if view.state in executor.LIVE:
         return _waiting(job_id, view, warnings, task, params)
-    problem = await anyio.to_thread.run_sync(qpp.params_problem, config.home, job_id) if task == qpp.TASK else None
+    problem = await anyio.to_thread.run_sync(entry.module.params_problem, config.home, job_id)
     if view.state == "done":
         return _gone(job_id, warnings, task, problem)
     summary, data = _stopped(job_id, view, params, task, problem)

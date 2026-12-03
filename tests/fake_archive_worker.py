@@ -3,8 +3,8 @@
 Run as ``python fake_archive_worker.py <seconds> <task> <job folder>``: the search waits
 <seconds> first, so a test can make a job outlive the inline wait. Sector 99 has no light curve;
 sector 7 has twelve flares at 120 s; sector 8 has seventy-five flares and many short spikes at
-20 s; sector 9 has no flares; sector 10 has one flare with a 60 s oscillation. Every detection run
-is counted in detections.txt in FLARE_MCP_HOME.
+20 s; sector 9 has no flares; sector 10 has one flare with a 60 s oscillation; sector 11 has three
+flares over 14 days at 120 s. Every detection run is counted in detections.txt in FLARE_MCP_HOME.
 """
 
 import os
@@ -23,6 +23,7 @@ DELAY_S = 0.0  # set from the arguments below, when run as the worker
 DAYS = {120: 4.0, 20: 1.5}
 PEAKS = {120: ((1500.7, 40.0), (1501.6, 25.0), (1502.9, 60.0)), 20: ((1500.35, 40.0), (1500.9, 30.0))}
 MANY = tuple((1500.3 + 0.3 * k, 20.0 + 5 * k) for k in range(12))
+LONG = ((1502.0, 40.0), (1506.5, 30.0), (1511.5, 50.0))  # sector 11, over 14 days, for estimate_completeness
 # About 77 detections, 14 of them three cadences or shorter.
 BUSY = tuple((1500.05 + 0.026 * k, 30.0 + (k % 7) * 5) for k in range(75))
 SPIKES = {i: 12.0 for start in range(9600, 17200, 300) for i in (start, start + 1, start + 2)}
@@ -59,6 +60,8 @@ def download(rows, folder):
         spec["flares"] = ()
     if sector == 10:  # one flare with a 60 s oscillation, for test_qpp
         spec = {"days": 1.0, "flares": ((1500.4, 40.0),), "oscillation": (60.0, 0.15)}
+    if sector == 11 and cadence == 120:
+        spec = {"days": 14.0, "flares": LONG}
     return synthetic.write_spoc_file(folder / name, tic=tic, sector=sector, cadence=cadence, **spec)
 
 

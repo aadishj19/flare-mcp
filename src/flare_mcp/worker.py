@@ -38,7 +38,17 @@ def _test_qpp(params: dict, folder: Path) -> dict:
     return qpp.run(params, folder)
 
 
-TASKS: dict[str, Callable[[dict, Path], dict]] = {"detect_flares": _detect_flares, "test_qpp": _test_qpp}
+def _estimate_completeness(params: dict, folder: Path) -> dict:
+    from flare_mcp.tasks import completeness
+
+    return completeness.run(params, folder)
+
+
+TASKS: dict[str, Callable[[dict, Path], dict]] = {
+    "detect_flares": _detect_flares,
+    "test_qpp": _test_qpp,
+    "estimate_completeness": _estimate_completeness,
+}
 
 
 def trim_log(path: Path, limit: int = LOG_LIMIT_BYTES) -> None:

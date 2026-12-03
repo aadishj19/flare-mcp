@@ -34,6 +34,7 @@ from flare_mcp.validation import (
     CADENCES_S,
     MAX_SECTOR,
     MAX_TIC_DIGITS,
+    InvalidInput,
     validate_cadence,
     validate_method,
     validate_run_id,
@@ -176,6 +177,38 @@ def find_run(home: Path, rid: str) -> dict | None:
     return found
 
 
+class RunGone(InvalidInput):
+    """The detection run is missing, damaged or out of date (error code run_gone)."""
+
+
+class DataChanged(InvalidInput):
+    """The detection run is there, but its light-curve file no longer has the recorded checksum
+    (error code data_changed)."""
+
+
+def current_run(home: Path, rid: str, tool: str) -> dict:
+    """The detection run ``rid``, if it is valid, its files and data file are intact, and it is the
+    run detect_flares would give now (the same check get_job applies to a detection job). For a
+    tool that works on a detection run: the messages tell the user to call detect_flares again,
+    then ``tool``."""
+    again = f"Call detect_flares again, then {tool} with the run id it returns."
+    detection = find_run(home, rid)
+    if detection is None:
+        stored = store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"])
+        if valid_result(stored, rid) and all((home / f).is_file() for f in stored["files"]):
+            raise DataChanged(
+                f"The light-curve file of detect_flares run {rid} changed or is gone since the run was made, so "
+                f"its flare times may no longer fit it. {again}"
+            )
+        raise RunGone(f"There is no current detect_flares run with id {rid}. {again}")
+    if not made_with_installed_libraries(detection, rid):
+        raise RunGone(
+            f"detect_flares run {rid} was made with other library versions than the ones installed now, so it is "
+            f"out of date. {again}"
+        )
+    return detection
+
+
 def submit(
     executor: Executor, config: Config, prepared: dict, may_claim: Callable[[], bool] | None = None
 ) -> JobView:
@@ -203,6 +236,12 @@ def job_params(home: Path, job: str) -> dict | None:
         return checked_params(payload.get("params"))
     except TaskError:
         return None
+
+
+def params_problem(home: Path, job: str) -> str | None:
+    """As qpp.params_problem. Always None: a detect_flares job needs no other run, so there is
+    nothing to call before calling detect_flares again."""
+    return None
 
 
 def job_outcome(home: Path, job: str) -> tuple[JobView | None, dict | None, dict | None]:
