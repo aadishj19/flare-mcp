@@ -2,6 +2,7 @@
 script that adds them to the worker's task table and then runs the real worker."""
 
 import dataclasses
+import io
 import json
 import os
 import signal
@@ -393,9 +394,18 @@ def test_a_gone_worker_without_a_time_limit_record_is_dead(isolated_home):
     assert view.state == "dead"
 
 
+# Linux and macOS read the start time of a process; a /proc of an outer PID namespace, or a
+# system with neither /proc nor libproc, does not.
+needs_start_time = pytest.mark.skipif(
+    executor.process_start(os.getpid()) is None,
+    reason="the start time of a process cannot be read here (a /proc of another PID namespace, "
+    "or neither /proc nor libproc)",
+)
+
+
+@needs_start_time
 def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home, late_clock):
     me, start = os.getpid(), executor.process_start(os.getpid())
-    assert start is not None  # Linux and macOS: the start time can be read
     now = time.monotonic()
     assert executor.job_view(write_status(isolated_home, JOB_A, running(me, start, now, 100))).state == "running"
     assert executor.job_view(write_status(isolated_home, JOB_B, running(me, start + 1, now, 100))).state == "dead"
@@ -404,6 +414,7 @@ def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home, late_clo
     assert executor.job_view(write_status(isolated_home, JOB_C, running(me, None, old, 100))).state == "dead"
 
 
+@needs_start_time
 def test_the_start_time_of_a_process_is_the_same_whoever_reads_it():
     start = executor.process_start(os.getpid())
     assert type(start) is int
@@ -429,6 +440,7 @@ def test_a_zombie_child_is_not_alive():
         child.wait()
 
 
+@needs_start_time
 def test_the_same_pid_with_another_start_time_is_not_alive():
     me, start = os.getpid(), executor.process_start(os.getpid())
     assert executor.pid_alive(me, start)
@@ -501,8 +513,40 @@ def test_a_process_that_does_not_exist_is_gone_also_without_its_proc_entry(monke
 _PROC = os.path.exists("/proc/self/stat")  # Linux; macOS has no /proc
 
 
-@pytest.mark.skipif(not _PROC, reason="no /proc on this system")
-def test_the_proc_of_this_machine_is_its_own():
+def _proc_seen_as(monkeypatch, self_link, status):
+    """/proc as _own_proc sees it, on any system: /proc/self/stat exists, /proc/self links to
+    ``self_link`` and /proc/self/status holds ``status``. Other paths are looked at as usual."""
+    real_exists, real_open = os.path.exists, open
+
+    def exists(path):
+        return path == "/proc/self/stat" or real_exists(path)
+
+    def opens(path, *args, **kwargs):
+        if path == "/proc/self/status":
+            return io.BytesIO(status.encode())
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(executor.os.path, "exists", exists)
+    monkeypatch.setattr(executor.os, "readlink", lambda path: self_link)
+    monkeypatch.setattr(executor, "open", opens, raising=False)
+
+
+def test_a_proc_that_names_this_process_by_its_own_pid_alone_is_its_own(monkeypatch):
+    me = os.getpid()
+    _proc_seen_as(monkeypatch, str(me), f"Name:\tpython\nNStgid:\t{me}\nNSpid:\t{me}\n")
+    assert executor._own_proc() is True
+
+
+def test_a_proc_whose_self_link_matches_only_by_chance_is_not_its_own(monkeypatch):
+    # In the outer namespace this process can have the same number it has in its own.
+    me = os.getpid()
+    _proc_seen_as(monkeypatch, str(me), f"NStgid:\t{me}\t{me}\n")
+    assert executor._own_proc() is False
+
+
+def test_a_proc_without_the_namespace_pids_is_told_by_its_self_link_alone(monkeypatch):
+    # Linux before 4.1 has no NStgid line.
+    _proc_seen_as(monkeypatch, str(os.getpid()), "Name:\tpython\nPid:\t1\n")
     assert executor._own_proc() is True
 
 
@@ -517,8 +561,35 @@ def test_a_proc_whose_self_link_cannot_be_read_is_not_its_own(monkeypatch):
     def fails(path):
         raise PermissionError(13, "Permission denied")
 
+    _proc_seen_as(monkeypatch, str(os.getpid()), f"NStgid:\t{os.getpid()}\n")
     monkeypatch.setattr(executor.os, "readlink", fails)
     assert executor._own_proc() is False
+
+
+def test_a_proc_whose_status_cannot_be_read_is_not_its_own(monkeypatch):
+    def fails(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    _proc_seen_as(monkeypatch, str(os.getpid()), "")
+    monkeypatch.setattr(executor, "open", fails, raising=False)
+    assert executor._own_proc() is False
+
+
+@pytest.mark.parametrize(
+    ("status", "own"),
+    [
+        ("Name:\tpython\nNStgid:\t{me}\nNSpid:\t{me}\n", True),  # one PID namespace: this one
+        ("NStgid:\t1234\t{me}\n", False),  # the /proc of the namespace one level out
+        ("NStgid:\t{me}\t{me}\n", False),  # also when the numbers are the same
+        ("Name:\tpython\nPid:\t{me}\n", None),  # Linux before 4.1: the line is not there
+        ("NStgid:\tnot a pid\n", False),
+        ("NStgid:\n", False),
+    ],
+    ids=["own", "outer", "outer same number", "no line", "garbage", "empty"],
+)
+def test_the_namespace_pids_of_a_status_tell_whose_proc_it_is(status, own):
+    me = os.getpid()
+    assert executor._status_says_own(status.format(me=me), me) is own
 
 
 @pytest.mark.skipif(not _PROC, reason="a /proc of another namespace is only found on Linux")

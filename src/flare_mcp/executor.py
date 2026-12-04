@@ -224,11 +224,36 @@ def _own_proc() -> bool:
     unshare -p without --mount-proc). There /proc/<pid> is the outer namespace's process of that
     number, usually an unrelated one, so its start time would be recorded for a worker that is
     later declared dead while it runs. /proc/self names the reading process by its pid in the
-    namespace of that /proc, so it matches os.getpid() only in a /proc of this namespace."""
+    namespace of that /proc, so it differs from os.getpid() in a /proc of another namespace.
+
+    The two can still match by chance, when this process has the same number out there. So the
+    NStgid line of /proc/self/status decides as well (see _status_says_own), and where the kernel
+    has no such line (before Linux 4.1) the self link decides alone."""
     try:
-        return os.path.exists("/proc/self/stat") and os.readlink("/proc/self") == str(os.getpid())
+        me = os.getpid()
+        if not os.path.exists("/proc/self/stat") or os.readlink("/proc/self") != str(me):
+            return False
+        with open("/proc/self/status", "rb") as handle:
+            status = handle.read().decode("ascii", "replace")
     except OSError:
         return False
+    own = _status_says_own(status, me)
+    return True if own is None else own
+
+
+def _status_says_own(status: str, pid: int) -> bool | None:
+    """What the text ``status`` of /proc/self/status says about whose /proc it is: True when it is
+    the /proc of the PID namespace of process ``pid``, False when it is not, None when it has no
+    NStgid line to tell (Linux before 4.1).
+
+    NStgid lists the process's pid in each PID namespace it belongs to, from the namespace of
+    that /proc mount down to its own (proc(5)). So the /proc is this namespace's own only when the
+    line holds a single pid, and that pid is ``pid``. Anything else on the line, also two equal
+    numbers, says it is not."""
+    for line in status.splitlines():
+        if line.startswith("NStgid:"):
+            return line.removeprefix("NStgid:").split() == [str(pid)]
+    return None
 
 
 _HAS_PROC = _own_proc()
