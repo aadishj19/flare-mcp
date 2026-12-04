@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from astropy.table import Table
 
+import plot_faults
 import synthetic
 from flare_mcp import completeness_procedure as procedure
 from flare_mcp import executor, provenance, store
@@ -1193,6 +1194,51 @@ def test_a_figure_that_fails_leaves_no_figure_file_and_an_empty_table_is_drawn(t
     written, warnings = completeness._plot(folder, "0" * 16, templates["result"]["table"])
     assert written == [] and list(folder.iterdir()) == []
     assert warnings == ["These plots could not be drawn, so they are missing from the files: the recovery plot."]
+
+
+def _recovery_raising(monkeypatch, raised):
+    """Make the recovery plot write half a file and raise ``raised``; returns the list of its stems."""
+    from flare_mcp import plots
+
+    stems = []
+
+    def broken(stem, **kwargs):
+        stems.append(stem)
+        stem.with_suffix(".pdf").write_bytes(b"half")  # as if it broke half-way
+        raise raised
+
+    monkeypatch.setattr(plots, "recovery", broken)
+    return stems
+
+
+@pytest.mark.parametrize("make", plot_faults.MACHINE)
+def test_a_plot_that_stops_on_a_full_disk_or_memory_fails_the_job_and_stores_nothing(
+    templates, isolated_home, tmp_path, monkeypatch, make
+):
+    copy_of(templates, isolated_home)
+    raised = make()
+    stems = _recovery_raising(monkeypatch, raised)
+    crid = completeness.prepare(templates["run_id"], 1)["params"]["completeness_run_id"]  # not in the template
+    with pytest.raises(type(raised)) as caught:
+        _estimate(templates["run_id"], tmp_path, rounds=1)
+    assert caught.value is raised
+    assert stems and stems[0].parent.name == f".build-{crid}"
+    assert not (isolated_home / "runs" / crid).exists()
+    assert not (isolated_home / "runs" / f".build-{crid}").exists()  # the half-written figure with it
+    assert completeness.find_run(isolated_home, crid) is None
+
+
+@pytest.mark.parametrize("make", plot_faults.ORDINARY)
+def test_a_plot_that_fails_for_another_reason_is_still_a_warning(templates, isolated_home, tmp_path, monkeypatch,
+                                                                  make):
+    copy_of(templates, isolated_home)
+    stems = _recovery_raising(monkeypatch, make())
+    prepared, result = _estimate(templates["run_id"], tmp_path, rounds=1)
+    crid = prepared["params"]["completeness_run_id"]
+    assert ("These plots could not be drawn, so they are missing from the files: the recovery plot."
+            in result["warnings"])
+    assert completeness.find_run(isolated_home, crid) == result
+    assert not (isolated_home / "runs" / crid / f"{stems[0].name}.pdf").exists()
 
 
 def test_the_recovery_plot_names_each_fwhm_bin_with_the_label_it_is_given(templates, tmp_path, monkeypatch):

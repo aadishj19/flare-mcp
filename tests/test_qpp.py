@@ -19,6 +19,7 @@ import pytest
 from astropy.io import fits
 from astropy.table import Table
 
+import plot_faults
 import synthetic
 from flare_mcp import qpp_procedure as procedure
 from flare_mcp import executor, store
@@ -400,6 +401,50 @@ def test_the_library_calls_are_exactly_the_declared_ones(templates, isolated_hom
             "low_frequency_cutoff": None, "overwrite_gauss_bounds": None, "overwrite_extra_gauss_bounds": None,
         }
     }
+
+
+def _window_plot_raising(monkeypatch, raised):
+    """Make the window plot write half a file and raise ``raised``; returns the list of its stems."""
+    from flare_mcp import plots
+
+    stems = []
+
+    def broken(stem, **kwargs):
+        stems.append(stem)
+        stem.with_suffix(".pdf").write_bytes(b"half")  # as if it broke half-way
+        raise raised
+
+    monkeypatch.setattr(plots, "qpp_windows", broken)
+    return stems
+
+
+@pytest.mark.parametrize("make", plot_faults.MACHINE)
+def test_a_plot_that_stops_on_a_full_disk_or_memory_fails_the_job_and_stores_nothing(
+    templates, isolated_home, tmp_path, monkeypatch, make
+):
+    rid = copy_of(templates, "oscillating", isolated_home)["run_id"]
+    raised = make()
+    stems = _window_plot_raising(monkeypatch, raised)
+    qrid = qpp.prepare(rid, 1, 1)["params"]["qpp_run_id"]  # one seed: a result the template has not stored
+    with pytest.raises(type(raised)) as caught:
+        _test_qpp(rid, tmp_path, seeds=1)
+    assert caught.value is raised
+    assert stems and stems[0].parent.name == f".build-{qrid}"
+    assert not (isolated_home / "runs" / qrid).exists()
+    assert not (isolated_home / "runs" / f".build-{qrid}").exists()  # the half-written figure with it
+    assert qpp.find_run(isolated_home, qrid, with_failures=True) is None
+
+
+@pytest.mark.parametrize("make", plot_faults.ORDINARY)
+def test_a_plot_that_fails_for_another_reason_is_still_a_warning(templates, isolated_home, tmp_path, monkeypatch,
+                                                                  make):
+    rid = copy_of(templates, "oscillating", isolated_home)["run_id"]
+    stems = _window_plot_raising(monkeypatch, make())
+    prepared, result = _test_qpp(rid, tmp_path, seeds=1)
+    qrid = prepared["params"]["qpp_run_id"]
+    assert "These plots could not be drawn, so they are missing from the files: the window plot." in result["warnings"]
+    assert qpp.find_run(isolated_home, qrid) == result
+    assert not (isolated_home / "runs" / qrid / f"{stems[0].name}.pdf").exists()
 
 
 # ---- requests ----

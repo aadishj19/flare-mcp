@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
+from flare_mcp import failures  # noqa: E402
 from flare_mcp.rank_procedure import floor_text  # noqa: E402
 
 MM_PER_INCH = 25.4
@@ -187,13 +188,17 @@ def closeup(
 
 
 def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
-    """Draw one figure. If it fails, its files are removed and its name noted in ``failed``;
-    the caller goes on with the other figures."""
+    """Draw one figure. If it fails, its files are removed. A failure of the machine (a full disk
+    or no memory left, failures.machine_stop) is then raised again: the job fails and can be run
+    again, where a run stored without this figure would be reused without it for good. Any other
+    error notes the figure's name in ``failed``, and the caller goes on with the other figures."""
     try:
         return draw()
-    except Exception:
+    except Exception as exc:
         for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
             path.unlink(missing_ok=True)
+        if failures.machine_stop(exc):
+            raise
         failed.append(what)
         return []
 

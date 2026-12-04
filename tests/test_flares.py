@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from astropy.table import Table
 
+import plot_faults
 import synthetic
 from flare_mcp import derived, store
 from flare_mcp.detectors import altaipony
@@ -396,6 +397,52 @@ def test_a_figure_that_fails_does_not_cost_the_run(archive, isolated_home, tmp_p
     assert flares.find_run(isolated_home, prepared["params"]["run_id"]) == result
     assert not (isolated_home / "runs" / prepared["params"]["run_id"] / f"{failing[0]}.pdf").exists()
     assert "someone" not in json.dumps(result)
+
+
+def _closeup_raising(monkeypatch, raised):
+    """Make the close-up write half a file and raise ``raised``; returns the list of its stems."""
+    from flare_mcp import plots
+
+    stems = []
+
+    def broken(stem, **kwargs):
+        stems.append(stem)
+        stem.with_suffix(".pdf").write_bytes(b"half")  # as if it broke half-way
+        raise raised
+
+    monkeypatch.setattr(plots, "closeup", broken)
+    return stems
+
+
+@pytest.mark.parametrize("make", plot_faults.MACHINE)
+def test_a_figure_that_stops_on_a_full_disk_or_memory_fails_the_run_and_stores_nothing(
+    archive, isolated_home, tmp_path, monkeypatch, make
+):
+    raised = make()
+    stems = _closeup_raising(monkeypatch, raised)
+    archive["add"](120)
+    rid = flares.prepare(f"TIC {TIC}", SECTOR, 120, "altaipony", None, None, None)["params"]["run_id"]
+    with pytest.raises(type(raised)) as caught:
+        detect(tmp_path, 120)
+    assert caught.value is raised
+    assert stems and stems[0].parent.name == f".build-{rid}"
+    assert not (isolated_home / "runs" / rid).exists()
+    assert not (isolated_home / "runs" / f".build-{rid}").exists()  # the half-written figure with it
+    assert flares.find_run(isolated_home, rid) is None
+
+
+@pytest.mark.parametrize("make", plot_faults.ORDINARY)
+def test_a_figure_that_fails_for_another_reason_is_still_a_warning(archive, isolated_home, tmp_path, monkeypatch,
+                                                                    make):
+    stems = _closeup_raising(monkeypatch, make())
+    archive["add"](120)
+    prepared, result = detect(tmp_path, 120)
+    rid = prepared["params"]["run_id"]
+    flare = stems[0].name.removeprefix("closeup_flare")
+    expected = f"These plots could not be drawn, so they are missing from the files: the close-up of flare {flare}."
+    assert expected in result["warnings"]
+    assert flares.find_run(isolated_home, rid) == result
+    assert not (isolated_home / "runs" / rid / f"{stems[0].name}.pdf").exists()
 
 
 def test_an_unreadable_cached_file_is_fetched_again_once(archive, isolated_home, tmp_path):

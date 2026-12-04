@@ -562,18 +562,6 @@ def _listed(items: list, singular: str, plural: str) -> str:
     return f"{plural} {', '.join(shown[:-1])} and {shown[-1]}"
 
 
-def _figure(failed: list[str], what: str, stem: Path, draw: Callable[[], list[Path]]) -> list[Path]:
-    """Draw one figure. If it fails, its files are removed and its name noted; the run and the
-    other figures go on."""
-    try:
-        return draw()
-    except Exception:
-        for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + "_preview.png")):
-            path.unlink(missing_ok=True)
-        failed.append(what)
-        return []
-
-
 def _plots(build: Path, rid: str, flc: object, rows: list[dict], top: list[dict], raw: object, bitmask: int):
     """Draw the overview and the close-ups. Returns the files written and the warnings (one
     warning naming every figure that could not be drawn)."""
@@ -585,7 +573,7 @@ def _plots(build: Path, rid: str, flc: object, rows: list[dict], top: list[dict]
     warnings: list[str] = []
     failed: list[str] = []
     marks = [{"tstart": r["tstart"], "tstop": r["tstop"], "tpeak": r["derived_by_flare_mcp"]["tpeak"]} for r in rows]
-    written = _figure(
+    written = plots.attempt(
         failed,
         "the overview",
         build / "overview",
@@ -604,7 +592,7 @@ def _plots(build: Path, rid: str, flc: object, rows: list[dict], top: list[dict]
     kept = np.isin(raw_time, column(flc, "time"))
     for row in top[:MAX_CLOSEUPS]:
         stem = build / f"closeup_flare{row['flare']}"
-        written += _figure(
+        written += plots.attempt(
             failed,
             f"the close-up of flare {row['flare']}",
             stem,
