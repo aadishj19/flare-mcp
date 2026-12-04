@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 from mcp import Client
+from mcp.shared.exceptions import MCPError
+from mcp_types.jsonrpc import INVALID_PARAMS
 
 from flare_mcp import executor, server, store
 from flare_mcp.tasks import flares, observations
@@ -409,6 +411,68 @@ async def test_wrongly_typed_input_is_never_echoed(fake_worker, isolated_home, t
     assert reply.is_error
     assert "someone" not in reply.content[0].text and "input_value" not in reply.content[0].text
     assert not (isolated_home / "jobs").exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "says"),
+    [
+        ("find_observations", {"note": "/home/someone/x"}, "target is required."),
+        ("detect_flares", {"target": "/home/someone/x", "cadence": 120}, "sector is required."),
+        ("detect_flares", {"target": "/home/someone/x"}, "cadence is required. sector is required."),
+        ("test_qpp", {"run_id": "/home/someone/x"}, "flare is required."),
+        ("estimate_completeness", {"rounds": "/home/someone/x"}, "run_id is required."),
+        ("rank_flare_rates", {"targets": ["/home/someone/x"], "cadence": 120}, "min_ed is required."),
+        ("get_job", {"note": "/home/someone/x"}, "job_id is required."),
+    ],
+)
+async def test_a_missing_argument_is_named_without_echoing_the_others(fake_worker, isolated_home, tool, arguments,
+                                                                      says):
+    async with Client(server.mcp) as client:
+        reply = await client.call_tool(tool, arguments)
+    assert reply.is_error
+    assert "someone" not in reply.content[0].text and "input_value" not in reply.content[0].text
+    assert reply.content[0].text == f"{tool}: {says}"
+    assert not (isolated_home / "jobs").exists()
+
+
+@pytest.mark.anyio
+async def test_an_unknown_tool_name_is_not_echoed():
+    async with Client(server.mcp) as client:
+        reply = await client.call_tool("/home/someone/x", {})
+    assert reply.is_error
+    assert "someone" not in reply.content[0].text
+    assert "There is no tool with that name." in reply.content[0].text
+
+
+@pytest.mark.anyio
+async def test_a_setting_changed_to_a_path_is_not_echoed(monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_MAX_JOBS", "/home/someone/x")
+    async with Client(server.mcp) as client:
+        reply = await client.call_tool("get_job", {"job_id": "0" * 16})
+    assert reply.is_error
+    assert "FLARE_MCP_MAX_JOBS" in reply.content[0].text
+    assert "someone" not in reply.content[0].text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_a_resource_read_is_refused_without_echoing_the_uri(mode):
+    async with Client(server.mcp, mode=mode) as client:
+        with pytest.raises(MCPError) as caught:
+            await client.read_resource("file:///home/someone/x")
+    assert (caught.value.code, caught.value.message) == (INVALID_PARAMS, "This server has no resources.")
+    assert caught.value.data is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_a_prompt_request_is_refused_without_echoing_the_name(mode):
+    async with Client(server.mcp, mode=mode) as client:
+        with pytest.raises(MCPError) as caught:
+            await client.get_prompt("/home/someone/x")
+    assert (caught.value.code, caught.value.message) == (INVALID_PARAMS, "This server has no prompts.")
+    assert caught.value.data is None
 
 
 @pytest.mark.anyio
