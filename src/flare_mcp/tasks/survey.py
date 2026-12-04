@@ -1435,16 +1435,16 @@ def _old_answers(oldest: str | None, archive_dependent: bool, cache_days: float,
     reset asks again, so not a name's match to a TIC id, which a reset keeps and which can make
     provenance.json's searched_at_oldest older) is older than the search cache when its tables
     are built: an unfinished survey keeps its answers however long it takes (run()). None with no
-    search cache or when the survey rests on no archive answer. A fixed sentence with a date, so
-    its length is bounded."""
+    search cache or when the survey rests on no archive answer. A fixed sentence with a date (it
+    states how old that search is, not how long the survey took), so its length is bounded."""
     when = _time(oldest)
     if not (archive_dependent and cache_days > 0 and when is not None
             and when <= now - timedelta(days=cache_days)):
         return []
     day = when.astimezone(timezone.utc).date().isoformat()
     return [
-        f"This survey took longer than the search cache: its oldest archive search is from {day}. Calling "
-        "survey_flares again once the tables are older than the search cache asks the archive again."
+        f"The oldest archive search this survey rests on is from {day}, which is older than the search cache. "
+        "Calling survey_flares again once the tables are older than the search cache asks the archive again."
     ]
 
 

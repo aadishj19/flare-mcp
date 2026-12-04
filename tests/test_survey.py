@@ -141,6 +141,19 @@ def failing_run(monkeypatch, at, error):
     return ran, stop
 
 
+def search_clock(monkeypatch, when):
+    """find_observations stamps a star search with ``when`` instead of the real clock, so whether a
+    survey's archive answers are older than the search cache does not depend on the day the tests
+    are run."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return when
+
+    monkeypatch.setattr(observations, "datetime", Clock)
+
+
 # ---- the request ----
 
 
@@ -1083,7 +1096,7 @@ def test_an_unfinished_survey_keeps_its_archive_answers_whatever_the_search_cach
 
 
 @pytest.mark.parametrize("days", [30, 6])
-def test_a_survey_that_took_longer_than_the_search_cache_says_so_in_a_warning(
+def test_a_survey_whose_oldest_archive_search_is_older_than_the_search_cache_says_so_in_a_warning(
         template, isolated_home, monkeypatch, days):
     """Its archive answers are kept while it is unfinished, so the result says how old they are
     when that is older than the search cache; a survey finished within the cache says nothing."""
@@ -1101,11 +1114,11 @@ def test_a_survey_that_took_longer_than_the_search_cache_says_so_in_a_warning(
     result = survey.run(params, isolated_home.parent / "job", searched + timedelta(days=days))
     assert archive_calls(isolated_home) == asked and result["counts"]["measured"] == 2
     assert survey.valid_result(result, params["survey_run_id"])
-    old = (f"This survey took longer than the search cache: its oldest archive search is from "
-           f"{searched.astimezone(timezone.utc).date().isoformat()}. Calling survey_flares again once the tables are "
-           "older than the search cache asks the archive again.")
+    old = (f"The oldest archive search this survey rests on is from "
+           f"{searched.astimezone(timezone.utc).date().isoformat()}, which is older than the search cache. Calling "
+           "survey_flares again once the tables are older than the search cache asks the archive again.")
     assert (old in result["warnings"]) is (days == 30)
-    assert not any("took longer" in warning for warning in result["warnings"] if warning != old)
+    assert not any("oldest archive search" in warning for warning in result["warnings"] if warning != old)
 
 
 @pytest.mark.parametrize("stopped", ["nothing", "the roster", "the rows", "the discard"])
@@ -1115,6 +1128,7 @@ def test_a_finished_survey_older_than_the_search_cache_is_made_again_with_new_se
     on from it."""
     monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
     stored(template, isolated_home, (101,))
+    search_clock(monkeypatch, T0)
     params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
     rid = params["survey_run_id"]
     old_rows = survey.read_record(isolated_home, params)[0]
@@ -1130,8 +1144,9 @@ def test_a_finished_survey_older_than_the_search_cache_is_made_again_with_new_se
              "the discard": [survey.reset]}[stopped]
     for step in steps:
         step(isolated_home, params)
-    # Eight days on, the searches find_observations keeps (judged by the real clock) are old too.
+    # Eight days on, the searches find_observations keeps are old too.
     shutil.rmtree(isolated_home / "mast" / "searches")
+    search_clock(monkeypatch, after)
     second = survey.run(params, isolated_home.parent / "job", after)
     new = rf.calls(isolated_home)[len(asked):]
     # The resolved name keeps its TIC id; both stars are searched again, and the row that rested on
@@ -1168,6 +1183,7 @@ def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_a
     # Removed once older than the search cache: the record is reset and its archive answers asked again.
     result_file.unlink()
     shutil.rmtree(isolated_home / "mast" / "searches")
+    search_clock(monkeypatch, T0 + timedelta(days=14))
     later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=14))
     assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
     assert later["made_at"] == "2026-12-15T12:00:00+00:00"
@@ -1192,6 +1208,7 @@ def test_a_reset_that_fails_at_one_of_its_first_steps_is_done_again_by_the_next_
 
     monkeypatch.setattr(survey, step, failing)
     later = T0 + timedelta(days=14)  # the tables built from the record are too old by now
+    search_clock(monkeypatch, later)
     with pytest.raises(OSError):
         survey.run(params, isolated_home.parent / "job", later)
     shutil.rmtree(isolated_home / "mast" / "searches")
@@ -1971,7 +1988,7 @@ def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_hom
     assert len(result["summary"]) <= survey.SUMMARY_MAX
     warnings = result["warnings"]
     assert len(warnings) == (10 if qpp_flares else 8)  # every kind there is
-    assert "This survey took longer than the search cache" in warnings[-1]
+    assert "The oldest archive search this survey rests on is from" in warnings[-1]
     assert all(len(w) <= survey.WARNING_MAX for w in warnings)
     assert sum(map(len, warnings)) <= survey.WARNINGS_TOTAL_MAX
     if not qpp_flares:

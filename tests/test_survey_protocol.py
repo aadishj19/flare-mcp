@@ -298,6 +298,8 @@ async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are
 async def test_a_job_whose_params_lack_its_time_limit_is_timed_by_the_limit_in_its_status(isolated_home, monkeypatch):
     params = survey.prepare([f"TIC {i}" for i in range(1, 101)], 120, [11, 12], 0)["params"]
     running = {**_running_status(), "time_limit_s": 120}
+    # The worker is this test process: never overdue, however long the test is paused.
+    monkeypatch.setattr(executor, "_overdue", lambda *args: None)
     folder = isolated_home / "jobs" / ("a" * 16)
     folder.mkdir(parents=True)
     # A params.json with no time limit (a job started before it was recorded); the server's own is 3600 s.
