@@ -129,6 +129,33 @@ CAVEAT = (
 )
 
 
+def _cadence_count(value: object) -> int:
+    """A derived_n_cadences cell: a whole number from 1, as flares.csv writes it. Anything else is a
+    damaged table and raises ValueError."""
+    number = rank_procedure._number(value, "derived_n_cadences")
+    if number is None or not number.is_integer() or number < 1:
+        raise ValueError("a derived_n_cadences cell is not a whole number from 1")
+    return int(number)
+
+
+def sector_numbers(rows: list[dict]) -> dict:
+    """The numbers of one measured star-sector from the rows of its flares.csv: the flares, the
+    short detections (derived_n_cadences <= SHORT_CADENCES, DECLARATION["short_detections"]), and
+    the largest finite ed_rec and ampl_rec of its flares (None when no flare has one). A damaged
+    cell raises ValueError."""
+    eds = [rank_procedure._number(row["ed_rec"], "ed_rec") for row in rows]
+    amplitudes = [rank_procedure._number(row["ampl_rec"], "ampl_rec") for row in rows]
+    lengths = [_cadence_count(row["derived_n_cadences"]) for row in rows]
+    eds = [ed for ed in eds if ed is not None]
+    amplitudes = [a for a in amplitudes if a is not None]
+    return {
+        "flares": len(rows),
+        "short_detections": sum(1 for n in lengths if n <= SHORT_CADENCES),
+        "largest_ed_s": max(eds) if eds else None,
+        "largest_amplitude": max(amplitudes) if amplitudes else None,
+    }
+
+
 def largest(rows: list[dict], n: int) -> list[int]:
     """DECLARATION["qpp_selection"]: the flare numbers (1-based rows of flares.csv) of the ``n``
     flares with the largest finite ed_rec, the largest first and of equal ones the earlier row

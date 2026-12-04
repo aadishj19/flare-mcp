@@ -2,8 +2,12 @@
 run of each, in one table, with an optional QPP test of the largest flares of each.
 
 Server side: ``prepare`` checks the request (it reads no archive and no file) and computes the
-survey id and the job id. Worker side: ``roster`` resolves the names and finds the sectors of every
-star, and ``pairs`` turns the roster into the star-sectors to run.
+survey id and the job id; ``find_run`` returns a finished survey that is still current; ``submit``
+starts the job; ``job_outcome`` reports a job with its survey. Worker side: ``run`` holds the
+survey's lock, resets a stored survey that is out of date, then ``roster`` resolves the names and
+finds the sectors of every star, ``pairs`` turns the roster into the star-sectors to run, each one
+without a finished row gets its detect_flares run (the run a direct request gives), and the tables
+are written from the rows.
 
 What a survey request has done so far is kept in its own record, survey/<survey id>/ in the data
 folder, so that calling again with the same arguments goes on with what is left:
@@ -19,23 +23,26 @@ that part of the work is done again, and it is never an error.
 
 import json
 import math
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flare_mcp import qpp_procedure, store
+from flare_mcp import __version__, qpp_procedure, rank_procedure, store
 from flare_mcp import survey_procedure as procedure
-from flare_mcp.config import allowed_range, load_config
+from flare_mcp.config import Config, allowed_range, load_config
 from flare_mcp.detectors import altaipony
-from flare_mcp.executor import TaskError, set_stage
+from flare_mcp.executor import Executor, JobView, TaskError, read_job, set_stage
+from flare_mcp.executor import submit as submit_job
 from flare_mcp.provenance import job_id, library_versions, survey_run_id
-from flare_mcp.tasks import observations, rank
+from flare_mcp.tasks import flares, machine, observations, rank
 from flare_mcp.validation import (
     MAX_FLARE_NUMBER,
     MAX_TIC_DIGITS,
     InvalidInput,
     validate_cadence,
     validate_qpp_flares,
+    validate_run_id,
     validate_seeds,
     validate_sectors,
     validate_target,
@@ -53,6 +60,55 @@ QPP_NEEDS_20S = (
     "(twice the cadence), which leaves almost none of the periods its bump model searches (up to about 300 s). "
     "Pass cadence=20, or qpp_flares=0 for no QPP test."
 )
+# Wall time of one archive search of a star (find_observations, 11 to 12 s), a rough figure for
+# expected_run_time_s, as rank.DETECTION_S is for a detection not stored yet.
+SEARCH_S = 12
+
+# The files of a finished survey, in runs/<survey id>/. survey_qpp.csv only when qpp_flares is
+# above 0 (not written yet: the QPP tests come in a later step).
+FILE_NAMES = {
+    "sectors": "survey.csv",
+    "stars": "survey_stars.csv",
+    "qpp": "survey_qpp.csv",
+    "provenance": "provenance.json",
+    "result": "result.json",
+}
+RESULT_KEYS = {
+    "summary", "counts", "stars", "qpp_candidates", "not_shown", "declaration", "caveat", "warnings", "files",
+    "provenance", "made_at", "archive_dependent",
+}
+COUNT_KEYS = (
+    "targets", "stars", "merged", "not_resolved", "stars_measured", "star_sectors", "measured", "not_measured",
+    "flares", "short_detections", "qpp_tested", "qpp_candidates",
+)
+NOT_SHOWN_KEYS = ("stars", "qpp_candidates")
+# The compact provenance of result.json: the number of targets, never their list (provenance.json
+# has the full request).
+_RESULT_PROV_KEYS = ("run_id", "targets", "cadence_s", "sectors", "qpp_flares", "seeds", "libraries",
+                     "flare_mcp_version")
+# provenance.json: the full request with every target, the settings, the libraries, the procedure
+# texts, the oldest and newest archive answer, and the counts.
+PROVENANCE_KEYS = (
+    "run_id", "targets", "cadence_s", "sectors", "qpp_flares", "seeds", "parameters", "procedure", "qpp_procedure",
+    "libraries", "flare_mcp_version", "declaration", "searched_at_oldest", "searched_at_newest", "counts",
+)
+# The rows result.json lists: the first STARS_SHOWN rows of survey_stars.csv, in input order, and
+# at most QPP_SHOWN QPP candidates; not_shown counts the others.
+STARS_SHOWN = 20
+QPP_SHOWN = 10
+
+# Bounds on the text of a stored survey, so that its reply can stay under 6000 characters. run()
+# writes a summary of at most about 300 characters (1000 targets, 10000 star-sectors) and at most
+# one warning of each kind, each a fixed sentence with its counts: under 330 characters each and
+# under 1600 together for the seven kinds there are.
+SUMMARY_MAX = 400
+WARNINGS_MAX = 10
+WARNING_MAX = 400
+WARNINGS_TOTAL_MAX = 2000
+# The requested sectors are written as ranges ("1-13, 27"); longer than this, as their count and span.
+SECTORS_TEXT_MAX = 80
+_LIBRARIES_MAX = 40
+_FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z_]+\.(?:csv|json))")
 
 # The status of a row of rows.jsonl: measured, or why not. ROW_REASONS are the ranking's reasons,
 # taken from rank.py so the texts stay the same, and the survey's own product-search reason. A
@@ -62,6 +118,19 @@ ROW_REASONS = (
     rank.NO_CADENCES, procedure.NO_PRODUCT,
 )
 ROW_STATUSES = (procedure.MEASURED, *ROW_REASONS)
+# The status of a row of survey.csv, and of survey_stars.csv: a star with no measured sector has the
+# reason of its first sector, or its own when it has none.
+SECTOR_STATUSES = (*ROW_STATUSES, procedure.NO_LIGHT_CURVE)
+STAR_STATUSES = (*SECTOR_STATUSES, procedure.NOT_RESOLVED, procedure.NOT_LISTED)
+
+# What a failed detection means for the survey (_detection_cannot): a row with its reason, the
+# archive (the job stops, and the same call goes on later), or the machine (machine.py).
+_CANNOT_CODES = {
+    "several_products": rank.SEVERAL, "bad_product_name": rank.BAD_NAME, "wrong_star": rank.WRONG_STAR,
+    # The detection's own product search can disagree with the star search: in every mode a row.
+    "no_product": procedure.NO_PRODUCT,
+}
+_ARCHIVE_CODES = ("search_failed", "download_failed", "download_incomplete")
 # The verdict of a QPP test: test_qpp's, or the reason the light curve could not be read for it.
 QPP_VERDICTS = (*qpp_procedure.VERDICTS, rank.UNREADABLE)
 
@@ -105,7 +174,16 @@ _POSITION_KEYS = {"phase", "done", "total", "tic_id", "sector"}
 
 # The small checks of the ranking's record, which the survey's record shares.
 _count, _tic, _sector, _run_id, _time = rank._count, rank._tic, rank._sector, rank._run_id, rank._time
+_text = rank._text
 _CHECKSUM_RE, _SHA_RE = rank._CHECKSUM_RE, rank._SHA_RE
+
+
+def expected_run_time_s(searches: int, detections: int) -> float:
+    """A rough upper estimate of a survey with ``searches`` star searches and ``detections``
+    star-sectors whose detection is not stored yet: SEARCH_S each for the first and
+    rank.DETECTION_S each for the second. A star-sector whose detection is stored takes about a
+    second. With one named sector there is no star search, and a name costs one resolution."""
+    return searches * SEARCH_S + detections * rank.DETECTION_S
 
 
 # ---- the request ----
@@ -190,6 +268,61 @@ def _one_sector(params: dict) -> bool:
     own product search finds the star-sector. With two or more, a search per star costs less than a
     product search for every named sector the star may not have."""
     return params["sectors"] is not None and len(params["sectors"]) == 1
+
+
+# ---- server side ----
+
+
+def submit(executor: Executor, config: Config, prepared: dict) -> JobView:
+    rid = prepared["params"]["survey_run_id"]
+    return submit_job(
+        executor,
+        config,
+        TASK,
+        prepared["job_id"],
+        prepared["params"],
+        done_is_stale=lambda: find_run(config.home, rid) is None,
+    )
+
+
+def job_params(home: Path, job: str) -> dict | None:
+    """The checked parameters of a survey_flares job, or None."""
+    payload = store.read_json(store.job_dir(home, job) / "params.json")
+    if not isinstance(payload, dict) or payload.get("task") != TASK:
+        return None
+    try:
+        return checked_params(payload.get("params"))
+    except TaskError:
+        return None
+
+
+def params_problem(home: Path, job: str) -> str | None:
+    """As qpp.params_problem. Always None: a survey needs no run made before it, so there is
+    nothing to call before calling survey_flares again."""
+    return None
+
+
+def job_outcome(home: Path, job: str) -> tuple[JobView | None, dict | None, dict | None]:
+    """(state, parameters, result) of a survey_flares job, as rank.job_outcome: a job whose survey
+    is there and current counts as done, whatever its own status says. A job that is done itself
+    gets its survey also when the survey is older than the search cache by now (with
+    FLARE_MCP_SEARCH_CACHE_DAYS 0 it is at once), so the job that made a survey can always deliver
+    it; a new survey_flares call still judges its age and starts the job again."""
+    view = read_job(home, job)
+    if view is None:
+        return None, None, None
+    params = job_params(home, job)
+    result = find_run(home, params["survey_run_id"]) if params else None
+    if result is None and params and view.state == "done":
+        result = find_run(home, params["survey_run_id"], check_age=False)
+    if result is not None:
+        view = JobView("done", started_mono=view.started_mono)
+    return view, params, result
+
+
+def request_warnings(params: dict | None) -> list[str]:
+    """None: a survey's warnings (names matched by position among them) are in its result."""
+    return []
 
 
 # ---- small checks ----
@@ -649,3 +782,625 @@ def star_targets(record: dict) -> tuple[dict, list[dict], list[tuple]]:
         else:
             first[entry["tic_id"]] = entry
     return first, unresolved, merged
+
+
+def current_rows(home: Path, params: dict, to_run: list[tuple]) -> dict:
+    """The finished rows of the star-sectors ``to_run`` (pairs()[0]), {(tic, sector): row}. The
+    roster decides which rows count: when rows.jsonl holds rows or QPP lines of star-sectors the
+    roster no longer runs (after a refreshed roster lists other sectors), the file is rewritten
+    without them, so a later job cannot take them up again."""
+    rows, tests = read_record(home, params)
+    wanted = set(to_run)
+    kept = {pair: row for pair, row in rows.items() if pair in wanted}
+    kept_tests = [line for line in tests.values() if (line["tic_id"], line["sector"]) in wanted]
+    if len(kept) != len(rows) or len(kept_tests) != len(tests):
+        store.replace_lines(_path(home, params, "rows"), [_line(value) for value in [*kept.values(), *kept_tests]])
+    return kept
+
+
+# ---- a stored survey that is out of date ----
+
+
+def lock_path(home: Path, params: dict) -> Path:
+    """The lock run() holds from before its first read of the record until it returns, so one
+    worker at a time works on a survey. A request normally has one job, but an old worker can still
+    be alive when a new one starts (its status could not be read, or it was exiting); the new one
+    then waits here, within its own time limit."""
+    return store.survey_dir(home, params["survey_run_id"]) / ".lock"
+
+
+def reset_roster(home: Path, params: dict) -> None:
+    """The first step of the reset of a stored survey that is out of date: the roster written anew
+    with every star pending, so every star is searched again. A name that was resolved keeps its
+    TIC id; a name that was not is pending again, so it is asked again. Done twice, it writes the
+    same roster."""
+    saved = read_roster(home, params)
+    fresh = _new_roster(params)
+    if saved is not None:
+        for entry, old in zip(fresh["targets"], saved["targets"]):
+            if entry["status"] == PENDING and old["status"] == RESOLVED:
+                entry.update(old)
+                fresh["stars"].setdefault(str(old["tic_id"]), _pending_star())
+    save_roster(home, params, fresh)
+
+
+def reset_rows(home: Path, params: dict) -> None:
+    """The second step: rows.jsonl rewritten without its rows that rest on an archive answer alone
+    or did not match their stored files (``archive``), which are then tried again. The measured
+    rows and the QPP lines stay, and count again for the star-sectors the new roster still runs.
+    Written through a temporary file and a rename (store.replace_lines), so a job killed in the
+    middle leaves the old file. Done twice, it writes the same lines."""
+    path = _path(home, params, "rows")
+    if not path.is_file():
+        return
+    rows, tests = read_record(home, params)
+    kept = [row for row in rows.values() if not row["archive"]]
+    store.replace_lines(path, [_line(value) for value in [*kept, *tests.values()]])
+
+
+def reset(home: Path, params: dict) -> None:
+    """Reset a stored survey that is out of date (too old, or one of its files changed): the roster
+    (reset_roster), then the rows (reset_rows), and only then its result.json discarded, so that
+    until the last step a new job still finds a survey to reset. Each step can be done again, so a
+    job killed between two of them leaves nothing the next job cannot finish."""
+    reset_roster(home, params)
+    reset_rows(home, params)
+    store.discard_run(home, params["survey_run_id"], FILE_NAMES["result"])
+
+
+# ---- one star-sector ----
+
+
+def _row(tic: int, sector: int, status: str, made_at: str, detection: dict | None = None,
+         numbers: dict | None = None) -> dict:
+    """A row of rows.jsonl (ROW_KEYS): ``numbers`` (sector_numbers and cadences) only for a measured
+    row, ``detection`` (rank.read_detection's keys run_id, data_checksum, sha256) when it names
+    one."""
+    row = dict.fromkeys(ROW_KEYS)
+    row.update(tic_id=tic, sector=sector, status=status, made_at=made_at, qpp=[],
+               archive=detection is None or status == rank.MISMATCH)
+    if detection is not None:
+        row.update(detection_run_id=detection["run_id"], data_checksum=detection["data_checksum"],
+                   flares_sha256=detection["sha256"])
+    if numbers is not None:
+        row.update({key: numbers[key] for key in _ROW_NUMBERS})
+    return row
+
+
+def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
+    """The reason a failed detection gives the star-sector, or the error that stops the job, as
+    rank._detection_cannot decides it (no_product is a row here in every mode)."""
+    if exc.code in _ARCHIVE_CODES:
+        raise TaskError("survey_archive", exc.stage, exc.cls) from exc
+    if exc.code in _CANNOT_CODES:
+        return _CANNOT_CODES[exc.code]
+    if exc.code == "library_failed":
+        # A MemoryError or OSError anywhere in the chain is the machine, not the file or the
+        # library, whatever the stage: lightkurve.read wraps every exception as Unreadable.
+        chain, found = machine.failure(exc)
+        if chain:
+            raise machine.stop(TASK, exc, chain, found, tic, sector) from exc
+        return rank.UNREADABLE if exc.stage == "lightkurve.read" else rank.DETECTION_FAILED
+    raise exc
+
+
+def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
+    """Run (or find) the detection of one star-sector, the run a direct detect_flares request
+    gives, and read its flare table into a row. Any exception that is not a TaskError (an OSError of
+    the disk, say) goes through and stops the job."""
+    detection_params = flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]
+    did = detection_params["run_id"]
+    if flares.find_run(home, did) is None:
+        # Only a detection still to be made adds files: a stored one needs no walk over the folder.
+        try:
+            store.check_disk(home, load_config().max_disk_gb)
+        except store.DiskFull as exc:
+            raise TaskError("disk_full", "survey pairs") from exc
+    try:
+        flares.run(detection_params, folder)
+    except TaskError as exc:
+        reason = _detection_cannot(exc, tic, sector)  # or raises what stops the job, with its own stage
+        set_stage("survey pairs")
+        return _row(tic, sector, reason, _stamp(_now(now)))
+    set_stage("survey pairs")
+    detection = rank.read_detection(home, did, None, procedure.FLARE_COLUMNS_READ)
+    if detection["cadences"] <= 0:
+        return _row(tic, sector, rank.NO_CADENCES, _stamp(_now(now)), detection)
+    try:
+        numbers = procedure.sector_numbers(detection["rows"])
+    except ValueError as exc:  # a damaged cell
+        raise rank.Mismatch from exc
+    return _row(tic, sector, procedure.MEASURED, _stamp(_now(now)), detection,
+                {**numbers, "cadences": detection["cadences"]})
+
+
+def _mismatch(home: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
+    """A star-sector whose flare table did not agree with its run twice (a damaged flares.csv, which
+    no second read repairs): the ranking's MISMATCH row, without numbers. It names the detection
+    when the run is there and its table can be hashed, so the table can be looked at."""
+    did = flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]["run_id"]
+    found = flares.find_run(home, did)
+    sha = rank._digest(store.run_dir(home, did) / flares.FILE_NAMES["flares"]) if found is not None else None
+    detection = None
+    if sha is not None:
+        detection = {"run_id": did, "data_checksum": found["provenance"]["data_checksum"], "sha256": sha}
+    return _row(tic, sector, rank.MISMATCH, _stamp(_now(now)), detection)
+
+
+def _pair(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
+    """One star-sector, done once more when its detection went or changed while it was read (a
+    second time stops the job: survey_changed), and a MISMATCH row when its flare table does not
+    agree with its run twice, so a damaged table cannot stop the survey for good."""
+    for attempt in (0, 1):
+        try:
+            return _measure(home, folder, params, tic, sector, now)
+        except rank.Changed as exc:
+            if attempt:
+                raise TaskError("survey_changed", "survey pairs") from exc
+        except rank.Mismatch:
+            if attempt:
+                return _mismatch(home, params, tic, sector, now)
+    raise AssertionError("unreachable")
+
+
+# ---- worker side ----
+
+
+def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
+    """Worker task: survey the stars and write runs/<survey id>/. Returns the result. ``now`` is the
+    clock the stored survey is judged by and the rows are stamped with (tests pass one); by default
+    the time of each call.
+
+    Under the survey's lock (lock_path) for the whole job: a stored survey that is current is
+    returned without writing anything, and one that is not is reset (reset). Then the roster, which
+    goes on from the record; the star-sectors without a finished row, each written to the record as
+    it finishes; and the tables. A job that stops keeps every finished row, and the same request
+    goes on from them."""
+    set_stage("params")
+    params = checked_params(params)
+    config = load_config()
+    home, rid = config.home, params["survey_run_id"]
+    with store.file_lock(lock_path(home, params)):
+        existing = find_run(home, rid, now)
+        if existing is not None:
+            return existing
+        if (store.run_dir(home, rid) / FILE_NAMES["result"]).exists():
+            reset(home, params)
+        # Nothing done by this job yet: the position recorded is an earlier job's until now.
+        save_position(home, params, "roster", 0, len(params["targets"]), None, None)
+        record = roster(home, params, now)
+        to_run, _ = pairs(params, record)
+        rows = current_rows(home, params, to_run)
+        set_stage("survey pairs")
+        done = sum(1 for pair in to_run if pair in rows)
+        for tic, sector in to_run:
+            if (tic, sector) in rows:
+                continue
+            save_position(home, params, "pairs", done, len(to_run), tic, sector)
+            row = _pair(home, folder, params, tic, sector, now)
+            append_row(home, params, row)
+            rows[(tic, sector)] = row
+            done += 1
+        set_stage("survey table")
+        save_position(home, params, "table", done, len(to_run), None, None)
+        # No current() for building_run: the survey's lock keeps every other job of this survey out.
+        with store.building_run(home, rid) as (build, _):
+            return build_tables(build, params, record, rows, _stamp(_now(now)))
+
+
+# ---- the tables ----
+
+
+def _sectors_text(sectors: list[int] | None) -> str:
+    """The sectors asked for as ranges ("1-13, 27"), or their count and span when that is longer
+    than SECTORS_TEXT_MAX."""
+    if sectors is None:
+        return "every sector with a SPOC light curve at the cadence"
+    spans: list[list[int]] = []
+    for sector in sectors:  # sorted and distinct, as prepare() stores them
+        if spans and sector == spans[-1][1] + 1:
+            spans[-1][1] = sector
+        else:
+            spans.append([sector, sector])
+    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+    if len(text) <= SECTORS_TEXT_MAX:
+        return text
+    return f"{len(sectors)} sectors from {sectors[0]} to {sectors[-1]} (provenance.json lists them)"
+
+
+def _candidates(row: dict) -> int:
+    """DECLARATION["qpp_candidates"]: the tested flares of a row with the verdict CANDIDATE only."""
+    return sum(1 for entry in row["qpp"] if entry["verdict"] == qpp_procedure.CANDIDATE)
+
+
+def _sector_row(target: str, row: dict, cadence: int, tested: bool) -> dict:
+    """A row of survey.csv (SURVEY_COLUMNS). A star-sector that is not measured has None, an empty
+    cell, for every number."""
+    measured = row["status"] == procedure.MEASURED
+    days = rank_procedure.observing_days(row["cadences"], cadence) if measured else None
+    out = {"target": target, **{key: row[key] for key in ("tic_id", "sector", "status", "flares", "short_detections")}}
+    out.update(
+        observing_days=days,
+        flares_per_day=row["flares"] / days if measured else None,
+        largest_ed_s=row["largest_ed_s"],
+        largest_amplitude=row["largest_amplitude"],
+        qpp_tested=len(row["qpp"]) if measured and tested else None,
+        qpp_candidates=_candidates(row) if measured and tested else None,
+        **{key: row[key] for key in ("detection_run_id", "data_checksum", "flares_sha256", "made_at")},
+        cadences=row["cadences"],  # for the star's sums; not a column
+    )
+    return out
+
+
+def _star_row(target: str, tic: int | None, also: list[str], sectors: list[dict], own: str, cadence: int,
+              tested: bool) -> dict:
+    """A row of survey_stars.csv (STAR_COLUMNS) from the star's rows of survey.csv: its numbers are
+    sums over its measured sectors, empty when it has none. Its status is "measured" when it has
+    one, else the reason of its first sector, else its own reason ``own``."""
+    measured = [row for row in sectors if row["status"] == procedure.MEASURED]
+    status = procedure.MEASURED if measured else (sectors[0]["status"] if sectors else own)
+    flares_n = sum(row["flares"] for row in measured)
+    days = rank_procedure.observing_days(sum(row["cadences"] for row in measured), cadence) if measured else None
+    return {
+        "target": target,
+        "also_given_as": "; ".join(also) if also else None,
+        "tic_id": tic,
+        "status": status,
+        "sectors_measured": len(measured),
+        "sectors_not_measured": len(sectors) - len(measured),
+        "flares": flares_n if measured else None,
+        "observing_days": days,
+        "flares_per_day": flares_n / days if measured else None,
+        "qpp_tested": sum(row["qpp_tested"] for row in measured) if measured and tested else None,
+        "qpp_candidates": sum(row["qpp_candidates"] for row in measured) if measured and tested else None,
+    }
+
+
+def _plural(n: int, noun: str) -> str:
+    return rank._plural(n, noun)
+
+
+def _warnings(record: dict, first: dict, unresolved: list, merged: list, sector_rows: list[dict]) -> list[str]:
+    """One sentence per kind, with its count, never one per star: the reply stays short for any
+    number of stars."""
+    warnings = []
+    names = [e for e in record["targets"] if e["status"] == RESOLVED and isinstance(validate_target(e["target"]), str)]
+    if names:
+        one = len(names) == 1
+        warnings.append(
+            f"{'One name was' if one else f'{len(names)} names were'} matched to a TIC id by position only, which "
+            "for a cluster or a multiple system can be an arbitrary member (names in the declaration)."
+        )
+    if merged:
+        one = len(merged) == 1
+        warnings.append(
+            f"{_plural(len(merged), 'target')} named a star already in the list and {'is' if one else 'are'} "
+            "counted once, under the first target that named it (also_given_as in survey_stars.csv)."
+        )
+    if unresolved:
+        one = len(unresolved) == 1
+        warnings.append(
+            f"{_plural(len(unresolved), 'name')} did not lead to one TIC star and {'has' if one else 'have'} no "
+            f"star-sector ({procedure.NOT_RESOLVED} in survey_stars.csv)."
+        )
+    listed_none = [star for star in first if record["stars"][str(star)]["status"] == NOT_LISTED]
+    if listed_none:
+        warnings.append(
+            f"The archive listed no light curve at all for {_plural(len(listed_none), 'star')} "
+            f"({procedure.NOT_LISTED} in survey_stars.csv). An empty answer can also come from an archive problem; "
+            "the archive is asked again once the survey is older than the search cache."
+        )
+    skipped = [record["stars"][str(tic)]["skipped_rows"] for tic in first]
+    skipped = [n for n in skipped if n]
+    if skipped:
+        warnings.append(
+            f"The archive answers for {_plural(len(skipped), 'star')} left out {_plural(sum(skipped), 'row')} whose "
+            "sector, cadence or year was missing or not usable."
+        )
+    short = [row["short_detections"] for row in sector_rows if row["short_detections"]]
+    if short:
+        one = sum(short) == 1
+        warnings.append(
+            f"{_plural(sum(short), 'detection')} in {_plural(len(short), 'star-sector')} "
+            f"{'spans' if one else 'span'} {procedure.SHORT_CADENCES} cadences or fewer (short_detections in "
+            "survey.csv). A cosmic ray is an upward spike of one or two cadences, so a detection this short can be "
+            "a cosmic ray or noise and not a flare; flares and flares_per_day include them."
+        )
+    not_measured = sum(1 for row in sector_rows if row["status"] != procedure.MEASURED)
+    if not_measured:
+        one = not_measured == 1
+        warnings.append(
+            f"{_plural(not_measured, 'star-sector')} could not be measured; the status column of survey.csv gives "
+            f"the reason for {'it' if one else 'each'}."
+        )
+    return warnings
+
+
+def _archive_dependent(params: dict, rows: list[dict]) -> bool:
+    """True when the survey rests on an archive answer that can change, so that it goes out of date
+    with the search cache: a star search (all sectors, or two or more named), a name (resolved or
+    not), or a row without a detection or that did not match its stored files (``archive``). A
+    survey of TIC ids in one named sector whose rows all have their detection never does."""
+    return (
+        not _one_sector(params)
+        or any(isinstance(validate_target(target), str) for target in params["targets"])
+        or any(row["archive"] for row in rows)
+    )
+
+
+def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: str) -> dict:
+    """Write survey.csv, survey_stars.csv, provenance.json and result.json into ``build`` from the
+    finished roster ``record`` and ``rows``, {(tic, sector): row} with a row for every star-sector
+    pairs() runs, and return the result. Per-row data is only in the CSV files: result.json lists
+    the first STARS_SHOWN star rows and counts, so both JSON files stay small at the most
+    star-sectors a survey may run."""
+    rid, cadence, tested = params["survey_run_id"], params["cadence"], params["qpp_flares"] > 0
+    to_run, without = pairs(params, record)
+    first, unresolved, merged = star_targets(record)
+    per_star: dict[int, list[dict]] = {tic: [] for tic in first}
+    for tic, sector in sorted([*to_run, *without]):
+        if (tic, sector) in rows:
+            row = rows[(tic, sector)]
+        else:  # a named sector the roster does not list: no call was made for it
+            row = _row(tic, sector, procedure.NO_LIGHT_CURVE, record["stars"][str(tic)]["searched_at"])
+        per_star[tic].append(_sector_row(first[tic]["target"], row, cadence, tested))
+    also: dict[int, list[str]] = {}
+    for later, _, tic in merged:
+        also.setdefault(tic, []).append(later)
+    sector_rows, star_rows = [], []
+    for entry in record["targets"]:  # input order; a merged target has no row of its own
+        tic = entry["tic_id"]
+        if entry["status"] == NOT_RESOLVED:
+            star_rows.append(_star_row(entry["target"], None, [], [], procedure.NOT_RESOLVED, cadence, tested))
+        elif tic in first and first[tic] is entry:
+            listed_none = record["stars"][str(tic)]["status"] == NOT_LISTED
+            own = procedure.NOT_LISTED if listed_none else procedure.NO_LIGHT_CURVE
+            sector_rows += per_star[tic]
+            star_rows.append(_star_row(entry["target"], tic, also.get(tic, []), per_star[tic], own, cadence, tested))
+
+    set_stage("survey table")
+    rank._write_csv(build / FILE_NAMES["sectors"], procedure.SURVEY_COLUMNS, sector_rows)
+    rank._write_csv(build / FILE_NAMES["stars"], procedure.STAR_COLUMNS, star_rows)
+
+    measured = [row for row in sector_rows if row["status"] == procedure.MEASURED]
+    counts = {
+        "targets": len(params["targets"]),
+        "stars": len(first),
+        "merged": len(merged),
+        "not_resolved": len(unresolved),
+        "stars_measured": sum(1 for row in star_rows if row["status"] == procedure.MEASURED),
+        "star_sectors": len(sector_rows),
+        "measured": len(measured),
+        "not_measured": len(sector_rows) - len(measured),
+        "flares": sum(row["flares"] for row in measured),
+        "short_detections": sum(row["short_detections"] for row in measured),
+        "qpp_tested": sum(row["qpp_tested"] for row in measured) if tested else None,
+        "qpp_candidates": sum(row["qpp_candidates"] for row in measured) if tested else None,
+    }
+    stored = [rows[pair] for pair in to_run]
+    stamps = [entry["resolved_at"] for entry in record["targets"] if entry["resolved_at"] is not None]
+    stamps += [star["searched_at"] for star in record["stars"].values() if star["searched_at"] is not None]
+    stamps += [row["made_at"] for row in stored if row["detection_run_id"] is None]  # a product search's answer
+    provenance = {
+        "run_id": rid,
+        "targets": params["targets"],
+        "cadence_s": cadence,
+        "sectors": params["sectors"],
+        "qpp_flares": params["qpp_flares"],
+        "seeds": params["seeds"],
+        "parameters": params["parameters"],
+        "procedure": params["procedure"],
+        "qpp_procedure": params["qpp_procedure"],
+        "libraries": library_versions(),
+        "flare_mcp_version": __version__,
+        "declaration": procedure.DECLARATION,
+        "searched_at_oldest": min(stamps, key=rank._time) if stamps else None,
+        "searched_at_newest": max(stamps, key=rank._time) if stamps else None,
+        "counts": counts,
+    }
+    store.write_atomic(build / FILE_NAMES["provenance"], provenance)
+    names = [FILE_NAMES["sectors"], FILE_NAMES["stars"], FILE_NAMES["provenance"]]
+    qpp_flares = params["qpp_flares"]
+    result = {
+        "summary": (
+            f"survey_flares on {_plural(len(params['targets']), 'target')} ({_plural(len(first), 'star')}) at "
+            f"{cadence} s: {_plural(len(sector_rows), 'star-sector')}, {len(measured)} measured and "
+            f"{counts['not_measured']} not, with {_plural(counts['flares'], 'flare')} in the measured ones "
+            f"({counts['short_detections']} of {procedure.SHORT_CADENCES} cadences or fewer). "
+            + (f"{_plural(counts['qpp_tested'], 'flare')} tested for QPP, {counts['qpp_candidates']} candidates. "
+               if qpp_flares else "No QPP test was asked for. ")
+            + f"Survey id {rid}."
+        ),
+        "counts": counts,
+        "stars": [{key: row[key] for key in procedure.REPLY_STAR_COLUMNS} for row in star_rows[:STARS_SHOWN]],
+        "qpp_candidates": [],
+        "not_shown": {"stars": max(0, len(star_rows) - STARS_SHOWN), "qpp_candidates": counts["qpp_candidates"] or 0},
+        "declaration": procedure.DECLARATION,
+        "caveat": procedure.CAVEAT,
+        "warnings": _warnings(record, first, unresolved, merged, sector_rows),
+        "files": {f"runs/{rid}/{name}": store.sha256_file(build / name) for name in names},
+        "provenance": {
+            "run_id": rid,
+            "targets": len(params["targets"]),
+            "cadence_s": cadence,
+            "sectors": _sectors_text(params["sectors"]),
+            "qpp_flares": qpp_flares,
+            "seeds": params["seeds"],
+            "libraries": provenance["libraries"],
+            "flare_mcp_version": __version__,
+        },
+        "made_at": made_at,
+        "archive_dependent": _archive_dependent(params, stored),
+    }
+    if not valid_result(result, rid):
+        raise RuntimeError("the result does not have the shape valid_result expects")
+    for name, value in ((FILE_NAMES["provenance"], provenance), (FILE_NAMES["result"], result)):
+        # As write_atomic writes them; the store reads back nothing over its limit.
+        if len(json.dumps(value, indent=1)) > store.MAX_JSON_BYTES:
+            raise RuntimeError(f"{name} would be over the size the store reads back")
+    store.write_atomic(build / FILE_NAMES["result"], result)
+    return result
+
+
+# ---- checking a stored survey ----
+
+
+def _valid_counts(counts: object, qpp_flares: int) -> bool:
+    if not isinstance(counts, dict) or tuple(counts) != COUNT_KEYS:
+        return False
+    tested, candidates = counts["qpp_tested"], counts["qpp_candidates"]
+    if not all(_count(counts[key]) for key in COUNT_KEYS[:-2]):
+        return False
+    if qpp_flares:
+        if not (_count(tested) and _count(candidates) and candidates <= tested
+                and tested <= qpp_flares * counts["measured"]):
+            return False
+    elif (tested, candidates) != (None, None):
+        return False
+    return (
+        1 <= counts["targets"] <= allowed_range("max_survey_stars")[1]
+        and counts["targets"] == counts["stars"] + counts["merged"] + counts["not_resolved"]
+        and counts["stars_measured"] <= counts["stars"]
+        and counts["stars_measured"] <= counts["measured"]
+        and counts["measured"] + counts["not_measured"] == counts["star_sectors"]
+        and counts["star_sectors"] <= allowed_range("max_survey_pairs")[1]
+        and counts["short_detections"] <= counts["flares"]
+    )
+
+
+def _valid_star_row(row: object, cadence: int, qpp_flares: int) -> bool:
+    """A row of the result's stars (REPLY_STAR_COLUMNS) as build_tables writes it: a star's numbers
+    when it has a measured sector, and then the rate exactly its flares over its observing days."""
+    if not isinstance(row, dict) or tuple(row) != procedure.REPLY_STAR_COLUMNS:
+        return False
+    target, tic, status, measured = row["target"], row["tic_id"], row["status"], row["sectors_measured"]
+    parsed = validate_target(target)  # a target as prepare() stores it; anything else raises InvalidInput
+    if not (_count(measured) and status in STAR_STATUSES and (status == procedure.MEASURED) == (measured > 0)):
+        return False
+    if (tic is None) != (status == procedure.NOT_RESOLVED) or (tic is not None and not _tic(tic)):
+        return False
+    if (tic != parsed) if isinstance(parsed, int) else (parsed != target):
+        return False
+    numbers = (row["flares"], row["observing_days"], row["flares_per_day"], row["qpp_candidates"])
+    if not measured:
+        return all(value is None for value in numbers)
+    flares_n, days, rate, candidates = numbers
+    return (
+        _count(flares_n)
+        and rank._positive(days)
+        and rank._cadences_of(days, cadence) is not None
+        and type(rate) is float and rate == flares_n / days
+        and (_count(candidates) if qpp_flares else candidates is None)
+    )
+
+
+def _valid_files(files: object, rid: str) -> bool:
+    """Every file of the survey but result.json, each with its sha256."""
+    if not isinstance(files, dict):
+        return False
+    names = []
+    for name, sha in files.items():
+        match = _FILE_RE.fullmatch(name) if isinstance(name, str) else None
+        if match is None or match.group(1) != rid or not (isinstance(sha, str) and _SHA_RE.fullmatch(sha)):
+            return False
+        names.append(match.group(2))
+    return sorted(names) == sorted(FILE_NAMES[key] for key in ("sectors", "stars", "provenance"))
+
+
+def _valid_provenance(prov: object, rid: str) -> bool:
+    """result.json's compact provenance: the number of targets, never their list."""
+    if not isinstance(prov, dict) or tuple(prov) != _RESULT_PROV_KEYS:
+        return False
+    qpp_flares, seeds, libraries = prov["qpp_flares"], prov["seeds"], prov["libraries"]
+    return (
+        prov["run_id"] == rid
+        and _count(prov["targets"]) and 1 <= prov["targets"] <= allowed_range("max_survey_stars")[1]
+        and type(prov["cadence_s"]) is int and prov["cadence_s"] in rank_procedure.CADENCES
+        and rank._text(prov["sectors"], SECTORS_TEXT_MAX)
+        and type(qpp_flares) is int and 0 <= qpp_flares <= allowed_range("max_survey_qpp_flares")[1]
+        and (qpp_flares == 0 or prov["cadence_s"] == int(qpp_procedure.CADENCE_S))
+        and (seeds is None if qpp_flares == 0 else
+             type(seeds) is int and 1 <= seeds <= allowed_range("qpp_seeds_max")[1])
+        and isinstance(libraries, dict) and len(libraries) <= _LIBRARIES_MAX
+        and all(flares._valid_library(name, entry) for name, entry in libraries.items())
+        and rank._text(prov["flare_mcp_version"], 100)
+    )
+
+
+def valid_result(result: object, rid: str) -> bool:
+    """True if ``result`` has exactly the shape run() writes, for survey ``rid``, with every text
+    under its stated maximum and its numbers agreeing with each other. What it accepts, the reply
+    can show."""
+    try:
+        validate_run_id(rid)
+        if not isinstance(result, dict) or set(result) != RESULT_KEYS:
+            return False
+        prov, counts, stars, hidden = result["provenance"], result["counts"], result["stars"], result["not_shown"]
+        warnings = result["warnings"]
+        if not (_valid_provenance(prov, rid) and _valid_counts(counts, prov["qpp_flares"])):
+            return False
+        cadence, qpp_flares = prov["cadence_s"], prov["qpp_flares"]
+        star_rows = counts["stars"] + counts["not_resolved"]
+        if not (isinstance(stars, list) and all(_valid_star_row(row, cadence, qpp_flares) for row in stars)):
+            return False
+        if not (isinstance(hidden, dict) and tuple(hidden) == NOT_SHOWN_KEYS and all(map(_count, hidden.values()))):
+            return False
+        ok = (
+            _text(result["summary"], SUMMARY_MAX) and rank._unescaped(result["summary"])
+            and counts["targets"] == prov["targets"]
+            and len(stars) == min(STARS_SHOWN, star_rows)
+            and len({row["target"] for row in stars}) == len(stars)
+            and hidden["stars"] == star_rows - len(stars)
+            # QPP candidates are listed only once QPP tests are run, which this version does not do.
+            and result["qpp_candidates"] == []
+            and hidden["qpp_candidates"] == (counts["qpp_candidates"] or 0)
+            and result["declaration"] == procedure.DECLARATION
+            and result["caveat"] == procedure.CAVEAT
+            and isinstance(warnings, list)
+            and len(warnings) <= WARNINGS_MAX
+            and all(_text(w, WARNING_MAX) and rank._unescaped(w) for w in warnings)
+            and sum(map(len, warnings)) <= WARNINGS_TOTAL_MAX
+            and _valid_files(result["files"], rid)
+            and _time(result["made_at"]) is not None
+            and type(result["archive_dependent"]) is bool
+            # A name that was not resolved is an archive answer (_archive_dependent).
+            and (result["archive_dependent"] or counts["not_resolved"] == 0)
+            and rank._plain_texts(result)
+        )
+        return bool(ok) and bool(json.dumps(result, allow_nan=False).encode("ascii"))
+    # OverflowError: math.isfinite of an integer too large for a float, which JSON can hold.
+    except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError):
+        return False
+
+
+def is_current(result: dict, home: Path, now: datetime | None = None, check_age: bool = True) -> bool:
+    """With ``check_age``, a survey that rests on an archive answer (archive_dependent) is younger
+    than the search cache, counted from when its tables were made (made_at); every file it lists
+    has the sha256 recorded for it; and last, its result.json must still be ``result``: a job that
+    finds the survey out of date discards that file before it works on the survey again."""
+    if check_age and result["archive_dependent"] and not rank._fresh(result["made_at"], _now(now),
+                                                                    load_config().search_cache_days):
+        return False
+    if not all(rank._digest(home / name) == sha for name, sha in result["files"].items()):
+        return False
+    rid = result["provenance"]["run_id"]
+    return store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"]) == result
+
+
+def _read_run(home: Path, rid: str, now: datetime | None, check_age: bool) -> dict | None:
+    result = store.read_json(store.run_dir(home, rid) / FILE_NAMES["result"])
+    if valid_result(result, rid) and is_current(result, home, now, check_age):
+        return result
+    return None
+
+
+def find_run(home: Path, rid: str, now: datetime | None = None, check_age: bool = True) -> dict | None:
+    """The finished survey ``rid`` if it is valid and current (is_current, judged at ``now``, by
+    default the time of the call); looked for once more under the swap lock when missing, as for
+    the other tasks. ``check_age`` False leaves out only its age, for the job that made it
+    (job_outcome)."""
+    found = _read_run(home, rid, now, check_age)
+    if found is None:
+        with store.file_lock(store.swap_lock(home, rid), shared=True):
+            found = _read_run(home, rid, now, check_age)
+    return found

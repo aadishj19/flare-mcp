@@ -650,10 +650,10 @@ def _read_table(home: Path, finder, rid: str, name: str, columns: tuple) -> tupl
     return first, rows, hashlib.sha256(data).hexdigest()
 
 
-def _detection(home: Path, did: str, checksum: str | None) -> dict:
-    """The detection run's flare rows, cadences after cleaning, data checksum and table digest."""
-    found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"],
-                                   procedure.FLARE_COLUMNS_READ)
+def _detection(home: Path, did: str, checksum: str | None, columns: tuple = procedure.FLARE_COLUMNS_READ) -> dict:
+    """The detection run's flare rows, cadences after cleaning, data checksum and table digest.
+    The flare table must have every column of ``columns``."""
+    found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"], columns)
     # A table cut short or grown disagrees with the detection's own count. find_run has already
     # checked that count against the detection's top_flares.
     if len(rows) != found["flares_total"]:
@@ -667,6 +667,21 @@ def _detection(home: Path, did: str, checksum: str | None) -> dict:
         raise _Mismatch
     return {"run_id": did, "data_checksum": prov["data_checksum"], "sha256": sha, "rows": rows,
             "cadences": cleaned[-1]["cadences_out"]}
+
+
+# The reader of a detection's flare table for survey_flares (tasks/survey.py), which reads the
+# tables of its detections the way the ranking does. Public names of their own, so that the
+# ranking's private ones, and the tests that patch them, stay as they are.
+Changed = _Changed
+Mismatch = _Mismatch
+
+
+def read_detection(home: Path, run_id: str, checksum: str | None, columns: tuple) -> dict:
+    """The detection run ``run_id`` as the ranking reads it (_detection): {run_id, data_checksum,
+    sha256 of flares.csv, rows of flares.csv as text, cadences left after cleaning}. The table must
+    have every column of ``columns`` and agree with its run, else Mismatch; Changed when the run goes
+    or changes while it is read, or (``checksum`` not None) its data checksum is not ``checksum``."""
+    return _detection(home, run_id, checksum, columns)
 
 
 def _outcome(tic: int, sector: int, record: dict, detection: dict | None = None, crid: str | None = None,
