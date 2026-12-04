@@ -1587,31 +1587,35 @@ def _duration(seconds: float) -> str:
 _SURVEY_TABLE_S = 10
 
 
-def _survey_wait(estimate: float | None, limit: float, elapsed: float | None) -> tuple[str, str | None]:
+def _survey_wait(estimate: float | None, limit: float, elapsed: float | None) -> tuple[str, str]:
     """The one place that says when to check a survey job, in every phase: after ``estimate`` (the
     time of what is left) or the time left before the job's ``limit`` (``elapsed`` seconds of it
-    are gone), whichever is shorter, in seconds under a minute. With it, a sentence when the limit
-    comes first: that the job stops at it before that, or, with no time left, that it is at it.
-    ("", None) when the estimate is not known and there is time left."""
-    remaining = max(0.0, limit - (elapsed or 0.0))
+    are gone), whichever is shorter, in seconds under a minute (a fraction of a second is 1 s).
+    With it, a sentence when the limit comes first: that the job stops at it before that. With no
+    time left at all, the job is at its limit and its worker is stopped within
+    executor.KILL_AFTER_S, so the check is after that long, not every second. When the estimate is
+    not known, the check is after the time left and there is no sentence."""
+    remaining = limit - (elapsed or 0.0)
     again = f"calling {survey.TASK} again with the same arguments continues with what is done"
-    if remaining < 1:
-        return f"The job is at its time limit of {limit:g} s and stops, and then {again}", "after about 1 s"
-    if estimate is None:
-        return "", None
-    wait = min(estimate, remaining)
-    first = estimate > remaining  # the limit comes before the end of what is left
+    if remaining <= 0:
+        kill = executor.KILL_AFTER_S
+        return (f"The job is at its time limit of {limit:g} s and is stopped within {kill:g} s, and then {again}",
+                f"after about {kill:g} s")
+    wait = remaining if estimate is None else min(estimate, remaining)
+    first = estimate is not None and estimate > remaining  # the limit comes before the end of what is left
     sentence = f"The job stops at its time limit of {limit:g} s before that, and {again}" if first else ""
-    return sentence,f"after about {_duration(wait) if wait >= 60 else f'{max(1, int(wait))} s'}"
+    return sentence, f"after about {_duration(wait) if wait >= 60 else f'{max(1, int(wait))} s'}"
 
 
 def _survey_run_time(params: dict | None, workers: int | None, time_limit: float | None = None,
-                     elapsed: float | None = None) -> tuple[str, str]:
+                     elapsed: float | None = None, searched: int = 0) -> tuple[str, str]:
     """The times of a survey by part (survey.expected_run_time_s): its archive searches, a detection
     not stored yet and a QPP test; the total when the sectors were named, and the searches alone
     when not (the star-sectors are known only after them), with the detections said to come on top
-    and that a job stopped at its time limit goes on when called again. When to check, and whether
-    the job stops at its time limit first, from _survey_wait (``elapsed`` seconds of the job gone)."""
+    and that a job stopped at its time limit goes on when called again. In the roster of a running
+    job, ``searched`` targets are done, and only the searches of the others are counted. When to
+    check, and whether the job stops at its time limit first, from _survey_wait (``elapsed``
+    seconds of the job gone)."""
     config = load_config()
     workers = workers or config.worker_processes
     limit = time_limit or config.job_time_limit_s
@@ -1619,16 +1623,18 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
         text = (f"about {survey.SEARCH_S} s for each star's archive search and about {rank.DETECTION_S} s for each "
                 "star-sector whose detection is not stored yet, a rough estimate, plus the QPP tests when asked for")
         sentence, check = _survey_wait(None, limit, elapsed)
-        return (f"{text}. {sentence}" if sentence else text), check or (
-            f"after about {rank.DETECTION_S} s for each star-sector")
+        return (f"{text}. {sentence}" if sentence else text), check
     targets, sectors, tests = params["targets"], params["sectors"], params["qpp_flares"]
-    names = sum(1 for target in targets if isinstance(validate_target(target), str))
+    left = " left" if searched else ""
+    names = sum(1 for target in targets[searched:] if isinstance(validate_target(target), str))
     one_sector = sectors is not None and len(sectors) == 1
-    searches = names if one_sector else len(targets)
+    searches = names if one_sector else len(targets[searched:])
     if searches:
         what = ("name lookup", "name lookups") if one_sector else ("archive search", "archive searches")
         each = f"the {what[0]}" if searches == 1 else f"each of the {searches} {what[1]}"
-        text = f"about {survey.SEARCH_S} s for {each}, "
+        text = f"about {survey.SEARCH_S} s for {each}{left}, "
+    elif searched:
+        text = "no archive search left, "
     else:
         text = "no archive search (one sector is named and every target is a TIC id), "
     text += f"about {rank.DETECTION_S} s for each star-sector whose detection is not stored yet"
@@ -1641,11 +1647,15 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
         pairs = len(targets) * len(sectors)
         total = survey.expected_run_time_s(searches, pairs, tests, params["seeds"], workers)
         text += f". For the {_plural(pairs, 'star-sector')} asked for, at most about {_duration(total)}"
-    else:
+    elif searches:
         total = survey.expected_run_time_s(searches, 0)
-        text += (f". The archive search{'' if searches == 1 else 'es'} take{'s' if searches == 1 else ''} about "
-                 f"{_duration(total)}. How many star-sectors there are is not known before the searches, and their "
-                 f"detections, about {rank.DETECTION_S} s each, come on top")
+        text += (f". The archive search{'' if searches == 1 else 'es'}{left} take{'s' if searches == 1 else ''} "
+                 f"about {_duration(total)}. How many star-sectors there are is not known before the searches, and "
+                 f"their detections, about {rank.DETECTION_S} s each, come on top")
+    else:  # the roster has searched every star: the check is after one detection, not at once
+        total = rank.DETECTION_S
+        text += (f". The archive searches are done, and the detections of the star-sectors they found, about "
+                 f"{rank.DETECTION_S} s each, come on top")
     sentence, check = _survey_wait(total, limit, elapsed)
     if sentence:
         text += f". {sentence}"
@@ -1661,17 +1671,21 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
 def _survey_time_left(home, params: dict | None, workers: int | None, time_limit: float | None,
                       started: float | None, elapsed: float | None = None, running: bool = True) -> tuple[str, str]:
     """For a live survey job, what is left in words and when to check (_survey_wait), ``elapsed``
-    seconds of the job gone. Past the roster of a ``running`` job (position.json written by this
-    job): at its star-sectors (phase "pairs"), the time of those left, each as a detection not
-    stored yet with its QPP tests (survey.expected_run_time_s); at its tables, a few seconds
-    (_SURVEY_TABLE_S). Otherwise the estimate made at the start (_survey_run_time)."""
+    seconds of the job gone. From the position of a ``running`` job (position.json written by this
+    job): in its roster, the estimate made at the start with only the searches of the targets not
+    done yet (_survey_run_time); at its star-sectors (phase "pairs"), the time of those left, each
+    as a detection not stored yet with its QPP tests (survey.expected_run_time_s); at its tables, a
+    few seconds (_SURVEY_TABLE_S). Otherwise, and at star-sectors of no known total, the estimate
+    made at the start."""
     config = load_config()
     workers, limit = workers or config.worker_processes, time_limit or config.job_time_limit_s
     position = survey.progress(home, params, started) if params and running else None
-    if position is None or position["phase"] == "roster" or position["total"] is None:
-        return _survey_run_time(params, workers, limit, elapsed)
-    if position["phase"] == "table":
+    if position is not None and position["phase"] == "table":
         text, estimate = "a few seconds left, for writing the tables", _SURVEY_TABLE_S
+    elif position is None or position["total"] is None:
+        return _survey_run_time(params, workers, limit, elapsed)
+    elif position["phase"] == "roster":
+        return _survey_run_time(params, workers, limit, elapsed, position["done"])
     else:
         left = position["total"] - position["done"]
         estimate = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
@@ -1774,12 +1788,14 @@ async def survey_flares(
     Disk: every star-sector keeps its downloaded light curve and its detection run, as a
     detect_flares call does, so that each row can be checked. A download is about 2 MB at 120 s
     and 11.5 MB at 20 s (measured on TESS files); the run's own files come on top, about 2.5 MB
-    at 120 s (measured on two stars of sector 1) and not yet measured at 20 s. So the default
-    limit of 5 GB (FLARE_MCP_MAX_DISK_GB) holds on the order of 1000 star-sectors at 2-minute
-    cadence and 300 at 20 s: the 100-star example needs about 0.5 GB, the 1000-star one about 5 GB
-    and the largest survey about 50 GB. Raise FLARE_MCP_MAX_DISK_GB before a larger survey. A job
-    that reaches the limit stops (disk_full), and the call is refused while the folder is at or
-    over the limit; raise it or free space, then call again to continue.
+    at 120 s (measured on two stars of sector 1) and 6.7 MB at 20 s, plus about 0.8 MB for each
+    QPP test (measured on one star-sector, AU Mic in sector 27: about 17 MB with its 10.6 MB
+    download). So the default limit of 5 GB (FLARE_MCP_MAX_DISK_GB) holds on the order of 1000
+    star-sectors at 2-minute cadence and 300 at 20 s without QPP tests: the 100-star example needs
+    about 0.5 GB, the 1000-star one about 5 GB and the largest survey about 50 GB. Raise
+    FLARE_MCP_MAX_DISK_GB before a larger survey. A job that reaches the limit stops (disk_full),
+    and the call is refused while the folder is at or over the limit; raise it or free space, then
+    call again to continue.
 
     Always a background job; the reply gives the job id and the expected run time. The job runs
     by itself on this machine and keeps running if the client is closed. Do not call get_job in a

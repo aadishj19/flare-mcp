@@ -17,7 +17,8 @@ folder, so that calling again with the same arguments goes on with what is left:
                    with the sectors the archive listed for it; written after every star
     rows.jsonl     one line per finished star-sector, and one per finished QPP test
     position.json  where the request's last job got to, for get_job
-    built.json     when tables were last built from this record (made_at), written with them
+    built.json     when tables were last built from this record (made_at), written with them, and
+                   whether a job changed the record since
 
 Each file is read with strict shape checks. A file, or a line, that fails them counts as absent:
 that part of the work is done again, and it is never an error.
@@ -139,8 +140,10 @@ _ARCHIVE_CODES = ("search_failed", "download_failed", "download_incomplete")
 # failed in a row goes up by one at a star's first failed star-sector (its later ones add nothing),
 # and is set back to zero only when every star-sector of a star that the job tried finished without
 # such a failure; a star with a row for each of its star-sectors, so nothing tried, neither adds nor
-# clears. When the count reaches this the job stops at once, so that an archive that is down costs a
-# few time-outs, not one per star-sector.
+# clears. When the count reaches this the job stops at once, so that an archive that is down costs
+# at most the time-outs of the unfinished star-sectors of this many stars (each of a star's
+# unfinished star-sectors is tried before the count moves on to the next star), not one per
+# star-sector of the survey.
 ARCHIVE_FAILURES_IN_A_ROW = 3
 # The verdict of a QPP test: test_qpp's, or the reason the light curve could not be read for it.
 QPP_VERDICTS = (*qpp_procedure.VERDICTS, procedure.QPP_UNREADABLE)
@@ -193,8 +196,9 @@ PHASES = ("roster", "pairs", "table")
 _POSITION_KEYS = {"phase", "done", "total", "tic_id", "sector", "job"}
 # The start stamp of the job this process runs, which run() reads before anything else.
 _job: list[float | None] = [None]
-# When the record's tables were last built: their made_at, and whether they rest on an archive answer.
-_BUILT_KEYS = {"made_at", "archive_dependent"}
+# When the record's tables were last built: their made_at, whether they rest on an archive answer,
+# and whether a job changed the record since (run()).
+_BUILT_KEYS = {"made_at", "archive_dependent", "changed"}
 
 # The small checks of the ranking's record, which the survey's record shares.
 _count, _tic, _sector, _run_id, _time = rank._count, rank._tic, rank._sector, rank._run_id, rank._time
@@ -544,19 +548,23 @@ def progress(home: Path, params: dict, started: float | None = None) -> dict | N
 
 
 def read_built(home: Path, params: dict) -> dict | None:
-    """When tables were last built from the request's record, {made_at, archive_dependent}, or None
-    when no table was built from it since it was started or reset, or the file has the wrong shape."""
+    """When tables were last built from the request's record, {made_at, archive_dependent,
+    changed}, or None when no table was built from it since it was started or reset, or the file
+    has the wrong shape. What each field decides is in run()."""
     saved = store.read_json(_path(home, params, "built"))
-    if not (isinstance(saved, dict) and set(saved) == _BUILT_KEYS and type(saved["archive_dependent"]) is bool):
+    if not (isinstance(saved, dict) and set(saved) == _BUILT_KEYS and type(saved["archive_dependent"]) is bool
+            and type(saved["changed"]) is bool):
         return None
     return saved if _time(saved["made_at"]) is not None else None
 
 
 def _record_changes(home: Path, params: dict) -> None:
-    """Called before a job changes the record (the roster or rows.jsonl) outside a reset:
-    built.json removed, so that tables built before do not keep their made_at for a record that
-    changed since, also when this job stops before its own tables."""
-    _path(home, params, "built").unlink(missing_ok=True)
+    """Called before a job changes the record (the roster or rows.jsonl) outside a reset: built.json
+    kept, with ``changed`` set (run() says why). Written atomically and only when it is not set
+    yet, so a job writes it at most once."""
+    built = read_built(home, params)
+    if built is not None and not built["changed"]:
+        store.write_atomic(_path(home, params, "built"), {**built, "changed": True})
 
 
 def _pending(record: dict) -> bool:
@@ -711,8 +719,8 @@ def _line(value: dict) -> str:
 
 
 def append_row(home: Path, params: dict, row: dict) -> None:
-    """Add a finished star-sector to rows.jsonl, after built.json is removed (_record_changes).
-    The row must have the shape valid_row() accepts."""
+    """Add a finished star-sector to rows.jsonl, after built.json is marked changed
+    (_record_changes). The row must have the shape valid_row() accepts."""
     if not valid_row(row, params):
         raise RuntimeError("the row does not have the shape valid_row expects")
     _record_changes(home, params)
@@ -720,8 +728,8 @@ def append_row(home: Path, params: dict, row: dict) -> None:
 
 
 def append_qpp(home: Path, params: dict, line: dict) -> None:
-    """Add a finished QPP test to rows.jsonl, after built.json is removed (_record_changes). The
-    line must have the shape valid_qpp_line() accepts."""
+    """Add a finished QPP test to rows.jsonl, after built.json is marked changed (_record_changes).
+    The line must have the shape valid_qpp_line() accepts."""
     if not valid_qpp_line(line, params):
         raise RuntimeError("the QPP line does not have the shape valid_qpp_line expects")
     _record_changes(home, params)
@@ -930,12 +938,8 @@ def reset_rows(home: Path, params: dict) -> None:
 def reset(home: Path, params: dict) -> None:
     """Reset a stored survey that is out of date (too old, or one of its files changed): the roster
     (reset_roster), then the rows (reset_rows), then its result.json discarded, and only then
-    built.json removed, so that no table counts as built from the record any more. Before the
-    discard a new job still finds the result.json and resets again. When result.json was gone
-    before the reset, the reset is due because built.json is too old, and built.json stays until
-    the last step, so a new job resets again then too. A job removes built.json before that only
-    after it found no reset due, or finished one (run()). Each step can be done again, so a job
-    that is killed or fails between two of them leaves nothing the next job cannot finish."""
+    built.json removed, so that no table counts as built from the record any more. Each step can
+    be done again; what a job killed between two of them leaves is in run()."""
     reset_roster(home, params)
     reset_rows(home, params)
     store.discard_run(home, params["survey_run_id"], FILE_NAMES["result"])
@@ -1194,11 +1198,36 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     star-sectors, any such failure stops the job with survey_archive and the first star-sector
     that failed, which position.json names; no table is built.
 
-    built.json is removed before this job first changes the record: before the roster asks the
-    archive anything (something in it is pending) and before a row or a QPP test is appended
-    (append_row, append_qpp); reset() removes it last. The tables keep the made_at of the tables
-    last built from the record only when built.json is still there when they are built and they
-    rest on the archive as those did (archive_dependent); otherwise they are stamped now."""
+    built.json, which this function owns, is {made_at, archive_dependent, changed}: the made_at of
+    the tables last built from the record, by which the age of its archive answers is judged,
+    whether those tables rest on an archive answer, and whether a job changed the record since.
+    Before this job first changes the record (before the roster asks the archive anything, when
+    something in it is pending, and before a row or a QPP test is appended), _record_changes sets
+    ``changed``; the file stays. The reset by age reads made_at and archive_dependent whatever
+    ``changed`` says. The tables keep the old made_at only when built.json is there, ``changed``
+    is false and they rest on the archive as those did; otherwise they are stamped now. A build
+    writes a fresh built.json with ``changed`` false; reset() removes it last. So:
+
+    - never built (no built.json, or one of another shape): no reset by age; the job goes on from
+      the record and its tables are stamped now.
+    - built and current: find_run returns the stored survey; nothing is written.
+    - built and too old (archive_dependent and made_at past the search cache): reset, whether
+      result.json is there or not, and also when ``changed`` is true.
+    - result.json deleted while young, record untouched: no reset, nothing asked, the tables
+      built again with the original made_at.
+    - a job changed the record (``changed`` true) and stopped before its tables: the next job
+      while made_at is young adds what is missing and stamps its tables now; the next job once
+      made_at is old resets, since made_at is still the only time the record's answers are judged
+      by (a job that searched again before it stopped is reset too, one search more than needed,
+      never an old answer under a new made_at).
+    - killed in reset(): after reset_roster or reset_rows, result.json is there or made_at is too
+      old, so the next job resets again. After the discard, built.json is there: when it is too
+      old the next job resets again; when it is young (the reset was for a changed file), the
+      roster has every star pending, so the next job sets ``changed`` and asks the archive again
+      before its tables, which are stamped now.
+    - FLARE_MCP_SEARCH_CACHE_DAYS=0: every archive-dependent built.json is too old at once, but a
+      job decides on a reset once, at its start, and the reset removes built.json, so it builds
+      after one reset; job_outcome delivers its survey without judging the age."""
     set_stage("params")
     params = checked_params(params)
     _job[0] = _job_started(folder)
@@ -1255,9 +1284,8 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
             raise exc
         set_stage("survey table")
         save_position(home, params, "table", done, len(to_run), None, None)
-        # built.json is still there only when the record did not change since those tables were built.
         built = read_built(home, params)
-        same = built is not None and built["archive_dependent"] == _archive_dependent(
+        same = built is not None and not built["changed"] and built["archive_dependent"] == _archive_dependent(
             params, [rows[pair] for pair in to_run])
         made_at = built["made_at"] if same else _stamp(_now(now))
         # No current() for building_run: the survey's lock keeps every other job of this survey out.
@@ -1265,7 +1293,8 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
             result = build_tables(build, params, record, rows, made_at)
             # Before the tables are put in place, so that tables are never there without it.
             store.write_atomic(_path(home, params, "built"),
-                               {"made_at": made_at, "archive_dependent": result["archive_dependent"]})
+                               {"made_at": made_at, "archive_dependent": result["archive_dependent"],
+                                "changed": False})
         return result
 
 

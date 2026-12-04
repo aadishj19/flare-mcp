@@ -207,8 +207,10 @@ async def test_the_tool_description_states_the_times_the_disk_and_the_no_polling
                   "without a named sector 3.3 hours more of searching", "10000 star-sectors, about 70 hours"):
         assert times in text, times
     for disk in ("A download is about 2 MB at 120 s and 11.5 MB at 20 s (measured on TESS files)",
-                 "about 2.5 MB at 120 s (measured on two stars of sector 1) and not yet measured at 20 s",
-                 "holds on the order of 1000 star-sectors at 2-minute cadence and 300 at 20 s",
+                 "about 2.5 MB at 120 s (measured on two stars of sector 1) and 6.7 MB at 20 s, plus about 0.8 MB "
+                 "for each QPP test (measured on one star-sector, AU Mic in sector 27: about 17 MB with its 10.6 MB "
+                 "download)",
+                 "holds on the order of 1000 star-sectors at 2-minute cadence and 300 at 20 s without QPP tests",
                  "Raise FLARE_MCP_MAX_DISK_GB before a larger survey",
                  "the call is refused while the folder is at or over the limit"):
         assert disk in text, disk
@@ -302,15 +304,20 @@ def test_the_time_left_of_a_survey_job_is_capped_by_the_time_before_its_limit(is
                     "work is stored takes about a second. The job stops at its time limit of 3600 s before that, and "
                     "calling survey_flares again with the same arguments continues with what is done")
     assert check == "after about 10 minutes"
-    # Under a minute left before the limit: the check in seconds, rounded down.
+    # Under a minute left before the limit: the check in seconds, rounded down, and a fraction of a
+    # second left is 1 s, before the limit.
     text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, 59.5)
     assert "The job stops at its time limit of 65 s before that" in text and check == "after about 5 s"
-    # No time left: the job is at its limit, and the same call goes on from what is done.
+    text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, 64.5)
+    assert "The job stops at its time limit of 65 s before that" in text and check == "after about 1 s"
+    # No time left: the job is at its limit and its worker is stopped within executor.KILL_AFTER_S,
+    # the check is after that long, and the same call goes on from what is done.
+    monkeypatch.setattr(executor, "KILL_AFTER_S", 45.0)
     for elapsed in (65, 70):
         text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, elapsed)
-        assert text.endswith(". The job is at its time limit of 65 s and stops, and then calling survey_flares again "
-                             "with the same arguments continues with what is done")
-        assert "before that" not in text and check == "after about 1 s"
+        assert text.endswith(". The job is at its time limit of 65 s and is stopped within 45 s, and then calling "
+                             "survey_flares again with the same arguments continues with what is done")
+        assert "before that" not in text and check == "after about 45 s"
     # Two left (50 s), which fit in the time left.
     survey.save_position(isolated_home, params, "pairs", 198, 200, 100, 11)
     text, check = server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000)
@@ -321,13 +328,30 @@ def test_the_time_left_of_a_survey_job_is_capped_by_the_time_before_its_limit(is
         "a few seconds left, for writing the tables", "after about 10 s")
     text, check = server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3596)
     assert "The job stops at its time limit of 3600 s before that" in text and check == "after about 4 s"
-    # In the roster, and for a job not running yet, the estimate made at the start (100 searches and
-    # 200 star-sectors, 6200 s) against the 200 s left.
+    # At its tables with no known total: the tables are being written all the same.
+    survey.save_position(isolated_home, params, "table", 0, None, None, None)
+    assert server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000) == (
+        "a few seconds left, for writing the tables", "after about 10 s")
+    # In the roster, the estimate made at the start with the searches of the 50 targets left (600 s)
+    # and 200 star-sectors (5000 s); for a job not running yet, with all 100 searches. Both against
+    # the 200 s left.
     survey.save_position(isolated_home, params, "roster", 50, 100, 51, None)
-    for running, started in ((True, 5.0), (False, None)):
+    for running, started, searches in ((True, 5.0, "50 archive searches left"), (False, None, "100 archive searches")):
         text, check = server._survey_time_left(isolated_home, params, 1, 7200, started, 7000, running)
-        assert text.startswith("about 12 s for each of the 100 archive searches")
+        assert text.startswith(f"about 12 s for each of the {searches}, ")
         assert "The job stops at its time limit of 7200 s before that" in text and check == "after about 3 minutes"
+    # Without named sectors: 10 of 300 searches left take 2 minutes, not the 60 minutes of all 300,
+    # and the detections still come on top.
+    every = survey.prepare([f"TIC {i}" for i in range(1, 301)], 120, None, 0)["params"]
+    survey.save_position(isolated_home, every, "roster", 290, 300, 291, None)
+    text, check = server._survey_time_left(isolated_home, every, 1, 7200, 5.0, 0)
+    assert text.startswith("about 12 s for each of the 10 archive searches left, ")
+    assert ". The archive searches left take about 2 minutes. How many star-sectors there are is not known before " \
+           "the searches, and their detections, about 25 s each, come on top." in text
+    assert check == "after about 2 minutes"
+    # The job's parameters cannot be read: the check is at the time left before the limit.
+    text, check = server._survey_time_left(isolated_home, None, 1, 3600, 5.0, 3000)
+    assert text.startswith("about 12 s for each star's archive search") and check == "after about 10 minutes"
 
 
 @pytest.mark.anyio
@@ -386,8 +410,8 @@ def test_the_run_time_gives_each_part_and_compares_the_total_with_the_time_limit
                          "continues with what is done") and check == "after about 60 minutes"
     text, _ = server._run_time(survey.TASK, survey.prepare(["Star A"], 120, [5], 0)["params"], 8, 3600)
     assert text.startswith("about 12 s for the name lookup, ")
-    text, check = server._run_time(survey.TASK, None, 8)
-    assert text.startswith("about 12 s for each star's archive search") and check.endswith("for each star-sector")
+    text, check = server._run_time(survey.TASK, None, 8, 3600)
+    assert text.startswith("about 12 s for each star's archive search") and check == "after about 60 minutes"
 
 
 @pytest.mark.anyio

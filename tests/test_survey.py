@@ -1128,19 +1128,21 @@ def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_a
     assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6)) == first
     assert rf.calls(isolated_home) == asked
     # A built.json of the wrong shape counts as absent: the record is taken as unfinished.
-    result_file.unlink()
-    store.write_atomic(path_of(isolated_home, params, "built"),
-                       {"made_at": "2026-12-01T12:00:00", "archive_dependent": True})  # no offset
-    assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6))["made_at"] == (
-        "2026-12-07T12:00:00+00:00")
-    assert rf.calls(isolated_home) == asked
+    for wrong in ({"made_at": "2026-12-01T12:00:00", "archive_dependent": True, "changed": False},  # no offset
+                  {"made_at": "2026-12-01T12:00:00+00:00", "archive_dependent": True}):  # no "changed"
+        result_file.unlink()
+        store.write_atomic(path_of(isolated_home, params, "built"), wrong)
+        assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6))["made_at"] == (
+            "2026-12-07T12:00:00+00:00")
+        assert rf.calls(isolated_home) == asked
     # Removed once older than the search cache: the record is reset and its archive answers asked again.
     result_file.unlink()
     shutil.rmtree(isolated_home / "mast" / "searches")
     later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=14))
     assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
     assert later["made_at"] == "2026-12-15T12:00:00+00:00"
-    assert survey.read_built(isolated_home, params) == {"made_at": later["made_at"], "archive_dependent": True}
+    assert survey.read_built(isolated_home, params) == {
+        "made_at": later["made_at"], "archive_dependent": True, "changed": False}
 
 
 @pytest.mark.parametrize("step", ["reset_roster", "reset_rows"])
@@ -1188,7 +1190,8 @@ def test_tables_built_again_keep_their_made_at_only_when_nothing_was_added_to_th
     params, one = surveyed(isolated_home, ["TIC 101"], sectors=[11], now=T0)
     assert not one["archive_dependent"]
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
-    store.write_atomic(path_of(isolated_home, params, "built"), {"made_at": one["made_at"], "archive_dependent": True})
+    store.write_atomic(path_of(isolated_home, params, "built"),
+                       {"made_at": one["made_at"], "archive_dependent": True, "changed": False})
     assert survey.run(params, isolated_home.parent / "job", later)["made_at"] == "2026-12-02T12:00:00+00:00"
     # A roster with a star to search again (a reset that stopped before it removed built.json) and no
     # row to make: the tables are of now too.
@@ -1238,10 +1241,33 @@ def test_tables_are_of_now_when_an_earlier_job_changed_the_record_and_stopped_be
     # The second adds nothing to the record, which changed since the tables of T0 were built.
     again = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=2))
     assert again["made_at"] == "2026-12-03T12:00:00+00:00"
-    assert survey.read_built(isolated_home, params) == {"made_at": again["made_at"], "archive_dependent": True}
+    assert survey.read_built(isolated_home, params) == {
+        "made_at": again["made_at"], "archive_dependent": True, "changed": False}
 
 
-def test_a_reset_stopped_before_it_removed_built_json_is_not_done_again_after_a_job_went_on_from_it(
+def test_a_job_that_stopped_right_after_it_marked_the_record_changed_leaves_the_reset_by_age_in_place(
+        template, isolated_home, monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101,))
+    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
+    rows_path = path_of(isolated_home, params, "rows")
+    store.replace_lines(rows_path, [line for line in store.read_lines(rows_path) if json.loads(line)["tic_id"] != 110])
+    (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
+    # A day on, the job makes the row again and stops right after it marked the record, before the append.
+    fail_once(monkeypatch, survey, "_record_changes")
+    with pytest.raises(OSError):
+        survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
+    assert survey.read_built(isolated_home, params) == {
+        "made_at": first["made_at"], "archive_dependent": True, "changed": True}
+    # Twenty days on, the record is reset and its archive answers are asked again.
+    shutil.rmtree(isolated_home / "mast" / "searches")
+    asked = rf.calls(isolated_home)
+    later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=20))
+    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
+    assert later["made_at"] == "2026-12-21T12:00:00+00:00"
+
+
+def test_a_reset_stopped_before_it_removed_built_json_is_done_again_once_old_after_a_job_went_on_from_it(
         template, isolated_home, monkeypatch):
     monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
     stored(template, isolated_home, (101,))
@@ -1262,11 +1288,15 @@ def test_a_reset_stopped_before_it_removed_built_json_is_not_done_again_after_a_
     with pytest.raises(OSError):
         survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
     assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
-    # Past the search cache counted from T0, but not from those searches: no second reset, nothing asked.
+    # built.json of T0 stays, marked changed: the tables built next are of then, not of T0.
+    assert survey.read_built(isolated_home, params) == {
+        "made_at": first["made_at"], "archive_dependent": True, "changed": True}
+    # Past the search cache counted from T0: the record keeps no later time its answers are judged
+    # by, so it is reset and asked again.
     shutil.rmtree(isolated_home / "mast" / "searches")
     asked = rf.calls(isolated_home)
     later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=7, hours=12))
-    assert rf.calls(isolated_home) == asked
+    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
     assert later["made_at"] == "2026-12-09T00:00:00+00:00"
 
 
