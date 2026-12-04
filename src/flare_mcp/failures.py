@@ -38,6 +38,7 @@ def machine_stop(
 
     The members of an exception group are looked at as well, in the same count, because a library
     that runs several steps at once (a task group, say) reports their failures together in one.
+    A group's own cause (and context) is looked at before its members.
 
     Every exception taken up counts toward TAKE_MAX, also one that was already looked at, so the
     work stays small when the same exception is reached many times, as in a group that holds one
@@ -60,10 +61,12 @@ def machine_stop(
             return True
         if also is not None and also(current):
             return True
-        if isinstance(current, BaseExceptionGroup):
-            # No more members than can still be taken up, so a huge group is never queued whole.
-            todo.extend(itertools.islice(current.exceptions, TAKE_MAX - taken))
+        # The links before the members: a group with many members would otherwise use up the
+        # count before its own cause (a MemoryError the group was raised from, say) is looked at.
         todo.append(current.__cause__)
         if context:
             todo.append(current.__context__)
+        if isinstance(current, BaseExceptionGroup):
+            # No more members than can still be taken up, so a huge group is never queued whole.
+            todo.extend(itertools.islice(current.exceptions, TAKE_MAX - taken))
     return False

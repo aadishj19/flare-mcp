@@ -126,6 +126,16 @@ def test_a_group_that_holds_one_error_many_times_is_given_up_after_a_bounded_amo
     assert 0 < len(read) <= failures.TAKE_MAX
 
 
+@pytest.mark.parametrize("context", [False, True])
+def test_the_cause_of_a_group_with_many_members_is_still_looked_at(context):
+    # The members alone use up the count, so the group's own cause must be looked at before them.
+    group = ExceptionGroup("render", [ValueError(str(k)) for k in range(30)])
+    group.__cause__ = MemoryError()
+    assert failures.machine_stop(group, context=context)
+    group.__cause__ = KeyError("x")
+    assert failures.machine_stop(group, context=context, also=lambda exc: isinstance(exc, KeyError))
+
+
 def test_an_error_that_also_says_is_a_machine_stop_along_causes_and_in_groups():
     def also(exc):
         return isinstance(exc, KeyError)
