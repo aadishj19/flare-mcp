@@ -384,9 +384,12 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
     home = load_config().home
     # The worker count and time limit the job was started with, which another server may have set
     # differently.
-    run_time, check = _run_time(task, params, executor.launch_workers(home, job_id), _launch_time_limit(home, job_id))
+    workers, limit = executor.launch_workers(home, job_id), _launch_time_limit(home, job_id)
+    run_time, check = _run_time(task, params, workers, limit)
     # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
-    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False)
+    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False, view.started_mono)
+    if task == survey.TASK and view.state != "starting":
+        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono) or (run_time, check)
     summary = (
         f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
         f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
@@ -419,7 +422,7 @@ def _stopped(
     """What a failed, timed-out or dead job reports: the reason from the fixed vocabulary, the
     stage, the exception class name, how far the job got (for a ranking or a survey, from its
     record, and only when the job's worker started: before that the record holds an earlier job's
-    progress) and where the full log is. Never text from the log. When the job cannot simply run
+    progress; a survey's record also says which job wrote it) and where the full log is. Never text from the log. When the job cannot simply run
     again (``problem``, or its own error, is run_gone or data_changed), it says what to do instead;
     after an error in _NOT_AGAIN it does not offer to start it again."""
     reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
@@ -437,7 +440,7 @@ def _stopped(
         again = f" Calling {task} again with the same arguments starts it again."
     # started_mono is recorded by the worker when it starts, so a job without it never ran.
     started = view.started_mono is not None
-    progress = _TASKS[task].progress(load_config().home, params, True) if started else ""
+    progress = _TASKS[task].progress(load_config().home, params, True, view.started_mono) if started else ""
     summary = (
         f"Job {job_id} {view.state.replace('_', ' ')}: {reason}{' ' + progress if progress else ''}{again} The full "
         f"log is {log_file} in the flare-mcp data folder."
@@ -1284,7 +1287,7 @@ def _rank_run_time(params: dict | None, workers: int | None, time_limit: float |
     return text, check
 
 
-def _rank_progress(home, params: dict | None, stopped: bool) -> str:
+def _rank_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
     """How far the request's jobs got, from its checkpoint when that is valid for the request:
     "N of M star-sectors done." once the pairs are known, and for a stopped job where it stopped."""
     position = rank.checkpoint_position(home, params) if params else None
@@ -1300,7 +1303,7 @@ def _rank_progress(home, params: dict | None, stopped: bool) -> str:
     return " ".join(parts)
 
 
-def _no_progress(home, params: dict | None, stopped: bool) -> str:
+def _no_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
     return ""
 
 
@@ -1482,7 +1485,7 @@ def _survey_text(reply: dict) -> str:
     tested = prov["qpp_flares"] > 0
     lines.append(
         f"Stars: {counts['stars']}, {counts['stars_measured']} with a measured star-sector; {counts['merged']} "
-        f"merged into an earlier target, {counts['not_resolved']} names not resolved."
+        f"merged into an earlier target, {_plural(counts['not_resolved'], 'name')} not resolved."
     )
     stars = [dict(zip(reply["stars"]["columns"], values)) for values in reply["stars"]["rows"]]
     if stars:
@@ -1580,7 +1583,9 @@ def _duration(seconds: float) -> str:
 def _survey_run_time(params: dict | None, workers: int | None, time_limit: float | None = None) -> tuple[str, str]:
     """The times of a survey by part (survey.expected_run_time_s): its archive searches, a detection
     not stored yet and a QPP test; the total when the sectors were named, and the searches alone
-    when not (the star-sectors are known only after them). Compared with the job's time limit."""
+    when not (the star-sectors are known only after them), with the detections said to come on top
+    and that a job stopped at its time limit goes on when called again. Compared with the job's
+    time limit."""
     config = load_config()
     workers = workers or config.worker_processes
     limit = time_limit or config.job_time_limit_s
@@ -1611,22 +1616,45 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
     else:
         total = survey.expected_run_time_s(searches, 0)
         text += (f". The archive search{'' if searches == 1 else 'es'} take{'s' if searches == 1 else ''} about "
-                 f"{_duration(total)}; the star-sectors to run are known only after them")
+                 f"{_duration(total)}. How many star-sectors there are is not known before the searches, and their "
+                 f"detections, about {rank.DETECTION_S} s each, come on top. A job that reaches its time limit of "
+                 f"{limit:g} s stops, and calling {survey.TASK} again with the same arguments continues with what is "
+                 "done")
     check = f"after about {_duration(min(total, limit))}"
     if max(rank.DETECTION_S, test_s) > limit:
         text += (f". One detection or QPP test alone takes longer than this job's time limit of {limit:g} s, so the "
                  "limit (FLARE_MCP_JOB_TIME_LIMIT_S) is too short on this machine")
-    elif total > limit:
+    elif sectors is not None and total > limit:
         text += (f". That is more than this job's time limit of {limit:g} s: the job may stop at the limit, and "
                  f"calling {survey.TASK} again with the same arguments continues with what is done")
     return text, check
 
 
-def _survey_progress(home, params: dict | None, stopped: bool) -> str:
-    """How far the request's jobs got, from its position.json when that fits the request: the
-    target being searched in the archive, or "N of M star-sectors done.", and for a stopped job
-    where it stopped."""
-    position = survey.progress(home, params) if params else None
+def _survey_time_left(home, params: dict | None, workers: int | None, time_limit: float | None,
+                      started: float | None) -> tuple[str, str] | None:
+    """For a survey job at its star-sectors (position.json in the phase "pairs", written by this
+    job), the time of the star-sectors left, each as a detection not stored yet with its QPP tests
+    (survey.expected_run_time_s), in place of the time estimated at the start. None otherwise."""
+    position = survey.progress(home, params, started) if params else None
+    if position is None or position["phase"] != "pairs" or position["total"] is None:
+        return None
+    config = load_config()
+    workers, limit = workers or config.worker_processes, time_limit or config.job_time_limit_s
+    left = position["total"] - position["done"]
+    total = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
+    text = (f"at most about {_duration(total)} for the {_plural(left, 'star-sector')} left, a rough estimate; a "
+            "star-sector whose work is stored takes about a second")
+    if total > limit:
+        text += (f". A job that reaches its time limit of {limit:g} s stops, and calling {survey.TASK} again with the "
+                 "same arguments continues with what is done")
+    return text, f"after about {_duration(min(total, limit))}"
+
+
+def _survey_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
+    """How far the request's jobs got, from its position.json when that fits the request (and with
+    ``started``, a job's started_mono, when that job wrote it): the target being searched in the
+    archive, or "N of M star-sectors done.", and for a stopped job where it stopped."""
+    position = survey.progress(home, params, started) if params else None
     if position is None:
         return ""
     done, total, tic = position["done"], position["total"], position["tic_id"]
@@ -1756,12 +1784,13 @@ async def survey_flares(
 class _Task(NamedTuple):
     """What get_job needs to know about the jobs of one tool: the task module (job_outcome,
     request_warnings, params_problem), how a finished result is shown, the run-time estimate and
-    how far a job got (empty when the task keeps no record of that)."""
+    how far a job got (empty when the task keeps no record of that; given the job's started_mono,
+    a survey shows only what that job recorded)."""
 
     module: Any
     finish: Callable[[Config, dict, str | None, list[str]], Awaitable[CallToolResult]]
     run_time: Callable[[dict | None, int | None, float | None], tuple[str, str]]
-    progress: Callable[[Any, dict | None, bool], str]
+    progress: Callable[[Any, dict | None, bool, float | None], str]
 
 
 async def _finished_qpp_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:

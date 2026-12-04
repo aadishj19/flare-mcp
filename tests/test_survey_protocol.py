@@ -256,10 +256,13 @@ async def _get_job_texts(job_ids):
 async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are_done(isolated_home, monkeypatch):
     monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "1")
     params = survey.prepare(["TIC 101", "Star B", "TIC 102", "TIC 104", "TIC 105"], 120, [11, 12], 0)["params"]
-    failed = {"state": "failed", "finished_at": 1.0, "started_at": 1.0, "started_mono": 1.0,
+    running = _running_status()
+    # Both jobs carry the start stamp the positions below are written with, as if each had written them.
+    failed = {"state": "failed", "finished_at": 1.0, "started_at": 1.0, "started_mono": running["started_mono"],
               "error": {"code": "survey_archive", "stage": "survey roster", "class": "ArchiveError"}}
-    _job_folder(isolated_home, "a" * 16, params, _running_status())
+    _job_folder(isolated_home, "a" * 16, params, running)
     _job_folder(isolated_home, "b" * 16, params, failed)
+    monkeypatch.setattr(survey, "_job", [running["started_mono"]])
     survey.save_position(isolated_home, params, "roster", 2, 5, 102, None)
     texts = await _get_job_texts(("a" * 16, "b" * 16))
     assert " s ago. It is searching star 3 of 5 (TIC 102) in the archive. " in texts["a" * 16]
@@ -274,6 +277,9 @@ async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are
     survey.save_position(isolated_home, params, "pairs", 4, 9, 104, 12)
     texts = await _get_job_texts(("a" * 16, "b" * 16))
     assert " s ago. 4 of 9 star-sectors done. " in texts["a" * 16] and "stopped at" not in texts["a" * 16]
+    # The time given is that of the 5 star-sectors left (25 s each), not the estimate made at the start.
+    assert "Typical run time: at most about 2 minutes for the 5 star-sectors left, a rough estimate" in texts["a" * 16]
+    assert "Check once after about 2 minutes" in texts["a" * 16]
     assert f"{executor.ERROR_TEMPLATES['survey_archive']} 4 of 9 star-sectors done. It stopped at TIC 104, sector " \
            "12. Calling survey_flares again" in texts["b" * 16]
     survey.save_position(isolated_home, params, "table", 9, 9, None, None)
@@ -284,6 +290,21 @@ async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are
     other = survey.prepare(["TIC 101"], 120, [11, 12], 0)["params"]
     assert server._survey_progress(isolated_home, other, True) == ""
     assert server._survey_progress(isolated_home, None, True) == ""
+
+
+@pytest.mark.anyio
+async def test_a_job_that_stopped_before_it_wrote_a_position_shows_no_earlier_jobs_progress(
+        isolated_home, monkeypatch):
+    params = survey.prepare(["TIC 101", "TIC 102"], 120, [11, 12], 0)["params"]
+    monkeypatch.setattr(survey, "_job", [5.0])  # the earlier job's start stamp
+    survey.save_position(isolated_home, params, "pairs", 1, 4, 101, 12)
+    for job, started in (("a" * 16, 5.0), ("b" * 16, 7.0)):
+        _job_folder(isolated_home, job, params, {"state": "failed", "finished_at": 1.0, "started_at": 1.0,
+                                                 "started_mono": started, "error": {
+                                                     "code": "unexpected", "stage": "params", "class": "ImportError"}})
+    texts = await _get_job_texts(("a" * 16, "b" * 16))
+    assert "1 of 4 star-sectors done. It stopped at TIC 101, sector 12." in texts["a" * 16]
+    assert "star-sectors done" not in texts["b" * 16] and "stopped at" not in texts["b" * 16]
 
 
 @pytest.mark.anyio
@@ -321,8 +342,10 @@ def test_the_run_time_gives_each_part_and_compares_the_total_with_the_time_limit
     # Without named sectors only the searches are known in advance.
     every = survey.prepare([f"TIC {i}" for i in range(1, 301)], 120, None, 0)["params"]
     text, check = server._run_time(survey.TASK, every, 8, 7200)
-    assert text.endswith(". The archive searches take about 60 minutes; the star-sectors to run are known only after "
-                         "them") and check == "after about 60 minutes"
+    assert text.endswith(". The archive searches take about 60 minutes. How many star-sectors there are is not known "
+                         "before the searches, and their detections, about 25 s each, come on top. A job that reaches "
+                         "its time limit of 7200 s stops, and calling survey_flares again with the same arguments "
+                         "continues with what is done") and check == "after about 60 minutes"
     text, _ = server._run_time(survey.TASK, survey.prepare(["Star A"], 120, [5], 0)["params"], 8, 3600)
     assert text.startswith("about 12 s for the name lookup, ")
     text, check = server._run_time(survey.TASK, None, 8)
@@ -348,16 +371,19 @@ async def test_a_timed_out_survey_says_to_call_again_and_the_next_call_finishes_
             raise Stop
         return real(detection, folder)
 
+    # The status its worker would have written in the job folder before the task started.
+    running = _running_status()
     with pytest.MonkeyPatch.context() as mp:
         rf.install(mp)
         mp.setattr(flares, "run", stopped)
         (tmp_path / "job").mkdir()
+        (tmp_path / "job" / "status.json").write_text(json.dumps(running))
         with pytest.raises(Stop):
             survey.run(params, tmp_path / "job")
     finished = [json.loads(line) for line in store.read_lines(store.survey_dir(isolated_home, params["survey_run_id"])
                                                                / "rows.jsonl")]
     assert [(row["tic_id"], row["status"]) for row in finished] == [(101, "measured"), (102, "measured")]
-    timed_out = {**_running_status(), "state": "timed_out", "finished_at": 1.0, "by": "worker"}
+    timed_out = {**running, "state": "timed_out", "finished_at": 1.0, "by": "worker"}
     _job_folder(isolated_home, job_id, params, timed_out)
     assert rf.calls(isolated_home) == []  # the two stored detections needed no archive call
 

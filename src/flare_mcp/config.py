@@ -78,8 +78,9 @@ _LIMITS: dict[str, tuple[type, float, float, float]] = {
     "max_rank_stars": (int, 20, 1, 1000),
     "max_rank_pairs": (int, 60, 1, 10000),
     "max_survey_stars": (int, 1000, 1, 1000),
-    # About what the default disk limit of 5 GB holds at 2-minute cadence, where one download is
-    # 2 MB and its detection run adds a little: each star-sector keeps both.
+    # About twice what the default disk limit of 5 GB holds at 2-minute cadence: each star-sector
+    # keeps its download (2 MB) and its detection run (about 2.5 MB, measured), so 5 GB holds about
+    # 1000. A larger survey needs FLARE_MCP_MAX_DISK_GB raised as well.
     "max_survey_pairs": (int, 2000, 1, 10000),
     # The flares per star-sector a survey may test for QPP. The upper end also bounds the size of
     # a survey's record of finished work.

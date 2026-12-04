@@ -215,16 +215,19 @@ def replace_lines(path: Path, lines: Iterable[str]) -> None:
     """Make ``lines`` the whole content of the file of lines ``path``: written to a temporary file
     in the same folder and renamed into place, under the exclusive hold of the lock that
     append_line takes, so a replacement and an append never mix. When anything fails, the old file
-    stays as it was and the temporary file is removed."""
+    stays as it was and the temporary file is removed. The temporary file has a fixed name, which
+    only the holder of that lock uses, so what a killed writer left there is overwritten by the
+    next replacement."""
     data = _encoded(lines)
     with file_lock(_lines_lock(path)):
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        tmp = path.with_name(f".{path.name}.replace")
         try:
-            with os.fdopen(fd, "wb") as handle:
+            # Private, as the files of write_atomic.
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
                 handle.write(data)
             os.replace(tmp, path)
         except BaseException:
-            Path(tmp).unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
             raise
 
 

@@ -121,6 +121,29 @@ def test_replace_lines_leaves_the_old_file_and_no_temporary_file_when_it_fails(i
     assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
 
 
+KILLED_REPLACER = """
+import os, signal, sys
+from pathlib import Path
+from flare_mcp import store
+store.os.replace = lambda src, dst: os.kill(os.getpid(), signal.SIGKILL)  # killed between write and rename
+store.replace_lines(Path(sys.argv[1]), ["new"])
+"""
+
+
+def test_the_temporary_file_of_a_killed_replacement_is_reclaimed_by_the_next(isolated_home, tmp_path):
+    path = isolated_home / "rows.jsonl"
+    store.append_line(path, "one")
+    script = tmp_path / "replacer.py"
+    script.write_text(KILLED_REPLACER)
+    for _ in range(2):
+        killed = subprocess.run([sys.executable, str(script), str(path)])
+        assert killed.returncode == -9 and path.read_bytes() == b"one\n"
+    assert len(list(isolated_home.iterdir())) == 3  # the file, its lock and one temporary file
+    store.replace_lines(path, ["two"])
+    assert path.read_bytes() == b"two\n"
+    assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
+
+
 def test_the_lines_lock_is_a_separate_file_held_while_a_line_is_written(isolated_home, monkeypatch):
     # The file itself is renamed by replace_lines, so a lock on it would not hold the new file.
     path = isolated_home / "rows.jsonl"

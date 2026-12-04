@@ -3,9 +3,11 @@ lightkurve, AltaiPony and detect_flares task, with only the archive faked (rank_
 The request, the roster and the record of finished work are tested on their own; the surveys run
 in this process (survey.run) on copies of detection runs computed once per module."""
 
+import contextlib
 import copy
 import csv
 import dataclasses
+import errno
 import gzip
 import json
 import os
@@ -335,6 +337,24 @@ def test_an_archive_that_does_not_answer_or_fails_to_resolve_stops_the_roster(is
     assert caught.value.record() == {"code": "survey_archive", "stage": "survey roster", "class": "ArchiveError"}
 
 
+def test_each_answer_of_the_name_resolver_has_the_time_it_came(isolated_home, monkeypatch):
+    ticks = iter([T0 + timedelta(minutes=n) for n in range(10)])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(ticks)
+
+    monkeypatch.setattr(survey, "datetime", Clock)
+    params = params_of(["Star A", "Nowhere", "Star B"], sectors=[11])  # one named sector: no star search
+    record = survey.roster(isolated_home, params)
+    assert [t["resolved_at"] for t in record["targets"]] == [
+        "2026-12-01T12:00:00+00:00", "2026-12-01T12:01:00+00:00", "2026-12-01T12:02:00+00:00"]
+    # A clock passed in (tests) stamps every answer.
+    record = survey.roster(isolated_home, params_of(["Star C", "Star A"], sectors=[11]), T0 - timedelta(days=1))
+    assert {t["resolved_at"] for t in record["targets"]} == {"2026-11-30T12:00:00+00:00"}
+
+
 def test_too_many_pairs_stop_the_roster_as_soon_as_the_stars_found_pass_the_limit(isolated_home, monkeypatch):
     monkeypatch.setenv("FLARE_MCP_MAX_SURVEY_PAIRS", "50")
     params = params_of(["TIC 101", "TIC 108", "TIC 102"])
@@ -540,6 +560,20 @@ def test_the_rows_of_the_wrong_shape_count_as_absent(isolated_home):
         survey.append_qpp(isolated_home, without, qpp_line())
 
 
+def test_qpp_lines_a_finished_star_sector_no_longer_uses_are_dropped_and_those_of_an_unfinished_one_kept(
+        isolated_home):
+    params = params_of(["TIC 101", "TIC 102"], 20, [11], 2)
+    stale = qpp_line(1, flares_sha256="e" * 64)  # made for a flare table that changed before the row
+    waiting = qpp_line(1, tic_id=102, flares_sha256="e" * 64)  # TIC 102 has no row yet: it may still use it
+    for line in (stale, qpp_line(1), waiting):
+        survey.append_qpp(isolated_home, params, line)
+    survey.append_row(isolated_home, params, measured_row(qpp=[qpp_entry(1)]))
+    rows, tests = survey.current_rows(isolated_home, params, [(101, 11), (102, 11)])
+    assert list(tests) == [survey.qpp_key(qpp_line(1)), survey.qpp_key(waiting)]
+    assert survey.read_record(isolated_home, params) == (rows, tests)  # the file holds no other line
+    assert len(store.read_lines(path_of(isolated_home, params, "rows"))) == 3
+
+
 def test_the_first_line_of_a_pair_wins_and_an_unfinished_last_line_is_left_out(isolated_home):
     params = params_of(["TIC 101", "TIC 102"], 20, [11, 12], 2)
     path = path_of(isolated_home, params, "rows")
@@ -657,7 +691,7 @@ def test_three_stars_get_the_counts_of_their_own_detections(template, isolated_h
         f"in the measured ones ({short} of 3 cadences or fewer). No QPP test was asked for. Survey id {rid}.")
     assert result["warnings"][0] == (
         "2 names were matched to a TIC id by position only, which for a cluster or a multiple system can be an "
-        "arbitrary member (names in the declaration).")
+        "arbitrary member (names in the declaration in provenance.json).")
     assert (result["made_at"], result["archive_dependent"], result["qpp_candidates"]) == (
         "2026-12-01T12:00:00+00:00", True, [])
     folder = store.run_dir(isolated_home, rid)
@@ -755,7 +789,7 @@ def test_a_mixed_star_counts_only_its_measured_sectors_and_what_is_not_measured_
     ]
 
 
-def test_a_job_stopped_after_two_star_sectors_goes_on_and_opens_no_finished_detection_again(
+def test_a_job_stopped_by_the_archive_at_one_star_sector_goes_on_and_opens_no_finished_detection_again(
         template, isolated_home, monkeypatch):
     stored(template, isolated_home)
     ran, stop = failing_run(monkeypatch, 3, TaskError("download_failed", "download", "ConnectionError"))
@@ -765,8 +799,9 @@ def test_a_job_stopped_after_two_star_sectors_goes_on_and_opens_no_finished_dete
     with pytest.raises(TaskError) as caught:
         survey.run(params, isolated_home.parent / "job")
     assert caught.value.record() == {"code": "survey_archive", "stage": "download", "class": "ConnectionError"}
-    assert list(survey.read_record(isolated_home, params)[0]) == [(101, 11), (102, 11)]
-    assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 2, "total": 4, "tic_id": 103,
+    # The star-sector after the failed one was done; the job stopped at the failed one.
+    assert list(survey.read_record(isolated_home, params)[0]) == [(101, 11), (102, 11), (105, 11)]
+    assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 3, "total": 4, "tic_id": 103,
                                                       "sector": 11}
     assert store.run_dir(isolated_home, params["survey_run_id"]).exists() is False
     stop[0] = False
@@ -778,10 +813,87 @@ def test_a_job_stopped_after_two_star_sectors_goes_on_and_opens_no_finished_dete
                         or real_roster(*args))
     result = survey.run(params, isolated_home.parent / "job")
     assert seen == [{"phase": "roster", "done": 0, "total": 4, "tic_id": None, "sector": None}]
-    assert ran == [103, 105]
-    finished = {detection_params(tic)["run_id"] for tic in (101, 102)}
+    assert ran == [103]
+    finished = {detection_params(tic)["run_id"] for tic in (101, 102, 105)}
     assert found and not finished & set(found)  # the finished rows' detections were not looked at again
     assert result["counts"]["measured"] == 4 and builds(isolated_home) == []
+
+
+def failing_for(monkeypatch, tics, error):
+    """flares.run that raises ``error`` every time for the TIC ids ``tics``, and the list of the TIC
+    ids it was called for."""
+    real, ran = flares.run, []
+
+    def run(params, folder):
+        ran.append(params["tic_id"])
+        if params["tic_id"] in tics:
+            raise error
+        return real(params, folder)
+
+    monkeypatch.setattr(flares, "run", run)
+    return ran
+
+
+def test_a_star_sector_whose_download_always_fails_does_not_keep_the_others_from_being_done(
+        template, isolated_home, monkeypatch):
+    stored(template, isolated_home, (105,))
+    ran = failing_for(monkeypatch, {103}, TaskError("download_incomplete", "download"))
+    params = params_of(["TIC 103", "TIC 105"], sectors=[11])
+    for expected in ([103, 105], [103]):  # TIC 105 is done once, then taken from the record
+        ran.clear()
+        with pytest.raises(TaskError) as caught:
+            survey.run(params, isolated_home.parent / "job")
+        assert caught.value.record() == {"code": "survey_archive", "stage": "download", "class": None}
+        assert ran == expected
+        assert list(survey.read_record(isolated_home, params)[0]) == [(105, 11)]  # never a row for TIC 103
+        # get_job names the star-sector that failed.
+        assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 1, "total": 2, "tic_id": 103,
+                                                          "sector": 11}
+    assert not store.run_dir(isolated_home, params["survey_run_id"]).exists()
+
+
+def test_archive_failures_in_a_row_stop_the_job_at_once_and_a_measured_star_sector_counts_them_anew(
+        template, isolated_home, monkeypatch):
+    stored(template, isolated_home, (103,))
+    ran = failing_for(monkeypatch, {101, 102, 105, 106}, TaskError("search_failed", "search", "ConnectionError"))
+    for targets, expected, rows in (([101, 102, 105, 106], [101, 102, 105], []),
+                                    ([101, 102, 103, 105, 106], [101, 102, 103, 105, 106], [(103, 11)])):
+        ran.clear()
+        params = params_of([f"TIC {tic}" for tic in targets], sectors=[11])
+        with pytest.raises(TaskError) as caught:
+            survey.run(params, isolated_home.parent / "job")
+        assert caught.value.record() == {"code": "survey_archive", "stage": "search", "class": "ConnectionError"}
+        assert ran == expected and list(survey.read_record(isolated_home, params)[0]) == rows
+        # The first star-sector that failed in this job is the one named.
+        assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": len(rows), "total": len(targets),
+                                                          "tic_id": 101, "sector": 11}
+
+
+@pytest.mark.parametrize(("cause", "stops"), [
+    (OSError(errno.ENOSPC, "No space left on device"), "data_folder"), (MemoryError(), "unexpected"),
+    (ConnectionError("reset"), "survey_archive")])
+def test_a_download_that_failed_because_of_the_machine_stops_the_job_as_the_machine(
+        isolated_home, monkeypatch, cause, stops):
+    def fails(params, folder):  # as flares._fetch wraps whatever the download raised
+        raise TaskError("download_failed", "download", type(cause).__name__) from cause
+
+    monkeypatch.setattr(flares, "run", fails)
+    params = params_of(["TIC 105"], sectors=[11])
+    with pytest.raises(TaskError) as caught:
+        survey.run(params, isolated_home.parent / "job")
+    assert caught.value.record() == {"code": stops, "stage": "download", "class": type(cause).__name__}
+    assert survey.read_record(isolated_home, params) == ({}, {})
+
+
+def test_a_name_lookup_that_failed_because_of_the_machine_stops_the_roster_as_the_machine(isolated_home, monkeypatch):
+    def fails(name):  # as observations.resolve_tic wraps an OSError
+        raise observations.ArchiveError("The MAST name resolver could not be reached (OSError).") from OSError(
+            errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(survey.observations, "resolve_tic", fails)
+    with pytest.raises(TaskError) as caught:
+        survey.roster(isolated_home, params_of(["Star A"]), T0)
+    assert caught.value.record() == {"code": "data_folder", "stage": "survey roster", "class": "OSError"}
 
 
 def test_a_torn_last_line_makes_that_star_sector_run_again_and_loses_no_other_row(template, isolated_home, monkeypatch):
@@ -874,6 +986,33 @@ def test_a_finished_survey_older_than_the_search_cache_is_made_again_with_new_se
     assert survey.find_run(isolated_home, rid, after) == second
 
 
+def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_and_reset_when_too_old(
+        template, isolated_home, monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101,))
+    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
+    result_file = store.run_dir(isolated_home, params["survey_run_id"]) / "result.json"
+    asked = rf.calls(isolated_home)
+    # Removed while younger than the search cache: built again from the record, with its own made_at.
+    result_file.unlink()
+    assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6)) == first
+    assert rf.calls(isolated_home) == asked
+    # A built.json of the wrong shape counts as absent: the record is taken as unfinished.
+    result_file.unlink()
+    store.write_atomic(path_of(isolated_home, params, "built"),
+                       {"made_at": "2026-12-01T12:00:00", "archive_dependent": True})  # no offset
+    assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6))["made_at"] == (
+        "2026-12-07T12:00:00+00:00")
+    assert rf.calls(isolated_home) == asked
+    # Removed once older than the search cache: the record is reset and its archive answers asked again.
+    result_file.unlink()
+    shutil.rmtree(isolated_home / "mast" / "searches")
+    later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=14))
+    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
+    assert later["made_at"] == "2026-12-15T12:00:00+00:00"
+    assert survey.read_built(isolated_home, params) == {"made_at": later["made_at"], "archive_dependent": True}
+
+
 def test_a_refreshed_roster_decides_over_an_old_measured_row(template, isolated_home, monkeypatch):
     stored(template, isolated_home, (105,))
     params, first = surveyed(isolated_home, ["TIC 105"], sectors=[11, 12], now=T0)
@@ -919,9 +1058,16 @@ def test_a_damaged_flare_table_is_a_row_and_the_survey_finishes(template, isolat
     assert result["archive_dependent"] and result["stars"][0]["status"] == rank.MISMATCH
 
 
-def test_a_second_worker_waits_for_the_surveys_lock(isolated_home):
+def test_a_second_worker_waits_for_the_surveys_lock(isolated_home, monkeypatch):
     params = params_of(["TIC 109"])
-    out = {}
+    lock, real_lock, reached, out = survey.lock_path(isolated_home, params), store.file_lock, threading.Event(), {}
+
+    @contextlib.contextmanager
+    def watched(path, shared=False):
+        if path == lock:
+            reached.set()  # the worker is about to wait for the survey's lock
+        with real_lock(path, shared):
+            yield
 
     def work():
         try:
@@ -929,13 +1075,16 @@ def test_a_second_worker_waits_for_the_surveys_lock(isolated_home):
         except BaseException as exc:  # shown by the assertion below
             out["error"] = exc
 
-    with store.file_lock(survey.lock_path(isolated_home, params)):
+    monkeypatch.setattr(store, "file_lock", watched)
+    with real_lock(lock):
         worker = threading.Thread(target=work)
         worker.start()
-        worker.join(0.5)
+        assert reached.wait(60)
+        # It cannot go on while the lock is held: nothing asked of the archive, no position written.
         assert worker.is_alive() and archive_calls(isolated_home) == []
         assert not path_of(isolated_home, params, "position").exists()
     worker.join(60)
+    assert not worker.is_alive()
     assert "error" not in out and out["result"]["stars"][0]["status"] == procedure.NOT_LISTED
 
 
@@ -1231,6 +1380,40 @@ def test_stored_qpp_runs_are_reused_and_a_star_sector_tests_the_flares_it_has(
     assert [(row["tic_id"], row["qpp_run_id"], row["verdict"]) for row in rows] == [
         ("111", direct_params["qpp_run_id"], direct["verdict"]) for direct_params, direct in qpp_template["tests"]]
     assert result["counts"]["qpp_tested"] == 2
+
+
+def test_a_qpp_run_not_stored_yet_is_made_only_under_the_disk_limit(qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    real, walks = store.check_disk, []
+    monkeypatch.setattr(store, "check_disk", lambda home, gb: walks.append(home) or real(home, gb))
+    monkeypatch.setattr(store, "disk_use_bytes", lambda home: 10**15)
+    # The detection and both QPP runs are stored: no walk over the folder.
+    params, result = surveyed_qpp(isolated_home, ["TIC 111"], 2)
+    assert walks == [] and result["counts"]["qpp_tested"] == 2
+    for direct_params, _ in qpp_template["tests"]:
+        shutil.rmtree(store.run_dir(isolated_home, direct_params["qpp_run_id"]))
+    runs, built = counting_qpp(monkeypatch)
+    other = params_of(["TIC 111"], 20, [11], 1)  # another survey: no QPP line of its own to reuse
+    with pytest.raises(TaskError) as caught:
+        survey.run(other, isolated_home.parent / "job")
+    assert (caught.value.code, caught.value.stage) == ("disk_full", "survey pairs")
+    assert walks == [isolated_home] and runs == [] and built == []
+
+
+def test_a_qpp_period_held_as_a_whole_number_is_recorded_as_a_float(qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    (direct_params, direct), _ = qpp_template["tests"]
+    whole = {"period_s": 60, "period_width_s": 4}
+    assert qpp.valid_result({**direct, **whole}, direct_params["qpp_run_id"])  # test_qpp's checks accept it
+    real = qpp.run
+    monkeypatch.setattr(qpp, "run", lambda params, folder: {**real(params, folder), **whole,
+                                                            "verdict": qpp_procedure.CANDIDATE})
+    params, result = surveyed_qpp(isolated_home, ["TIC 111"], 1)
+    (line,) = survey.read_record(isolated_home, params)[1].values()
+    assert [(line[key], type(line[key])) for key in whole] == [(60.0, float), (4.0, float)]
+    assert "1 flare tested for QPP, 1 candidate. " in result["summary"]  # the singular for a count of 1
 
 
 def test_a_survey_without_qpp_tests_runs_none_and_writes_no_qpp_table(qpp_template, isolated_home, monkeypatch):
