@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     task, folder = args
     # Before anything can import matplotlib: no window, and its cache stays in FLARE_MCP_HOME.
     os.environ.setdefault("MPLBACKEND", "Agg")
-    from flare_mcp import executor
+    from flare_mcp import executor, pool
     from flare_mcp.config import load_config
     from flare_mcp.store import read_json, set_matplotlib_dir, write_atomic
     from flare_mcp.validation import InvalidInput, validate_job_id
@@ -116,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     # is then already alone in its own group.
     if os.getpgrp() != os.getpid():
         os.setsid()
+    # The fork server's socket goes into the job folder, not the system temp folder, where a
+    # killed worker would leave it for good.
+    pool.use_job_socket_folder()
 
     record = {
         "pid": os.getpid(),

@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from flare_mcp.validation import short_repr
+from flare_mcp.validation import got, short_repr
 
 ALTAIPONY_REPO = "https://github.com/ekaterinailin/AltaiPony"
 ALTAIPONY_COMMIT = "7acd5af1210425cb935b359873f29d9303f65e4f"
@@ -105,13 +105,13 @@ def _read_limit(field: str) -> int | float:
     pattern = _INTEGER_RE if kind is int else _DECIMAL_RE
     if not pattern.fullmatch(text):
         what = "a whole number written with the digits 0-9" if kind is int else "a plain decimal number"
-        raise ConfigError(f"{_env_name(field)} must be {what}, got {short_repr(raw)}")
+        raise ConfigError(f"{_env_name(field)} must be {what}, {got(raw)}")
     try:
         value = kind(text)
     except ValueError:  # more digits than Python will convert, so far out of range anyway
         value = None
     if value is None or not low <= value <= high:
-        raise ConfigError(f"{_env_name(field)} must be between {low:g} and {high:g}, got {short_repr(raw)}")
+        raise ConfigError(f"{_env_name(field)} must be between {low:g} and {high:g}, {got(raw)}")
     return value
 
 
@@ -122,11 +122,10 @@ def _read_home() -> Path:
             return Path.home() / ".flare-mcp"
         path = Path(raw).expanduser()
     except RuntimeError as exc:  # the home folder of the user cannot be determined
-        raise ConfigError(
-            f"FLARE_MCP_HOME could not be expanded ({type(exc).__name__}), got {short_repr(raw)}"
-        ) from None
+        # The value is a path by nature, so no message about it shows it.
+        raise ConfigError(f"FLARE_MCP_HOME could not be expanded ({type(exc).__name__}).") from None
     if not path.is_absolute():
-        raise ConfigError(f"FLARE_MCP_HOME must be an absolute path, got {short_repr(raw)}")
+        raise ConfigError("FLARE_MCP_HOME must be an absolute path.")
     return path
 
 

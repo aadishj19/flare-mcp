@@ -4,6 +4,7 @@ search and download of the detection run are faked; lightkurve and AFINO run for
 import base64
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,17 @@ async def collect(client, job_id, timeout=900):  # generous: a slow CI runner mu
             return reply
         time.sleep(0.5)
     raise AssertionError("job did not finish")
+
+
+async def detection_run(client):
+    """The run id of the detection on sector 10 at 20 s, collected through get_job if it answered
+    with a job (it does when it takes longer than the inline wait)."""
+    reply = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+    assert not reply.is_error, reply.content[0].text
+    if reply.structured_content["state"] != "done":
+        reply = await collect(client, reply.structured_content["job_id"])
+    assert reply.structured_content["state"] == "done", reply.content[0].text
+    return reply.structured_content["provenance"]["run_id"]
 
 
 @pytest.mark.anyio
@@ -200,8 +212,13 @@ async def test_get_job_says_to_run_detect_flares_again_when_the_detection_run_is
         assert refused.is_error and "Call detect_flares again, then test_qpp" in refused.content[0].text
 
 
+# Linux with a /proc of this namespace, the one the job's pids and groups are numbered in; macOS
+# has no /proc.
+_HAS_PROC = executor._own_proc()
+
+
 def _process_group(pgid):
-    """The live processes of process group ``pgid``, read from /proc."""
+    """The live processes of process group ``pgid``, read from /proc (Linux only)."""
     members = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -226,6 +243,26 @@ def _wait_for(condition, timeout, step=0.2):
     return condition()
 
 
+def _group_has_no_live_member(pgid):
+    """True once process group ``pgid`` has no live member, asked with signal 0, which only checks.
+    Without /proc this is the only way to see the whole group, including a fit process that
+    started late, the fork server and the resource tracker. macOS answers EPERM rather than ESRCH
+    for a group that is left with zombies only (XNU's killpg1 skips them and finds no one); all
+    of a job's processes run as this user, so EPERM cannot mean someone else's process."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return True
+    return False
+
+
+def _kill_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _holders(pids, path):
     """The processes among ``pids`` that have ``path`` open, read from /proc/<pid>/fd."""
     target = os.path.realpath(path)
@@ -240,27 +277,29 @@ def _holders(pids, path):
     return holding
 
 
-@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads process groups from /proc")
 @pytest.mark.anyio
 async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_blocks_a_restart(
     worker_home, isolated_home, monkeypatch, tmp_path
 ):
-    import signal
-
     from flare_mcp import store
     from flare_mcp.config import load_config
     from flare_mcp.tasks import qpp
 
     async with Client(server.mcp) as client:
-        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+        run_id = await detection_run(client)
     monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")  # no more than a small CI runner has
     started = tmp_path / "fits-started"  # each fit process marks itself here as it enters a fit
     started.mkdir()
     monkeypatch.setenv("FAKE_WORKER_FIT_STARTED", str(started))
-    prepared = qpp.prepare(detection.structured_content["provenance"]["run_id"], 1, 10)  # 40 fits
+    gate = tmp_path / "fit-gate"  # the fits wait while it exists, so none ends before the kill
+    gate.touch()
+    monkeypatch.setenv("FAKE_WORKER_FIT_GATE", str(gate))
+    prepared = qpp.prepare(run_id, 1, 10)  # 40 fits
     qrid = prepared["params"]["qpp_run_id"]
     run_lock = store.run_dir(isolated_home, qrid).parent / ".locks" / f"{qrid}.lock"
     worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
+    # The groups the cleanup below kills. A group seen to have no live member is taken off at once:
+    # by the cleanup its id may belong to someone else's group.
     groups = []
     try:
         qpp.submit(worker, load_config(), prepared)
@@ -272,28 +311,181 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
         # Wait until a fit process has entered a fit (not just until the fork server is up).
         fitting = _wait_for(lambda: [int(p.name) for p in started.iterdir() if int(p.name) != pid], 120)
         assert fitting, "no fit process ever entered a fit"
-        members = _process_group(pid)
-        assert set(fitting) & set(members), "the fit processes are not in the worker's group"
-        # The worker holds the run lock; no other process of the job does (with fork they would).
-        assert _holders([pid], run_lock) == [pid]
-        assert _holders([m for m in members if m != pid], run_lock) == []
+        if _HAS_PROC:
+            members = _process_group(pid)
+            assert set(fitting) & set(members), "the fit processes are not in the worker's group"
+            # The worker holds the run lock; no other process of the job does (with fork they would).
+            assert _holders([pid], run_lock) == [pid]
+            assert _holders([m for m in members if m != pid], run_lock) == []
+        else:  # the fits wait at the gate, so each one is still there to be asked
+            assert all(os.getpgid(p) == os.getpgid(pid) for p in fitting), "a fit process is not in the worker's group"
         os.kill(pid, signal.SIGKILL)  # only the worker, not its group
         assert executor.read_job(isolated_home, prepared["job_id"]) is not None
         assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
         # The fit processes do not outlive the worker ...
-        assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
+        if _HAS_PROC:
+            assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
+        else:
+            # pid_alive also reaps the worker, a child of this process: it can be seen as a zombie
+            # before it can be reaped, and would then stay in its group as one.
+            assert _wait_for(lambda: not executor.pid_alive(pid, None) and _group_has_no_live_member(pid), 60), (
+                "fit processes outlived the worker"
+            )
+        groups.remove(pid)
         # ... and nothing they held stops the same job from running again and finishing.
+        gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
         assert view.state in executor.LIVE
-        groups.append(json.loads(status.read_text()).get("pid") if status.is_file() else None)
+        # From the launch record, which submit writes before it returns; status.json may still
+        # say "starting", without a pid.
+        second = json.loads((job / "launch.json").read_text())
+        groups.append(second["pid"])
         final = _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state
                           not in executor.LIVE and executor.read_job(isolated_home, prepared["job_id"]), 900, 0.5)
         assert final and final.state == "done", final
+        assert _wait_for(lambda: not executor.pid_alive(second["pid"], second["proc_start"]), 60)
+        if _wait_for(lambda: _group_ended(second["pid"]), 60):
+            groups.remove(second["pid"])
         assert qpp.find_run(isolated_home, prepared["params"]["qpp_run_id"]) is not None
     finally:
+        gate.unlink(missing_ok=True)
         for group in groups:
-            for member in _process_group(group) if group else []:
+            if not group:
+                continue
+            if not _HAS_PROC:
+                _kill_group(group)
+                continue
+            for member in _process_group(group):
                 try:
                     os.kill(member, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+def _status(path):
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+_SHM = Path("/dev/shm")  # where Linux keeps named semaphores, as sem.<name>; macOS has no such folder
+
+
+def _own_semaphores():
+    """The names of the named semaphores in /dev/shm that belong to this user; none without /dev/shm."""
+    if not _SHM.is_dir():
+        return set()
+    names = set()
+    for entry in _SHM.iterdir():
+        try:
+            if entry.name.startswith("sem.") and entry.lstat().st_uid == os.getuid():
+                names.add(entry.name)
+        except FileNotFoundError:  # removed by its owner in the meantime
+            pass
+    return names
+
+
+def _remove_semaphores_of(pids, before):
+    """Remove the semaphores of this user that are new since ``before`` and that loky made in one of
+    ``pids``: loky names them sem.loky-<pid>-<random> (SemLock._make_name in loky's
+    synchronize.py). A process killed with its group never removes its own, because the process
+    that would do it is killed with it. multiprocessing's own names (sem.mp-<random>) carry no pid,
+    so they cannot be tied to the killed processes and are left alone."""
+    prefixes = tuple(f"sem.loky-{pid}-" for pid in pids)
+    for name in _own_semaphores() - before:
+        if prefixes and name.startswith(prefixes):
+            (_SHM / name).unlink(missing_ok=True)
+
+
+def _group_ended(pgid):
+    """True once process group ``pgid`` has no live member: read from /proc where there is one,
+    otherwise asked with signal 0 (_group_has_no_live_member)."""
+    return not _process_group(pgid) if _HAS_PROC else _group_has_no_live_member(pgid)
+
+
+@pytest.fixture
+def private_tmp():
+    """An empty folder with a short path, removed after the test (as in test_pool.py)."""
+    import shutil
+    import tempfile
+
+    folder = Path(tempfile.mkdtemp(dir="/tmp"))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.mark.anyio
+async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_folder_and_a_restart_removes_it(
+    worker_home, isolated_home, monkeypatch, tmp_path, private_tmp
+):
+    import signal
+
+    from flare_mcp.config import load_config
+    from flare_mcp.tasks import qpp
+
+    async with Client(server.mcp) as client:
+        run_id = await detection_run(client)
+    monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")
+    started = tmp_path / "fits-started"
+    started.mkdir()
+    monkeypatch.setenv("FAKE_WORKER_FIT_STARTED", str(started))
+    gate = tmp_path / "fit-gate"  # the fits wait while it exists, so none ends before the kill
+    gate.touch()
+    monkeypatch.setenv("FAKE_WORKER_FIT_GATE", str(gate))
+    # The worker's system temp folder, where Python would put the socket: empty, and with a short
+    # path, so that the socket would fit there if it went there.
+    private = private_tmp
+    monkeypatch.setenv("TMPDIR", str(private))
+    prepared = qpp.prepare(run_id, 1, 10)
+    worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
+    job = isolated_home / "jobs" / prepared["job_id"]
+    status = job / "status.json"
+    # The groups the cleanup below kills. A group seen to have no live member is taken off at once:
+    # by the cleanup its id may belong to someone else's group.
+    groups = []
+
+    def python_s_own():
+        return [p.name for p in private.iterdir() if p.name.startswith("pymp-")]
+
+    semaphores = _own_semaphores()  # to remove only the ones the killed processes leave behind
+    killed = set()
+    try:
+        qpp.submit(worker, load_config(), prepared)
+        pid = _wait_for(lambda: _status(status).get("pid"), 120)
+        groups.append(pid)
+        killed.add(pid)
+        # Once a fit process has entered a fit, the fork server it came from is listening.
+        assert _wait_for(lambda: [p for p in started.iterdir() if int(p.name) != pid], 120), "no fit ever started"
+        assert python_s_own() == []
+        sockets = _wait_for(lambda: [p.name for p in (job / "mp").iterdir() if p.is_socket()]
+                            if (job / "mp").is_dir() else [], 120)
+        assert len(sockets) == 1, sockets
+        # The pids the semaphores left by the kill can carry: the worker's (seen so far), the fits'.
+        killed.update(int(p.name) for p in started.iterdir())
+        if _HAS_PROC:
+            killed.update(_process_group(pid))
+        os.killpg(pid, signal.SIGKILL)  # as at the time limit: the whole job, fork server included
+        assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
+        if _wait_for(lambda: _group_ended(pid), 60):
+            groups.remove(pid)
+        gate.unlink()
+        view = qpp.submit(worker, load_config(), prepared)
+        assert view.state in executor.LIVE
+        final = _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state
+                          not in executor.LIVE and executor.read_job(isolated_home, prepared["job_id"]), 900, 0.5)
+        assert final and final.state == "done", final
+        record = _status(status)
+        groups.append(record["pid"])
+        assert _wait_for(lambda: not executor.pid_alive(record["pid"], record["proc_start"]), 60)
+        if _wait_for(lambda: _group_ended(record["pid"]), 60):
+            groups.remove(record["pid"])
+        assert python_s_own() == []
+        assert [p for p in (isolated_home / "jobs").rglob("*") if p.name == sockets[0]] == []
+    finally:
+        gate.unlink(missing_ok=True)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        _remove_semaphores_of(killed, semaphores)

@@ -182,12 +182,13 @@ def _link_or_copy(final: Path, mine: Path) -> None:
             raise
 
 
-def discard_download(final: Path, still_unreadable: Callable[[Path], bool]) -> bool:
-    """Remove a downloaded file that cannot be read, under its download lock, but only if it is
-    still unreadable there: another job may have just replaced it with a good copy. Returns
-    True if the file was removed."""
+def discard_download(final: Path, still_bad: Callable[[Path], bool]) -> bool:
+    """Remove a downloaded file that was found bad, under its download lock, but only if
+    ``still_bad`` says it is still bad there: another job may have just replaced it with a good
+    copy. Returns True if the file was removed (or was already gone). An exception out of
+    ``still_bad`` propagates, and the file is kept."""
     with file_lock(_download_lock(final)):
-        if final.is_file() and not still_unreadable(final):
+        if final.is_file() and not still_bad(final):
             return False
         final.unlink(missing_ok=True)
         return True

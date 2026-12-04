@@ -2,6 +2,7 @@
 script that adds them to the worker's task table and then runs the real worker."""
 
 import dataclasses
+import io
 import json
 import os
 import signal
@@ -393,15 +394,241 @@ def test_a_gone_worker_without_a_time_limit_record_is_dead(isolated_home):
     assert view.state == "dead"
 
 
+# Linux and macOS read the start time of a process; a /proc of an outer PID namespace, or a
+# system with neither /proc nor libproc, does not.
+needs_start_time = pytest.mark.skipif(
+    executor.process_start(os.getpid()) is None,
+    reason="the start time of a process cannot be read here (a /proc of another PID namespace, "
+    "or neither /proc nor libproc)",
+)
+
+
+@needs_start_time
 def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home, late_clock):
     me, start = os.getpid(), executor.process_start(os.getpid())
-    assert start is not None  # Linux: /proc is there
     now = time.monotonic()
     assert executor.job_view(write_status(isolated_home, JOB_A, running(me, start, now, 100))).state == "running"
     assert executor.job_view(write_status(isolated_home, JOB_B, running(me, start + 1, now, 100))).state == "dead"
     # Without a start time to compare, a live pid far past the limit is not taken for the worker.
     old = now - 100 - executor.UNVERIFIED_GRACE_S - 1
     assert executor.job_view(write_status(isolated_home, JOB_C, running(me, None, old, 100))).state == "dead"
+
+
+@needs_start_time
+def test_the_start_time_of_a_process_is_the_same_whoever_reads_it():
+    start = executor.process_start(os.getpid())
+    assert type(start) is int
+    assert executor.process_start(os.getpid()) == start
+    code = "import os; from flare_mcp import executor; print(executor.process_start(os.getppid()))"
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert int(child.stdout) == start  # so a server can tell its worker by it
+
+
+def test_a_zombie_child_is_not_alive():
+    child = subprocess.Popen(["true"])  # never registered in _CHILDREN, so nothing reaps it here
+    try:
+        ends = time.monotonic() + 30
+        while time.monotonic() < ends:
+            stat = executor._proc_stat(child.pid)
+            if stat == executor._GONE or (isinstance(stat, tuple) and stat[0] == "Z"):
+                break
+            time.sleep(0.02)
+        # macOS reports a zombie as gone; Linux shows it in the zombie state.
+        assert stat == executor._GONE or (isinstance(stat, tuple) and stat[0] == "Z"), stat
+        assert not executor.pid_alive(child.pid, None)
+    finally:
+        child.wait()
+
+
+@needs_start_time
+def test_the_same_pid_with_another_start_time_is_not_alive():
+    me, start = os.getpid(), executor.process_start(os.getpid())
+    assert executor.pid_alive(me, start)
+    assert not executor.pid_alive(me, start + 1)
+
+
+def _overdue_sleeper(home, pid, start):
+    """A running job whose worker is ``pid``, past its limit and KILL_AFTER_S (needs late_clock)."""
+    long_ago = time.monotonic() - 1 - executor.KILL_AFTER_S - 1
+    return write_status(home, JOB_A, running(pid, start, long_ago))
+
+
+def _no_kills(monkeypatch):
+    kills = []
+    monkeypatch.setattr(executor, "_signal_kill", kills.append)
+    return kills
+
+
+def test_a_process_that_cannot_be_looked_at_is_alive_and_never_killed(isolated_home, monkeypatch, late_clock, sleeper):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    monkeypatch.setattr(executor, "_proc_stat", lambda pid: None)  # as when libproc or /proc fails
+    assert executor.pid_alive(pid, start)
+    assert executor.job_view(_overdue_sleeper(isolated_home, pid, start)).state == "running"
+    assert kills == []
+    assert status_of(isolated_home, JOB_A)["state"] == "running"
+
+
+def test_a_process_reported_gone_is_not_alive(monkeypatch, sleeper):
+    pid, start = sleeper  # os.kill(pid, 0) still succeeds: the answer must come from _proc_stat
+    monkeypatch.setattr(executor, "_proc_stat", lambda pid: executor._GONE)
+    assert not executor.pid_alive(pid, start)
+    assert not executor.pid_alive(pid, None)
+
+
+def _proc_entries_missing(monkeypatch):
+    """Every /proc/<pid>/stat is missing from a /proc taken as this namespace's own, as /proc
+    mounted with hidepid shows another user's process. Other files open as usual."""
+    real_open = open
+
+    def without_proc(path, *args, **kwargs):
+        if str(path).startswith("/proc/"):
+            raise FileNotFoundError(2, "No such file or directory")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(executor, "_HAS_PROC", True)
+    monkeypatch.setattr(executor, "open", without_proc, raising=False)
+
+
+def test_a_live_worker_whose_proc_entry_is_missing_is_not_taken_for_gone(
+    isolated_home, monkeypatch, late_clock, sleeper
+):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    _proc_entries_missing(monkeypatch)
+    assert executor._proc_stat(pid) is None  # cannot be told, never gone
+    assert executor.pid_alive(pid, start)
+    now = time.monotonic()
+    assert executor.job_view(write_status(isolated_home, JOB_B, running(pid, start, now, 100))).state == "running"
+    # Past its limit it is left alone too: one that cannot be looked at is never killed blind.
+    assert executor.job_view(_overdue_sleeper(isolated_home, pid, start)).state == "running"
+    assert kills == []
+
+
+def test_a_process_that_does_not_exist_is_gone_also_without_its_proc_entry(monkeypatch):
+    _proc_entries_missing(monkeypatch)
+    assert executor._proc_stat(2**31 - 1) == executor._GONE
+
+
+_PROC = os.path.exists("/proc/self/stat")  # Linux; macOS has no /proc
+
+
+def _proc_seen_as(monkeypatch, self_link, status):
+    """/proc as _own_proc sees it, on any system: /proc/self/stat exists, /proc/self links to
+    ``self_link`` and /proc/self/status holds ``status``. Other paths are looked at as usual."""
+    real_exists, real_open = os.path.exists, open
+
+    def exists(path):
+        return path == "/proc/self/stat" or real_exists(path)
+
+    def opens(path, *args, **kwargs):
+        if path == "/proc/self/status":
+            return io.BytesIO(status.encode())
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(executor.os.path, "exists", exists)
+    monkeypatch.setattr(executor.os, "readlink", lambda path: self_link)
+    monkeypatch.setattr(executor, "open", opens, raising=False)
+
+
+def test_a_proc_that_names_this_process_by_its_own_pid_alone_is_its_own(monkeypatch):
+    me = os.getpid()
+    _proc_seen_as(monkeypatch, str(me), f"Name:\tpython\nNStgid:\t{me}\nNSpid:\t{me}\n")
+    assert executor._own_proc() is True
+
+
+def test_a_proc_whose_self_link_matches_only_by_chance_is_not_its_own(monkeypatch):
+    # In the outer namespace this process can have the same number it has in its own.
+    me = os.getpid()
+    _proc_seen_as(monkeypatch, str(me), f"NStgid:\t{me}\t{me}\n")
+    assert executor._own_proc() is False
+
+
+def test_a_proc_without_the_namespace_pids_is_told_by_its_self_link_alone(monkeypatch):
+    # Linux before 4.1 has no NStgid line.
+    _proc_seen_as(monkeypatch, str(os.getpid()), "Name:\tpython\nPid:\t1\n")
+    assert executor._own_proc() is True
+
+
+@pytest.mark.skipif(not _PROC, reason="no /proc on this system")
+def test_a_proc_that_names_another_pid_for_this_process_is_not_its_own(monkeypatch):
+    # In a PID namespace that sees the outer /proc, /proc/self is this process's pid out there.
+    monkeypatch.setattr(executor.os, "readlink", lambda path: str(os.getpid() + 1))
+    assert executor._own_proc() is False
+
+
+def test_a_proc_whose_self_link_cannot_be_read_is_not_its_own(monkeypatch):
+    def fails(path):
+        raise PermissionError(13, "Permission denied")
+
+    _proc_seen_as(monkeypatch, str(os.getpid()), f"NStgid:\t{os.getpid()}\n")
+    monkeypatch.setattr(executor.os, "readlink", fails)
+    assert executor._own_proc() is False
+
+
+def test_a_proc_whose_status_cannot_be_read_is_not_its_own(monkeypatch):
+    def fails(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    _proc_seen_as(monkeypatch, str(os.getpid()), "")
+    monkeypatch.setattr(executor, "open", fails, raising=False)
+    assert executor._own_proc() is False
+
+
+@pytest.mark.parametrize(
+    ("status", "own"),
+    [
+        ("Name:\tpython\nNStgid:\t{me}\nNSpid:\t{me}\n", True),  # one PID namespace: this one
+        ("NStgid:\t1234\t{me}\n", False),  # the /proc of the namespace one level out
+        ("NStgid:\t{me}\t{me}\n", False),  # also when the numbers are the same
+        ("Name:\tpython\nPid:\t{me}\n", None),  # Linux before 4.1: the line is not there
+        ("NStgid:\tnot a pid\n", False),
+        ("NStgid:\n", False),
+    ],
+    ids=["own", "outer", "outer same number", "no line", "garbage", "empty"],
+)
+def test_the_namespace_pids_of_a_status_tell_whose_proc_it_is(status, own):
+    me = os.getpid()
+    assert executor._status_says_own(status.format(me=me), me) is own
+
+
+@pytest.mark.skipif(not _PROC, reason="a /proc of another namespace is only found on Linux")
+def test_a_proc_of_another_namespace_is_never_read_and_a_live_worker_stays_alive(monkeypatch, sleeper):
+    pid, _ = sleeper
+    monkeypatch.setattr(executor, "_HAS_PROC", False)  # what _own_proc() answers there
+    assert executor._proc_stat(os.getpid()) is None  # cannot be told, never an outer process's start
+    assert executor.process_start(pid) is None  # what a launch records for its worker there
+    assert executor.pid_alive(pid, None)
+
+
+@pytest.mark.parametrize(
+    ("last", "state"),
+    [
+        (lambda start: ("Z", start), "dead"),  # it died while the kill waited for the lock
+        (lambda start: ("R", start + 1), "dead"),  # and its pid went to another process
+        (lambda start: executor._GONE, "dead"),
+        (lambda start: None, "running"),  # it could not be looked at: left alone
+    ],
+    ids=["zombie", "other start", "gone", "cannot tell"],
+)
+def test_the_worker_is_checked_once_more_right_before_it_is_killed(
+    isolated_home, monkeypatch, late_clock, sleeper, last, state
+):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    real, calls = executor._proc_stat, []
+
+    def changes_after_the_first_look(asked):
+        calls.append(asked)
+        return real(asked) if len(calls) == 1 else last(start)
+
+    monkeypatch.setattr(executor, "_proc_stat", changes_after_the_first_look)
+    view = executor.job_view(_overdue_sleeper(isolated_home, pid, start))
+    assert view.state == state
+    assert len(calls) >= 2  # the look in pid_alive, then the one under the lock
+    assert kills == []
+    assert os.waitpid(pid, os.WNOHANG) == (0, 0)  # the sleeper still runs
+    assert status_of(isolated_home, JOB_A)["state"] == "running"  # no timed_out record
 
 
 def _in_threads(*targets):

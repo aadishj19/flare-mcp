@@ -34,8 +34,9 @@ jobs:
     name: offline tests (macOS, Python 3.12)
     runs-on: macos-latest
     timeout-minutes: 30
-    # macOS is untested so far. A failure is marked on this job but the run stays green and does
-    # not block the pull request. Remove this line once the job is green.
+    # The job liveness checks now read macOS's libproc, so the tests that failed here for want of
+    # /proc are expected to pass. Until a few runs are green, a failure is marked on this job but
+    # the run stays green and does not block the pull request. Then remove this line.
     continue-on-error: true
     env:
       UV_PYTHON: "3.12"

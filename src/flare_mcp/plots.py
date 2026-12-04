@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
+from flare_mcp import failures  # noqa: E402
 from flare_mcp.rank_procedure import floor_text  # noqa: E402
 
 MM_PER_INCH = 25.4
@@ -187,15 +188,42 @@ def closeup(
 
 
 def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
-    """Draw one figure. If it fails, its files are removed and its name noted in ``failed``;
-    the caller goes on with the other figures."""
+    """Draw one figure. If it fails, its files are removed. A failure of the machine (a full disk
+    or no memory left, failures.machine_stop) is then raised again: the job fails and can be run
+    again, where a run stored without this figure would be reused without it for good. Any other
+    error notes the figure's name in ``failed``, and the caller goes on with the other figures."""
     try:
         return draw()
-    except Exception:
+    except Exception as exc:
         for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
             path.unlink(missing_ok=True)
+        if failures.machine_stop(exc, also=_pillow_out_of_memory):
+            raise
         failed.append(what)
         return []
+
+
+# Pillow, which writes the PNG files, reports an encoder that ran out of memory (its status -9) as
+# a plain OSError without an errno, which failures.machine_stop cannot tell from any other error.
+# Its text is built in PIL/ImageFile.py (_get_oserror): the status text "out of memory" from
+# Pillow's C core, or "out of memory error" from ImageFile.ERRORS where the core gives none, then
+# " when writing image file".
+_PILLOW_OUT_OF_MEMORY = frozenset(
+    {"out of memory when writing image file", "out of memory error when writing image file"}
+)
+
+
+def _pillow_out_of_memory(exc: BaseException) -> bool:
+    """True if ``exc`` itself is the error Pillow raises when its encoder runs out of memory: an
+    OSError with no errno and exactly that text. Its causes and the members of a group are
+    reached by failures.machine_stop, which calls this on each exception it looks at."""
+    return (
+        type(exc) is OSError
+        and exc.errno is None
+        and len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0] in _PILLOW_OUT_OF_MEMORY
+    )
 
 
 # At most this many stars that were not ranked are named under the ranking plot; the rest are counted.

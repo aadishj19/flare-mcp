@@ -13,6 +13,7 @@ import inspect
 import math
 from pathlib import Path
 
+from flare_mcp import failures
 from flare_mcp.config import detection_defaults
 from flare_mcp.executor import TaskError, set_stage
 from flare_mcp.validation import InvalidInput
@@ -44,6 +45,13 @@ class Unreadable(TaskError):
 
     def __init__(self, cls: str):
         super().__init__("library_failed", "lightkurve.read", cls)
+
+
+class WrongStar(TaskError):
+    """The file's header does not name the TIC id and sector the file was downloaded for."""
+
+    def __init__(self):
+        super().__init__("wrong_star", "lightkurve.read")
 
 
 def effective_parameters(cadence: int, n1: int | None = None, n2: int | None = None, n3: int | None = None) -> dict:
@@ -106,13 +114,75 @@ def _read(path: Path, arguments: dict) -> object:
         raise Unreadable(type(exc).__name__) from exc
 
 
-def unreadable(path: Path) -> bool:
-    """True if lightkurve cannot read the file at all."""
+def machine_stopped(exc: BaseException) -> bool:
+    """True if a failed read is the machine's failure (a full disk, no memory left), found
+    anywhere in the chain of ``exc``, contexts included: then the file is not to blame."""
+    return failures.machine_stop(exc, context=True)
+
+
+def _bytes_readable(path: Path) -> None:
+    """Read the whole file with a plain open. Any OSError propagates: lightkurve drops the cause of
+    a disk error and raises its own error, while this read keeps the errno."""
+    with open(path, "rb") as handle:
+        while handle.read(1 << 20):
+            pass
+
+
+def _fits_opens(path: Path) -> None:
+    """Open the file once with astropy and read its primary header, as lightkurve does first to
+    tell the file type. A failure of the machine there (machine_stopped, say an ENOMEM from
+    astropy's memory mapping) is raised: lightkurve catches an OSError from that open and later
+    raises its own error without it, so a good file would look unreadable. Any other failure is
+    left for lightkurve's own read to judge."""
+    from astropy.io import fits
+
     try:
-        _read(path, {"quality_bitmask": "none", "flux_column": FLUX_COLUMN})
-    except Unreadable:
+        with fits.open(path) as hdus:
+            hdus[0].header
+    except Exception as exc:
+        if machine_stopped(exc):
+            raise
+
+
+# The read the two checks below make: no quality mask, so nothing about the file is left out.
+_CHECK_READ = {"quality_bitmask": "none", "flux_column": FLUX_COLUMN}
+
+
+def _names(lc: object, tic_id: int, sector: int) -> bool:
+    """True if the header lightkurve read names this TIC id and sector (keys in any case)."""
+    meta = {key.lower(): value for key, value in lc.meta.items()}
+    return meta.get("ticid") == tic_id and meta.get("sector") == sector
+
+
+def unreadable(path: Path) -> bool:
+    """True if lightkurve cannot read the file at all, while its bytes can be read. A disk error
+    while reading the bytes (OSError), and a read or an open by astropy (_fits_opens) that failed
+    because the machine did (machine_stopped), are raised instead: neither says that the file is
+    bad."""
+    _bytes_readable(path)
+    _fits_opens(path)
+    try:
+        _read(path, _CHECK_READ)
+    except Unreadable as exc:
+        if machine_stopped(exc):
+            raise
         return True
     return False
+
+
+def holds_other_star(path: Path, tic_id: int, sector: int) -> bool:
+    """True if the file's header does not name this TIC id and sector, or lightkurve cannot read the
+    file at all (it is no good either way). Raises as unreadable does when the disk or the machine
+    failed."""
+    _bytes_readable(path)
+    _fits_opens(path)
+    try:
+        lc = _read(path, _CHECK_READ)
+    except Unreadable as exc:
+        if machine_stopped(exc):
+            raise
+        return True
+    return not _names(lc, tic_id, sector)
 
 
 def _read_defaults(arguments: dict) -> dict:
@@ -122,15 +192,20 @@ def _read_defaults(arguments: dict) -> dict:
     return {"lightkurve.io.tess.read_tess_lightcurve": _defaults(read_tess_lightcurve, arguments)}
 
 
-def prepare(path: Path, parameters: dict) -> tuple[object, list[dict]]:
+def prepare(path: Path, parameters: dict, expect: tuple[int, int] | None = None) -> tuple[object, list[dict]]:
     """Read and clean one light-curve file and convert it. Returns AltaiPony's FlareLightCurve,
-    not yet detrended, and the record of every call made."""
+    not yet detrended, and the record of every call made.
+
+    With ``expect`` = (TIC id, sector), a file whose header names another star or sector raises
+    WrongStar as soon as it is read, before anything is computed on it."""
     from altaipony.lcio import to_flare_lightcurve
 
     clean = parameters["clean"]
     read_args = {"quality_bitmask": clean["quality_bitmask"], "flux_column": clean["flux_column"]}
     set_stage("lightkurve.read")
     lc = _read(path, read_args)
+    if expect is not None and not _names(lc, *expect):
+        raise WrongStar()
     what = "read the file and apply the quality mask"
     steps = [_step(what, "lightkurve", "lightkurve.read", read_args, len(lc), _read_defaults(read_args))]
     stage = "LightCurve.remove_nans"
@@ -185,10 +260,11 @@ def search(flc: object, parameters: dict) -> tuple[object, list[dict]]:
     return flc, steps
 
 
-def detect(path: Path, parameters: dict) -> tuple[object, list[dict]]:
+def detect(path: Path, parameters: dict, expect: tuple[int, int] | None = None) -> tuple[object, list[dict]]:
     """Read, clean, detrend and search one light-curve file (prepare, then search). Returns
-    AltaiPony's FlareLightCurve after find_flares and the record of every call made."""
-    flc, steps = prepare(path, parameters)
+    AltaiPony's FlareLightCurve after find_flares and the record of every call made. ``expect``
+    is passed on to prepare."""
+    flc, steps = prepare(path, parameters, expect)
     flc, found = search(flc, parameters)
     return flc, steps + found
 

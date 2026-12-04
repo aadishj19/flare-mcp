@@ -8,13 +8,15 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, NamedTuple, NoReturn
 
 import anyio
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import WithJsonSchema
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.shared.exceptions import MCPError
+from mcp.types import CallToolResult, ImageContent, InputRequiredResult, TextContent
+from mcp_types.jsonrpc import INVALID_PARAMS
+from pydantic import AnyUrl, ValidationError, WithJsonSchema
 
 # Tool arguments are typed loosely so that every value reaches validation.py, whose messages
 # never echo a path. The SDK's own type check would reject a wrong type first, with a message
@@ -76,7 +78,49 @@ async def _stdout_to_stderr(_server: MCPServer) -> AsyncIterator[None]:
     yield
 
 
-mcp = MCPServer("flare-mcp", version=__version__, lifespan=_stdout_to_stderr)
+def _argument_problem(name: str, cause: ValidationError, properties: dict) -> str:
+    """The reply to arguments that the SDK's own check refused, such as a missing one. It names
+    the arguments only: pydantic's text would repeat every value the client sent."""
+    problems = set()
+    for err in cause.errors(include_url=False, include_context=False, include_input=False):
+        loc = err["loc"]
+        argument = loc[0] if loc and loc[0] in properties else "an argument"
+        problems.add((str(argument), "is required." if err["type"] == "missing" else "was not accepted."))
+    return f"{name}: " + " ".join(f"{argument} {what}" for argument, what in sorted(problems))
+
+
+class _Server(MCPServer):
+    """The SDK's server, with error replies that never repeat what the client sent: an unknown
+    tool name, the other arguments of a call that misses one, a resource URI or a prompt name.
+    flare-mcp has no resources and no prompts, so those requests are refused with a fixed text."""
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        schemas = {tool.name: tool.input_schema.get("properties", {}) for tool in await self.list_tools()}
+        if name not in schemas:
+            raise ToolError("There is no tool with that name. The tools are: " + ", ".join(sorted(schemas)) + ".")
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError:
+            raise
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                # The cause stays the ValidationError, so the SDK still logs the field names.
+                raise ToolError(_argument_problem(name, exc.__cause__, schemas[name])) from exc.__cause__
+            raise
+
+    async def read_resource(self, uri: AnyUrl | str, context: Context | None = None) -> NoReturn:
+        # An MCPError reaches the client as it is; a ResourceError would get the URI attached.
+        raise MCPError(INVALID_PARAMS, "This server has no resources.")
+
+    async def get_prompt(
+        self, name: str, arguments: dict[str, Any] | None = None, context: Context | None = None
+    ) -> NoReturn:
+        raise MCPError(INVALID_PARAMS, "This server has no prompts.")
+
+
+mcp = _Server("flare-mcp", version=__version__, lifespan=_stdout_to_stderr)
 
 
 def _as_text(result: dict) -> str:

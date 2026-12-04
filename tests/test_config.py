@@ -98,6 +98,29 @@ def test_error_echo_is_short(monkeypatch, name, value, says):
     assert len(str(caught.value)) < 150
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "says"),
+    [
+        ("FLARE_MCP_MAX_JOBS", "/home/someone/x", "must be a whole number"),
+        ("FLARE_MCP_INLINE_WAIT_S", "~someone/x", "must be a plain decimal number"),
+        ("FLARE_MCP_HOME", "someone/x", "must be an absolute path"),
+        ("FLARE_MCP_HOME", "~someone_flare_mcp_no_such_user/x", "could not be expanded"),
+    ],
+)
+def test_a_setting_that_looks_like_a_path_is_not_echoed(monkeypatch, name, value, says):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=says) as caught:
+        load_config()
+    assert "someone" not in str(caught.value)
+
+
+def test_a_setting_that_is_not_a_path_is_still_shown(monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_MAX_JOBS", "two")
+    with pytest.raises(ConfigError) as caught:
+        load_config()
+    assert str(caught.value) == "FLARE_MCP_MAX_JOBS must be a whole number written with the digits 0-9, got 'two'"
+
+
 def test_detection_defaults_are_fresh_plain_dicts():
     assert detection_defaults(120) == {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 2, "max_window": None, "minsep": 3}
     assert detection_defaults(20) == {"gp_bin_factor": 10, "N1": 3, "N2": 2, "N3": 3, "max_window": 60, "minsep": 3}

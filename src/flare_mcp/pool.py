@@ -5,11 +5,49 @@ files (the run lock among them) and none of its threads, and each one ends itsel
 worker is gone, so a worker killed alone leaves nothing behind that could keep the run lock or
 go on computing. The function, the initializer and the tasks are pickled to the processes, so
 the functions must be top-level functions of a module the processes can import.
+
+The fork server listens on a socket file. Python puts it in a new pymp-* folder under the
+system temp folder and removes that folder when the process exits normally, which a worker
+killed at its time limit never does. The worker therefore calls use_job_socket_folder() first,
+which moves the socket into the folder mp/ of the job folder. A killed worker's mp/ then stays
+until the job is started again: the restart puts the job in a new folder and removes the old
+one, mp/ included. Until then it is counted by the data folder's size limit (a socket file
+has size 0).
 """
 
+import os
 from collections.abc import Callable
 
 _WATCH_S = 0.25
+_SOCKET_FOLDER = "mp"
+
+
+def use_job_socket_folder() -> None:
+    """Make the fork server of this process put its socket in the folder mp/ of the current
+    folder (the job folder, for a worker), and remove that folder when the process exits.
+
+    The path is relative because a socket path may be at most about 100 bytes and the data
+    folder's path can be long; the worker works inside its job folder, so mp/ is always short,
+    also after the server renames the folder aside. Only the worker calls this: anyone else who
+    calls run_in_processes keeps Python's own temp folder, so nothing is created or removed in
+    a folder that may hold something else. An mp/ that is already there was not made here and
+    may belong to someone else, so it is left alone and Python's own temp folder is used. The
+    setting is the one Python's multiprocessing.util.get_temp_dir reads and writes, a private
+    attribute: on a Python without it, the default stays."""
+    import multiprocessing.process
+    import multiprocessing.util
+    import shutil
+
+    try:
+        config = multiprocessing.process.current_process()._config
+        if config.get("tempdir") is not None:  # Python has made its own folder already
+            return
+        os.mkdir(_SOCKET_FOLDER, 0o700)  # FileExistsError is an OSError: not ours, Python's default
+        config["tempdir"] = _SOCKET_FOLDER
+    except (AttributeError, OSError):  # another Python, or a folder that cannot be written
+        return
+    # The same priority as Python's own removal of its temp folder: after everything else.
+    multiprocessing.util.Finalize(None, shutil.rmtree, args=(_SOCKET_FOLDER, True), exitpriority=-100)
 
 
 def _follow_parent(worker: int, worker_start: int | None) -> None:

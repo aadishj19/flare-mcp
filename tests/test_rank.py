@@ -23,7 +23,9 @@ from pathlib import Path
 import pytest
 from astropy.stats import poisson_conf_interval
 
+import plot_faults
 import rank_fixtures as rf
+import synthetic
 from flare_mcp import executor, plots, provenance, store
 from flare_mcp import rank_procedure as procedure
 from flare_mcp.config import load_config
@@ -322,6 +324,27 @@ def test_products_that_cannot_be_used_are_listed_and_not_tried_again_within_the_
     assert "product 104 11" in calls and "product 107 11" in calls and downloads == [107] * 3
     assert {r["tic_id"]: r["reason"] for r in last["not_comparable"]} == reasons
     assert len(checkpoint(isolated_home, prepared)["cannot"]) == 2
+
+
+def test_a_downloaded_file_of_another_star_is_listed_and_not_kept(isolated_home, monkeypatch):
+    real_download = flares._download
+
+    def download(rows, folder):
+        path = real_download(rows, folder)
+        tic = int(rows[0]["target_name"])
+        if tic == 105:  # the archive serves the light curve of TIC 106 under the product name of TIC 105
+            spec = rf.STARS[tic]
+            path.unlink()
+            synthetic.write_spoc_file(path, tic=tic + 1, sector=rf.SECTOR, cadence=rf.CADENCE, days=spec["days"],
+                                      flares=spec["flares"], quality=rf.QUALITY, noise=spec["noise"])
+        return path
+
+    monkeypatch.setattr(flares, "_download", download)
+    _, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert [(r["tic_id"], r["reason"]) for r in result["not_comparable"]] == [(105, rank.WRONG_STAR)]
+    assert builds(isolated_home) == []  # found when the file is read, before any run is built
+    tess = isolated_home / "mast" / "tess"
+    assert [p.name for p in tess.iterdir() if p.name != ".locks"] == []
 
 
 def _fails_with(error):
@@ -1801,6 +1824,66 @@ def test_a_figure_that_fails_leaves_a_warning_and_the_ranking_finishes(template,
         "These plots could not be drawn, so they are missing from the files: the ranking plot.")
     assert not any(f.endswith((".pdf", ".png")) for f in result["files"])
     assert rank.find_run(isolated_home, prepared["params"]["rank_run_id"]) == result
+
+
+def _ranking_plot_raising(monkeypatch, raised):
+    """Make the ranking plot write half a file and raise ``raised``; returns the list of its stems."""
+    stems = []
+
+    def broken(stem, **kwargs):
+        stems.append(stem)
+        stem.with_suffix(".pdf").write_bytes(b"half")  # as if it broke half-way
+        raise raised
+
+    monkeypatch.setattr(plots, "ranking", broken)
+    return stems
+
+
+@pytest.mark.parametrize("make", plot_faults.MACHINE)
+def test_a_figure_that_stops_on_a_full_disk_or_memory_stops_the_ranking_and_a_second_call_builds_nothing_again(
+    isolated_home, monkeypatch, make
+):
+    real_plot = plots.ranking
+    raised = make()
+    stems = _ranking_plot_raising(monkeypatch, raised)
+    rid = rank.prepare(["TIC 105"], rf.CADENCE, rf.MIN_ED, [11])["params"]["rank_run_id"]
+    with pytest.raises(type(raised)) as caught:
+        ranking(isolated_home, ["TIC 105"], sectors=[11])  # TIC 105's pair is built here
+    assert caught.value is raised
+    assert stems and stems[0].parent.name == f".build-{rid}"
+    assert not (isolated_home / "runs" / rid).exists()
+    assert not (isolated_home / "runs" / f".build-{rid}").exists()  # the half-written figure with it
+    assert rank.find_run(isolated_home, rid) is None
+    assert builds(isolated_home) == ["build_detection 105 11", "build_completeness 105 11"]
+    assert len(rf.pair_folders(isolated_home, 105)) == 3  # the pair's runs and data file are kept
+
+    monkeypatch.setattr(plots, "ranking", real_plot)
+    downloads = []
+    real_download = flares._download
+
+    def download(rows, folder):
+        downloads.append(int(rows[0]["target_name"]))
+        return real_download(rows, folder)
+
+    monkeypatch.setattr(flares, "_download", download)
+    prepared, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    assert downloads == []
+    assert builds(isolated_home) == ["build_detection 105 11", "build_completeness 105 11"]
+    assert [row["tic_id"] for row in result["ranked"] + result["not_comparable"]] == [105]
+    assert any(f.endswith(".pdf") for f in result["files"])
+    assert rank.find_run(isolated_home, rid) == result
+
+
+@pytest.mark.parametrize("make", plot_faults.ORDINARY)
+def test_a_figure_that_fails_for_another_reason_is_still_a_warning(isolated_home, monkeypatch, make):
+    stems = _ranking_plot_raising(monkeypatch, make())
+    prepared, result = ranking(isolated_home, ["TIC 105"], sectors=[11])
+    rid = prepared["params"]["rank_run_id"]
+    assert result["warnings"][-1] == (
+        "These plots could not be drawn, so they are missing from the files: the ranking plot.")
+    assert not any(f.endswith((".pdf", ".png")) for f in result["files"])
+    assert rank.find_run(isolated_home, rid) == result
+    assert not (isolated_home / "runs" / rid / f"{stems[0].name}.pdf").exists()
 
 
 def _drawn(monkeypatch):

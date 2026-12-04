@@ -34,7 +34,7 @@ def short_repr(value: object) -> str:
     return text if len(text) <= ECHO_LENGTH else text[: ECHO_LENGTH - 3] + "..."
 
 
-def _got(value: object) -> str:
+def got(value: object) -> str:
     """'got <value>' for an error message, but never a value that looks like a file path (a
     pasted path can carry the user name) and never the contents of a list or a dict."""
     if isinstance(value, str) and any(c in value for c in "/\\~"):
@@ -61,12 +61,12 @@ def validate_target(target: object) -> int | str:
         return int(digits)
     if cleaned[:3].lower() == "tic":
         # Near misses such as 'TIC-5' or 'TIC 5.0' would otherwise go to the resolver as a name.
-        raise InvalidInput(f"target is not a TIC id as written ({_got(cleaned)}). Write it as 'TIC 441420236'.")
+        raise InvalidInput(f"target is not a TIC id as written ({got(cleaned)}). Write it as 'TIC 441420236'.")
     if len(cleaned) > MAX_NAME_LENGTH:
         raise InvalidInput(f"target name is longer than {MAX_NAME_LENGTH} characters")
     if not _NAME_RE.fullmatch(cleaned) or not any(c.isalnum() for c in cleaned):
         raise InvalidInput(
-            f"target is not accepted ({_got(target)}). Use 'TIC <digits>' or a star name made of "
+            f"target is not accepted ({got(target)}). Use 'TIC <digits>' or a star name made of "
             "letters, digits, spaces and + - . '"
         )
     return cleaned
@@ -75,7 +75,7 @@ def validate_target(target: object) -> int | str:
 def _plain_int(value: object, name: str) -> int:
     # bool is a subclass of int, so True would otherwise pass as 1.
     if isinstance(value, bool) or not isinstance(value, int):
-        raise InvalidInput(f"{name} must be an integer, {_got(value)}")
+        raise InvalidInput(f"{name} must be an integer, {got(value)}")
     return value
 
 
@@ -152,7 +152,7 @@ def validate_targets(value: object, maximum: int) -> list[str]:
     """A list of 1 to ``maximum`` targets, each checked as validate_target does and stored as
     stored_target gives it. The same star written twice ('TIC 05' and 'tic5') is refused."""
     if not isinstance(value, list):
-        raise InvalidInput(f"targets must be a list of TIC ids or star names, {_got(value)}")
+        raise InvalidInput(f"targets must be a list of TIC ids or star names, {got(value)}")
     if not 1 <= len(value) <= maximum:
         raise InvalidInput(f"targets must hold 1 to {maximum} stars, got {len(value)}")
     stored: list[str] = []
@@ -172,7 +172,7 @@ def validate_min_ed(value: object) -> float:
     (not a boolean, not text) from 0.001 to 1,000,000, returned as a float."""
     low, high = MIN_ED_RANGE_S
     if type(value) not in (int, float):
-        raise InvalidInput(f"min_ed must be a number of seconds, {_got(value)}")
+        raise InvalidInput(f"min_ed must be a number of seconds, {got(value)}")
     # Compared before any conversion: a float cannot hold a very large integer, and nan fails both.
     if not (low <= value <= high):
         raise InvalidInput(f"min_ed must be between {low:g} and {high:g} seconds, got {short_repr(value)}")
@@ -185,7 +185,7 @@ def validate_sectors(value: object, maximum: int) -> list[int] | None:
     if value is None:
         return None
     if not isinstance(value, list):
-        raise InvalidInput(f"sectors must be a list of sector numbers or left out, {_got(value)}")
+        raise InvalidInput(f"sectors must be a list of sector numbers or left out, {got(value)}")
     if not 1 <= len(value) <= maximum:
         raise InvalidInput(f"sectors must hold 1 to {maximum} sectors, got {len(value)}")
     numbers = [validate_sector(item) for item in value]
@@ -202,13 +202,13 @@ def validate_mission(mission: object) -> str:
 
 def validate_method(method: object) -> str:
     if method not in METHODS:
-        raise InvalidInput(f"method must be one of {', '.join(METHODS)}, {_got(method)}")
+        raise InvalidInput(f"method must be one of {', '.join(METHODS)}, {got(method)}")
     return method
 
 
 def _validate_id(value: object, name: str) -> str:
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
-        raise InvalidInput(f"{name} must be {ID_LENGTH} lowercase hex characters, {_got(value)}")
+        raise InvalidInput(f"{name} must be {ID_LENGTH} lowercase hex characters, {got(value)}")
     return value
 
 
