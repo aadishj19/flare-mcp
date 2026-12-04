@@ -17,7 +17,7 @@ from flare_mcp import executor, qpp_procedure, server, store
 from flare_mcp import survey_procedure as procedure
 from flare_mcp.detectors import altaipony
 from flare_mcp.tasks import flares, qpp, rank, survey
-from test_survey import made_up_survey
+from test_survey import OLD_ANSWERS, made_up_survey
 
 FAKE_WORKER = str(Path(__file__).with_name("fake_archive_worker.py"))
 REPLY_MAX = 5900
@@ -294,6 +294,21 @@ async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are
     assert server._survey_progress(isolated_home, None, True) == ""
 
 
+@pytest.mark.anyio
+async def test_a_job_whose_params_lack_its_time_limit_is_timed_by_the_limit_in_its_status(isolated_home, monkeypatch):
+    params = survey.prepare([f"TIC {i}" for i in range(1, 101)], 120, [11, 12], 0)["params"]
+    running = {**_running_status(), "time_limit_s": 120}
+    folder = isolated_home / "jobs" / ("a" * 16)
+    folder.mkdir(parents=True)
+    # A params.json with no time limit (a job started before it was recorded); the server's own is 3600 s.
+    (folder / "params.json").write_text(json.dumps({"task": survey.TASK, "params": params, "worker_processes": 1}))
+    (folder / "status.json").write_text(json.dumps(running))
+    monkeypatch.setattr(survey, "_job", [running["started_mono"]])
+    survey.save_position(isolated_home, params, "pairs", 0, 200, 1, 11)  # 200 star-sectors left, about 83 minutes
+    text = (await _get_job_texts(("a" * 16,)))["a" * 16]
+    assert "time limit of 120 s" in text and "3600" not in text, text
+
+
 def test_the_time_left_of_a_survey_job_is_capped_by_the_time_before_its_limit(isolated_home, monkeypatch):
     params = survey.prepare([f"TIC {i}" for i in range(1, 101)], 120, [11, 12], 0)["params"]
     monkeypatch.setattr(survey, "_job", [5.0])  # the start stamp of the job, as its worker writes it
@@ -310,14 +325,15 @@ def test_the_time_left_of_a_survey_job_is_capped_by_the_time_before_its_limit(is
     assert "The job stops at its time limit of 65 s before that" in text and check == "after about 5 s"
     text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, 64.5)
     assert "The job stops at its time limit of 65 s before that" in text and check == "after about 1 s"
-    # No time left: the job is at its limit and its worker is stopped within executor.KILL_AFTER_S,
-    # the check is after that long, and the same call goes on from what is done.
+    # No time left: the job is at its limit, the check is after executor.KILL_AFTER_S (within which
+    # a server stops a worker that goes on, so no stop is promised), and the same call goes on from
+    # what is done once it has stopped.
     monkeypatch.setattr(executor, "KILL_AFTER_S", 45.0)
     for elapsed in (65, 70):
         text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, elapsed)
-        assert text.endswith(". The job is at its time limit of 65 s and is stopped within 45 s, and then calling "
-                             "survey_flares again with the same arguments continues with what is done")
-        assert "before that" not in text and check == "after about 45 s"
+        assert text.endswith(". The job is at its time limit of 65 s; once it has stopped, calling survey_flares "
+                             "again with the same arguments continues with what is done")
+        assert "before that" not in text and "stopped within" not in text and check == "after about 45 s"
     # Two left (50 s), which fit in the time left.
     survey.save_position(isolated_home, params, "pairs", 198, 200, 100, 11)
     text, check = server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000)
@@ -477,7 +493,7 @@ def _largest(home, tmp_path, monkeypatch):
     params, record, rows = made_up_survey(home, 20)
     build = tmp_path / "build"
     build.mkdir()
-    result = survey.build_tables(build, params, record, rows, "2026-12-01T12:00:00+00:00")
+    result = survey.build_tables(build, params, record, rows, "2026-12-01T12:00:00+00:00", *OLD_ANSWERS)
     assert survey.valid_result(result, params["survey_run_id"])
     return result
 
@@ -492,7 +508,7 @@ def test_the_largest_survey_gives_a_small_reply_with_rows_dropped_from_the_stars
     isolated_home, tmp_path, monkeypatch
 ):
     result = _largest(isolated_home, tmp_path, monkeypatch)
-    assert len(result["warnings"]) == 9 and len(result["stars"]) == 20 and len(result["qpp_candidates"]) == 10
+    assert len(result["warnings"]) == 10 and len(result["stars"]) == 20 and len(result["qpp_candidates"]) == 10
     reply, text = server._survey_reply(result, "e" * 16)
     print("largest", _check(reply, text))
     stars, candidates = _rows(reply, "stars"), _rows(reply, "qpp_candidates")
@@ -525,7 +541,7 @@ def test_a_survey_at_its_text_limits_still_fits_with_no_rows_left(isolated_home,
     result = _largest(isolated_home, tmp_path, monkeypatch)
     rid = result["provenance"]["run_id"]
     result["summary"] += "x" * (survey.SUMMARY_MAX - len(result["summary"]))
-    result["warnings"].append("x")
+    result["warnings"] += ["x"] * (survey.WARNINGS_MAX - len(result["warnings"]))
     room = survey.WARNINGS_TOTAL_MAX - sum(map(len, result["warnings"]))
     for i, warning in enumerate(result["warnings"]):
         added = min(room, survey.WARNING_MAX - len(warning))

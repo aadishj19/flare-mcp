@@ -33,6 +33,9 @@ from flare_mcp.tasks import flares, observations, qpp, rank, survey
 from flare_mcp.validation import InvalidInput
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+# build_tables' search cache and time for a survey whose archive answers (of T0) are older than the
+# cache: its result has the warning of old archive answers.
+OLD_ANSWERS = (7, T0 + timedelta(days=30))
 STORED = (101, 102, 103, 105)  # the stars whose sector 11 detection the template holds
 
 
@@ -1076,6 +1079,33 @@ def test_an_unfinished_survey_keeps_its_archive_answers_whatever_the_search_cach
     later = T0 + timedelta(days=30)  # and FLARE_MCP_SEARCH_CACHE_DAYS is 0
     result = survey.run(params, isolated_home.parent / "job", later)
     assert archive_calls(isolated_home) == asked and result["counts"]["measured"] == 2
+    assert not any("search cache" in warning for warning in result["warnings"])  # no cache, no warning
+
+
+@pytest.mark.parametrize("days", [30, 6])
+def test_a_survey_that_took_longer_than_the_search_cache_says_so_in_a_warning(
+        template, isolated_home, monkeypatch, days):
+    """Its archive answers are kept while it is unfinished, so the result says how old they are
+    when that is older than the search cache; a survey finished within the cache says nothing."""
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101, 103))
+    ran, stop = failing_run(monkeypatch, 2, TaskError("download_failed", "download", "ConnectionError"))
+    params = params_of(["Star A", "Star B"])
+    with pytest.raises(TaskError):
+        survey.run(params, isolated_home.parent / "job", T0)
+    asked = archive_calls(isolated_home)
+    # find_observations stamps a star search with the real clock: the job goes on that long after it.
+    stars = survey.read_roster(isolated_home, params)["stars"].values()
+    searched = min(rank._time(star["searched_at"]) for star in stars)
+    stop[0] = False
+    result = survey.run(params, isolated_home.parent / "job", searched + timedelta(days=days))
+    assert archive_calls(isolated_home) == asked and result["counts"]["measured"] == 2
+    assert survey.valid_result(result, params["survey_run_id"])
+    old = (f"This survey took longer than the search cache: its oldest archive search is from "
+           f"{searched.astimezone(timezone.utc).date().isoformat()}. Calling survey_flares again once the tables are "
+           "older than the search cache asks the archive again.")
+    assert (old in result["warnings"]) is (days == 30)
+    assert not any("took longer" in warning for warning in result["warnings"] if warning != old)
 
 
 @pytest.mark.parametrize("stopped", ["nothing", "the roster", "the rows", "the discard"])
@@ -1128,8 +1158,8 @@ def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_a
     assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6)) == first
     assert rf.calls(isolated_home) == asked
     # A built.json of the wrong shape counts as absent: the record is taken as unfinished.
-    for wrong in ({"made_at": "2026-12-01T12:00:00", "archive_dependent": True, "changed": False},  # no offset
-                  {"made_at": "2026-12-01T12:00:00+00:00", "archive_dependent": True}):  # no "changed"
+    for wrong in ({"made_at": "2026-12-01T12:00:00", "archive_dependent": True},  # no offset
+                  {"made_at": "2026-12-01T12:00:00+00:00", "archive_dependent": True, "changed": False}):  # a key more
         result_file.unlink()
         store.write_atomic(path_of(isolated_home, params, "built"), wrong)
         assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6))["made_at"] == (
@@ -1141,8 +1171,7 @@ def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_a
     later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=14))
     assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
     assert later["made_at"] == "2026-12-15T12:00:00+00:00"
-    assert survey.read_built(isolated_home, params) == {
-        "made_at": later["made_at"], "archive_dependent": True, "changed": False}
+    assert survey.read_built(isolated_home, params) == {"made_at": later["made_at"], "archive_dependent": True}
 
 
 @pytest.mark.parametrize("step", ["reset_roster", "reset_rows"])
@@ -1172,35 +1201,57 @@ def test_a_reset_that_fails_at_one_of_its_first_steps_is_done_again_by_the_next_
     assert result["made_at"] == "2026-12-15T12:00:00+00:00"
 
 
-def test_tables_built_again_keep_their_made_at_only_when_nothing_was_added_to_the_record(
+def test_a_row_made_again_while_young_keeps_the_made_at_of_the_tables_so_they_go_out_of_date_on_time(
         template, isolated_home, monkeypatch):
+    """Built on day 0; result.json and one row deleted on day 6: the job makes the row again and
+    the tables keep day 0, so on day 8 the survey is out of date and the next call resets it."""
     monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
     stored(template, isolated_home, (101,))
     params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
-    asked = rf.calls(isolated_home)
-    # A row gone from the record: the job makes it again, so its tables are of now.
+    rid = params["survey_run_id"]
     rows_path = path_of(isolated_home, params, "rows")
     store.replace_lines(rows_path, [line for line in store.read_lines(rows_path) if json.loads(line)["tic_id"] != 110])
-    (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
-    later = T0 + timedelta(days=1)
-    again = survey.run(params, isolated_home.parent / "job", later)
+    (store.run_dir(isolated_home, rid) / "result.json").unlink()
+    asked = rf.calls(isolated_home)
+    again = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=6))
     assert rf.calls(isolated_home)[len(asked):] == ["product 110 11"]
-    assert again["made_at"] == "2026-12-02T12:00:00+00:00"
-    # Tables whose archive_dependent differs from that of the tables built before are of now too.
-    params, one = surveyed(isolated_home, ["TIC 101"], sectors=[11], now=T0)
-    assert not one["archive_dependent"]
-    (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
+    # The row made again is of day 6, its table of day 0.
+    assert survey.read_record(isolated_home, params)[0][(110, 11)]["made_at"] == "2026-12-07T12:00:00+00:00"
+    assert again["made_at"] == first["made_at"]
+    assert survey.read_built(isolated_home, params) == {"made_at": first["made_at"], "archive_dependent": True}
+    # Day 8: out of date, and the next call resets the record and asks the archive again.
+    day_8 = T0 + timedelta(days=8)
+    assert survey.find_run(isolated_home, rid, day_8) is None
+    shutil.rmtree(isolated_home / "mast" / "searches")
+    asked = rf.calls(isolated_home)
+    later = survey.run(params, isolated_home.parent / "job", day_8)
+    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
+    assert later["made_at"] == "2026-12-09T12:00:00+00:00"
+
+
+def test_tables_built_again_keep_the_made_at_of_archive_dependent_tables_before_them(
+        template, isolated_home, monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101,))
+    later = T0 + timedelta(days=1)
+    # The tables before rested on no archive answer, these do: no older time to keep, so they are
+    # of now, and still current when the tables before would be out of date.
+    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
+    rid = params["survey_run_id"]
+    (store.run_dir(isolated_home, rid) / "result.json").unlink()
     store.write_atomic(path_of(isolated_home, params, "built"),
-                       {"made_at": one["made_at"], "archive_dependent": True, "changed": False})
-    assert survey.run(params, isolated_home.parent / "job", later)["made_at"] == "2026-12-02T12:00:00+00:00"
+                       {"made_at": first["made_at"], "archive_dependent": False})
+    again = survey.run(params, isolated_home.parent / "job", later)
+    assert again["made_at"] == "2026-12-02T12:00:00+00:00" and again["archive_dependent"]
+    assert survey.find_run(isolated_home, rid, T0 + timedelta(days=7)) == again
     # A roster with a star to search again (a reset that stopped before it removed built.json) and no
-    # row to make: the tables are of now too.
+    # row to make: the tables keep the made_at of those before them.
     params, two = surveyed(isolated_home, ["TIC 101"], sectors=[11, 12], now=T0)
     survey.reset_roster(isolated_home, params)
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
     again = survey.run(params, isolated_home.parent / "job", later)
-    assert again["made_at"] == "2026-12-02T12:00:00+00:00" and again["counts"] == two["counts"]
-    # Built again with nothing added to the record: the made_at of the tables built before.
+    assert again["made_at"] == two["made_at"] and again["counts"] == two["counts"]
+    # Built again with nothing added to the record: the same made_at again.
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
     assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=2)) == again
 
@@ -1220,7 +1271,7 @@ def fail_once(monkeypatch, owner, name):
 
 
 @pytest.mark.parametrize("changed", ["a row", "the roster"])
-def test_tables_are_of_now_when_an_earlier_job_changed_the_record_and_stopped_before_its_tables(
+def test_tables_keep_their_made_at_when_an_earlier_job_changed_the_record_and_stopped_before_its_tables(
         template, isolated_home, monkeypatch, changed):
     monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
     stored(template, isolated_home, (101,))
@@ -1238,33 +1289,11 @@ def test_tables_are_of_now_when_an_earlier_job_changed_the_record_and_stopped_be
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
     with pytest.raises(OSError):
         survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
-    # The second adds nothing to the record, which changed since the tables of T0 were built.
+    # The second adds nothing to the record, which changed since the tables of T0 were built: its
+    # tables are of T0 all the same, so they go out of date when those would have.
     again = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=2))
-    assert again["made_at"] == "2026-12-03T12:00:00+00:00"
-    assert survey.read_built(isolated_home, params) == {
-        "made_at": again["made_at"], "archive_dependent": True, "changed": False}
-
-
-def test_a_job_that_stopped_right_after_it_marked_the_record_changed_leaves_the_reset_by_age_in_place(
-        template, isolated_home, monkeypatch):
-    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
-    stored(template, isolated_home, (101,))
-    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
-    rows_path = path_of(isolated_home, params, "rows")
-    store.replace_lines(rows_path, [line for line in store.read_lines(rows_path) if json.loads(line)["tic_id"] != 110])
-    (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
-    # A day on, the job makes the row again and stops right after it marked the record, before the append.
-    fail_once(monkeypatch, survey, "_record_changes")
-    with pytest.raises(OSError):
-        survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
-    assert survey.read_built(isolated_home, params) == {
-        "made_at": first["made_at"], "archive_dependent": True, "changed": True}
-    # Twenty days on, the record is reset and its archive answers are asked again.
-    shutil.rmtree(isolated_home / "mast" / "searches")
-    asked = rf.calls(isolated_home)
-    later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=20))
-    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
-    assert later["made_at"] == "2026-12-21T12:00:00+00:00"
+    assert again["made_at"] == first["made_at"]
+    assert survey.read_built(isolated_home, params) == {"made_at": first["made_at"], "archive_dependent": True}
 
 
 def test_a_reset_stopped_before_it_removed_built_json_is_done_again_once_old_after_a_job_went_on_from_it(
@@ -1288,9 +1317,8 @@ def test_a_reset_stopped_before_it_removed_built_json_is_done_again_once_old_aft
     with pytest.raises(OSError):
         survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
     assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
-    # built.json of T0 stays, marked changed: the tables built next are of then, not of T0.
-    assert survey.read_built(isolated_home, params) == {
-        "made_at": first["made_at"], "archive_dependent": True, "changed": True}
+    # built.json of T0 stays, and it is the time those new answers are judged by.
+    assert survey.read_built(isolated_home, params) == {"made_at": first["made_at"], "archive_dependent": True}
     # Past the search cache counted from T0: the record keeps no later time its answers are judged
     # by, so it is reset and asked again.
     shutil.rmtree(isolated_home / "mast" / "searches")
@@ -1890,8 +1918,9 @@ def made_up_survey(home, qpp_flares=0):
     """The params, a finished roster and rows of the largest survey: 1000 names of 40 characters,
     996 stars with 10 star-sectors and one with 40 (10000 star-sectors), a merged name, a name not
     resolved and a star the archive lists nothing for; every row with large numbers, and every
-    tenth one not measured. Every kind of warning is there. With ``qpp_flares`` (at 20 s), every
-    measured row has that many QPP tests (made_up_tests)."""
+    tenth one not measured. Every kind of warning is there, the one of old archive answers when
+    the tables are built with OLD_ANSWERS. With ``qpp_flares`` (at 20 s), every measured row has
+    that many QPP tests (made_up_tests)."""
     stamp = "2026-12-01T12:00:00+00:00"
     names = [f"S{i:04d}" + "a" * 35 for i in range(1000)]
     params = params_of(names, 20, None, qpp_flares) if qpp_flares else params_of(names)
@@ -1930,7 +1959,7 @@ def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_hom
     assert len(rows) == 10000
     build = tmp_path / "build"
     build.mkdir()
-    result = survey.build_tables(build, params, record, rows, "2026-12-01T12:00:00+00:00")
+    result = survey.build_tables(build, params, record, rows, "2026-12-01T12:00:00+00:00", *OLD_ANSWERS)
     assert survey.valid_result(result, params["survey_run_id"])
     for name in ("result.json", "provenance.json"):
         assert (build / name).stat().st_size < store.MAX_JSON_BYTES
@@ -1941,7 +1970,8 @@ def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_hom
     assert len(result["stars"]) == survey.STARS_SHOWN and result["not_shown"]["stars"] == 999 - survey.STARS_SHOWN
     assert len(result["summary"]) <= survey.SUMMARY_MAX
     warnings = result["warnings"]
-    assert len(warnings) == (9 if qpp_flares else 7)  # every kind there is
+    assert len(warnings) == (10 if qpp_flares else 8)  # every kind there is
+    assert "This survey took longer than the search cache" in warnings[-1]
     assert all(len(w) <= survey.WARNING_MAX for w in warnings)
     assert sum(map(len, warnings)) <= survey.WARNINGS_TOTAL_MAX
     if not qpp_flares:

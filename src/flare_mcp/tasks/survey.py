@@ -17,8 +17,8 @@ folder, so that calling again with the same arguments goes on with what is left:
                    with the sectors the archive listed for it; written after every star
     rows.jsonl     one line per finished star-sector, and one per finished QPP test
     position.json  where the request's last job got to, for get_job
-    built.json     when tables were last built from this record (made_at), written with them, and
-                   whether a job changed the record since
+    built.json     when tables were last built from this record (made_at) and whether they rest
+                   on an archive answer, written with them
 
 Each file is read with strict shape checks. A file, or a line, that fails them counts as absent:
 that part of the work is done again, and it is never an error.
@@ -28,7 +28,7 @@ import json
 import math
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
 
@@ -103,8 +103,8 @@ QPP_SHOWN = 10
 
 # Bounds on the text of a stored survey, so that its reply can stay under 6000 characters. run()
 # writes a summary of at most about 300 characters (1000 targets, 10000 star-sectors) and at most
-# one warning of each kind, each a fixed sentence with its counts: under 330 characters each and
-# under 2000 together for the nine kinds there are.
+# one warning of each kind, each a fixed sentence with its counts or a date: under 330 characters
+# each and under 2000 together for the ten kinds there are.
 SUMMARY_MAX = 400
 WARNINGS_MAX = 10
 WARNING_MAX = 400
@@ -196,9 +196,9 @@ PHASES = ("roster", "pairs", "table")
 _POSITION_KEYS = {"phase", "done", "total", "tic_id", "sector", "job"}
 # The start stamp of the job this process runs, which run() reads before anything else.
 _job: list[float | None] = [None]
-# When the record's tables were last built: their made_at, whether they rest on an archive answer,
-# and whether a job changed the record since (run()).
-_BUILT_KEYS = {"made_at", "archive_dependent", "changed"}
+# When the record's tables were last built: their made_at and whether they rest on an archive
+# answer (run()).
+_BUILT_KEYS = {"made_at", "archive_dependent"}
 
 # The small checks of the ranking's record, which the survey's record shares.
 _count, _tic, _sector, _run_id, _time = rank._count, rank._tic, rank._sector, rank._run_id, rank._time
@@ -548,29 +548,13 @@ def progress(home: Path, params: dict, started: float | None = None) -> dict | N
 
 
 def read_built(home: Path, params: dict) -> dict | None:
-    """When tables were last built from the request's record, {made_at, archive_dependent,
-    changed}, or None when no table was built from it since it was started or reset, or the file
-    has the wrong shape. What each field decides is in run()."""
+    """When tables were last built from the request's record, {made_at, archive_dependent}, or None
+    when no table was built from it since it was started or reset, or the file has the wrong
+    shape. What each field decides is in run()."""
     saved = store.read_json(_path(home, params, "built"))
-    if not (isinstance(saved, dict) and set(saved) == _BUILT_KEYS and type(saved["archive_dependent"]) is bool
-            and type(saved["changed"]) is bool):
+    if not (isinstance(saved, dict) and set(saved) == _BUILT_KEYS and type(saved["archive_dependent"]) is bool):
         return None
     return saved if _time(saved["made_at"]) is not None else None
-
-
-def _record_changes(home: Path, params: dict) -> None:
-    """Called before a job changes the record (the roster or rows.jsonl) outside a reset: built.json
-    kept, with ``changed`` set (run() says why). Written atomically and only when it is not set
-    yet, so a job writes it at most once."""
-    built = read_built(home, params)
-    if built is not None and not built["changed"]:
-        store.write_atomic(_path(home, params, "built"), {**built, "changed": True})
-
-
-def _pending(record: dict) -> bool:
-    """True if roster() would ask the archive about something in the roster ``record``."""
-    return (any(entry["status"] == PENDING for entry in record["targets"])
-            or any(star["status"] == PENDING for star in record["stars"].values()))
 
 
 # ---- rows.jsonl ----
@@ -719,20 +703,16 @@ def _line(value: dict) -> str:
 
 
 def append_row(home: Path, params: dict, row: dict) -> None:
-    """Add a finished star-sector to rows.jsonl, after built.json is marked changed
-    (_record_changes). The row must have the shape valid_row() accepts."""
+    """Add a finished star-sector to rows.jsonl. The row must have the shape valid_row() accepts."""
     if not valid_row(row, params):
         raise RuntimeError("the row does not have the shape valid_row expects")
-    _record_changes(home, params)
     store.append_line(_path(home, params, "rows"), _line(row))
 
 
 def append_qpp(home: Path, params: dict, line: dict) -> None:
-    """Add a finished QPP test to rows.jsonl, after built.json is marked changed (_record_changes).
-    The line must have the shape valid_qpp_line() accepts."""
+    """Add a finished QPP test to rows.jsonl. The line must have the shape valid_qpp_line() accepts."""
     if not valid_qpp_line(line, params):
         raise RuntimeError("the QPP line does not have the shape valid_qpp_line expects")
-    _record_changes(home, params)
     store.append_line(_path(home, params, "rows"), _line(line))
 
 
@@ -1181,8 +1161,8 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     Under the survey's lock (lock_path) for the whole job: a stored survey that is current is
     returned without writing anything, and one that is not is reset (reset). So is a record whose
     tables were built (built.json) and are gone, when they would be too old by now; while they
-    would still be current, they are built again from the record (with their own made_at when
-    the record did not change since, below). Then the roster, which goes on from the record; the
+    would still be current, they are built again from the record (with the made_at of the tables
+    before them, below). Then the roster, which goes on from the record; the
     star-sectors without a finished row, each written to the record as it finishes; and the
     tables. A job that stops keeps every finished row, and the same request goes on from them.
 
@@ -1198,36 +1178,40 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     star-sectors, any such failure stops the job with survey_archive and the first star-sector
     that failed, which position.json names; no table is built.
 
-    built.json, which this function owns, is {made_at, archive_dependent, changed}: the made_at of
-    the tables last built from the record, by which the age of its archive answers is judged,
-    whether those tables rest on an archive answer, and whether a job changed the record since.
-    Before this job first changes the record (before the roster asks the archive anything, when
-    something in it is pending, and before a row or a QPP test is appended), _record_changes sets
-    ``changed``; the file stays. The reset by age reads made_at and archive_dependent whatever
-    ``changed`` says. The tables keep the old made_at only when built.json is there, ``changed``
-    is false and they rest on the archive as those did; otherwise they are stamped now. A build
-    writes a fresh built.json with ``changed`` false; reset() removes it last. So:
+    built.json, which this function owns, is {made_at, archive_dependent}: the made_at of the
+    tables last built from the record and whether those tables rest on an archive answer. It is
+    written when tables are built and removed only at the end of reset(). The rule has two parts.
+    A job resets the record when result.json is there and is not current, or when built.json says
+    archive_dependent and its made_at is older than the search cache. A job that builds tables
+    stamps them with built.json's made_at when built.json is there and says archive_dependent, so
+    that they go out of date when the tables before them would have, never later; otherwise (no
+    built.json, or tables before them that rested on no archive answer) it stamps them now. So:
 
     - never built (no built.json, or one of another shape): no reset by age; the job goes on from
       the record and its tables are stamped now.
     - built and current: find_run returns the stored survey; nothing is written.
-    - built and too old (archive_dependent and made_at past the search cache): reset, whether
-      result.json is there or not, and also when ``changed`` is true.
-    - result.json deleted while young, record untouched: no reset, nothing asked, the tables
-      built again with the original made_at.
-    - a job changed the record (``changed`` true) and stopped before its tables: the next job
-      while made_at is young adds what is missing and stamps its tables now; the next job once
-      made_at is old resets, since made_at is still the only time the record's answers are judged
-      by (a job that searched again before it stopped is reset too, one search more than needed,
-      never an old answer under a new made_at).
+    - built and too old: reset, whether result.json is there or not.
+    - result.json deleted while young, record untouched: no reset, nothing asked, the tables built
+      again with the original made_at.
+    - result.json deleted while young and the record changed too (a row deleted, or a job that
+      added rows or searched again and stopped before its tables): the job adds what is missing
+      and the tables keep the original made_at. A row made in this job then carries a later
+      made_at than its table, and an archive answer asked in this job is judged by the older time,
+      so the archive can be asked again sooner than needed, never later.
+    - the tables before rested on no archive answer, and these do (a row now rests on the
+      archive): there is no older time to keep, so they are stamped now.
     - killed in reset(): after reset_roster or reset_rows, result.json is there or made_at is too
       old, so the next job resets again. After the discard, built.json is there: when it is too
       old the next job resets again; when it is young (the reset was for a changed file), the
-      roster has every star pending, so the next job sets ``changed`` and asks the archive again
-      before its tables, which are stamped now.
+      roster has every star pending, so the next job asks the archive again before its tables,
+      which keep the old made_at.
     - FLARE_MCP_SEARCH_CACHE_DAYS=0: every archive-dependent built.json is too old at once, but a
       job decides on a reset once, at its start, and the reset removes built.json, so it builds
-      after one reset; job_outcome delivers its survey without judging the age."""
+      after one reset; job_outcome delivers its survey without judging the age.
+
+    An unfinished survey is not judged by age: its archive answers stay while it is unfinished,
+    however long that takes. When its oldest archive search is older than the search cache by the
+    time its tables are built, the result says so in a warning (_old_answers)."""
     set_stage("params")
     params = checked_params(params)
     _job[0] = _job_started(folder)
@@ -1244,9 +1228,6 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
             reset(home, params)
         # Nothing done by this job yet: the position recorded is an earlier job's until now.
         save_position(home, params, "roster", 0, len(params["targets"]), None, None)
-        saved = read_roster(home, params)
-        if saved is None or _pending(saved):
-            _record_changes(home, params)  # roster() asks the archive and writes the answers
         record = roster(home, params, now)
         to_run, _ = pairs(params, record)
         rows, tests = current_rows(home, params, to_run)
@@ -1285,16 +1266,13 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
         set_stage("survey table")
         save_position(home, params, "table", done, len(to_run), None, None)
         built = read_built(home, params)
-        same = built is not None and not built["changed"] and built["archive_dependent"] == _archive_dependent(
-            params, [rows[pair] for pair in to_run])
-        made_at = built["made_at"] if same else _stamp(_now(now))
+        made_at = built["made_at"] if built is not None and built["archive_dependent"] else _stamp(_now(now))
         # No current() for building_run: the survey's lock keeps every other job of this survey out.
         with store.building_run(home, rid) as (build, _):
-            result = build_tables(build, params, record, rows, made_at)
+            result = build_tables(build, params, record, rows, made_at, config.search_cache_days, _now(now))
             # Before the tables are put in place, so that tables are never there without it.
             store.write_atomic(_path(home, params, "built"),
-                               {"made_at": made_at, "archive_dependent": result["archive_dependent"],
-                                "changed": False})
+                               {"made_at": made_at, "archive_dependent": result["archive_dependent"]})
         return result
 
 
@@ -1452,6 +1430,24 @@ def _warnings(record: dict, first: dict, unresolved: list, merged: list, sector_
     return warnings
 
 
+def _old_answers(oldest: str | None, archive_dependent: bool, cache_days: float, now: datetime) -> list[str]:
+    """The warning of a survey whose oldest archive search (``oldest``: of the archive answers a
+    reset asks again, so not a name's match to a TIC id, which a reset keeps and which can make
+    provenance.json's searched_at_oldest older) is older than the search cache when its tables
+    are built: an unfinished survey keeps its answers however long it takes (run()). None with no
+    search cache or when the survey rests on no archive answer. A fixed sentence with a date, so
+    its length is bounded."""
+    when = _time(oldest)
+    if not (archive_dependent and cache_days > 0 and when is not None
+            and when <= now - timedelta(days=cache_days)):
+        return []
+    day = when.astimezone(timezone.utc).date().isoformat()
+    return [
+        f"This survey took longer than the search cache: its oldest archive search is from {day}. Calling "
+        "survey_flares again once the tables are older than the search cache asks the archive again."
+    ]
+
+
 def _archive_dependent(params: dict, rows: list[dict]) -> bool:
     """True when the survey rests on an archive answer that can change, so that it goes out of date
     with the search cache: a star search (all sectors, or two or more named), a name (resolved or
@@ -1464,13 +1460,15 @@ def _archive_dependent(params: dict, rows: list[dict]) -> bool:
     )
 
 
-def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: str) -> dict:
+def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: str, cache_days: float = 0,
+                 now: datetime | None = None) -> dict:
     """Write survey.csv, survey_stars.csv, survey_qpp.csv (when qpp_flares is above 0),
     provenance.json and result.json into ``build`` from the finished roster ``record`` and
     ``rows``, {(tic, sector): row} with a row for every star-sector pairs() runs, and return the
     result. Per-row data is only in the CSV files: result.json lists the first STARS_SHOWN star
     rows, the first QPP_SHOWN QPP candidates and counts, so both JSON files stay small at the most
-    star-sectors a survey may run."""
+    star-sectors a survey may run. ``cache_days`` (the search cache) and ``now`` (by default the
+    time of the call) decide the warning of old archive answers (_old_answers)."""
     rid, cadence, tested = params["survey_run_id"], params["cadence"], params["qpp_flares"] > 0
     to_run, without = pairs(params, record)
     first, unresolved, merged = star_targets(record)
@@ -1526,8 +1524,13 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
     }
     stored = [rows[pair] for pair in to_run]
     stamps = [entry["resolved_at"] for entry in record["targets"] if entry["resolved_at"] is not None]
-    stamps += [star["searched_at"] for star in record["stars"].values() if star["searched_at"] is not None]
-    stamps += [row["made_at"] for row in stored if row["detection_run_id"] is None]  # a product search's answer
+    later = [star["searched_at"] for star in record["stars"].values() if star["searched_at"] is not None]
+    later += [row["made_at"] for row in stored if row["detection_run_id"] is None]  # a product search's answer
+    stamps += later
+    # The archive answers a reset asks again: every one but a name's match to a TIC id, which
+    # reset_roster keeps.
+    searches = [entry["resolved_at"] for entry in record["targets"]
+                if entry["status"] == NOT_RESOLVED and entry["resolved_at"] is not None] + later
     provenance = {
         "run_id": rid,
         "targets": params["targets"],
@@ -1548,6 +1551,7 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
     store.write_atomic(build / FILE_NAMES["provenance"], provenance)
     names.append(FILE_NAMES["provenance"])
     qpp_flares = params["qpp_flares"]
+    archive_dependent = _archive_dependent(params, stored)
     result = {
         "summary": (
             f"survey_flares on {_plural(len(params['targets']), 'target')} ({_plural(len(first), 'star')}) at "
@@ -1566,7 +1570,8 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
                       "qpp_candidates": (counts["qpp_candidates"] or 0) - len(shown)},
         "declaration": procedure.DECLARATION,
         "caveat": procedure.CAVEAT,
-        "warnings": _warnings(record, first, unresolved, merged, sector_rows),
+        "warnings": _warnings(record, first, unresolved, merged, sector_rows) + _old_answers(
+            min(searches, key=rank._time) if searches else None, archive_dependent, cache_days, _now(now)),
         "files": {f"runs/{rid}/{name}": store.sha256_file(build / name) for name in names},
         "provenance": {
             "run_id": rid,
@@ -1579,7 +1584,7 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
             "flare_mcp_version": __version__,
         },
         "made_at": made_at,
-        "archive_dependent": _archive_dependent(params, stored),
+        "archive_dependent": archive_dependent,
     }
     if not valid_result(result, rid):
         raise RuntimeError("the result does not have the shape valid_result expects")

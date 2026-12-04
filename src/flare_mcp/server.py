@@ -378,14 +378,23 @@ def _launch_time_limit(home, job_id: str) -> float | None:
     return float(value)
 
 
+def _status_time_limit(home, job_id: str) -> float | None:
+    """The time limit in the job's status.json, the one its worker is held to (a starting or
+    running job always has it), or None when the status cannot be read or has none."""
+    status = executor._read_status(store.job_dir(home, job_id))
+    value = status.get("time_limit_s") if status is not None else None
+    return None if value is None else float(value)
+
+
 def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str = "detect_flares",
              params: dict | None = None) -> CallToolResult:
     elapsed = time.monotonic() - view.started_mono if view.started_mono else None
     since = f", started {elapsed:.0f} s ago" if elapsed is not None else ""
     home = load_config().home
     # The worker count and time limit the job was started with, which another server may have set
-    # differently.
-    workers, limit = executor.launch_workers(home, job_id), _launch_time_limit(home, job_id)
+    # differently; a params.json without the limit, the one in the job's status.
+    workers = executor.launch_workers(home, job_id)
+    limit = _launch_time_limit(home, job_id) or _status_time_limit(home, job_id)
     # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
     progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False, view.started_mono)
     if task == survey.TASK:
@@ -1592,14 +1601,15 @@ def _survey_wait(estimate: float | None, limit: float, elapsed: float | None) ->
     time of what is left) or the time left before the job's ``limit`` (``elapsed`` seconds of it
     are gone), whichever is shorter, in seconds under a minute (a fraction of a second is 1 s).
     With it, a sentence when the limit comes first: that the job stops at it before that. With no
-    time left at all, the job is at its limit and its worker is stopped within
-    executor.KILL_AFTER_S, so the check is after that long, not every second. When the estimate is
-    not known, the check is after the time left and there is no sentence."""
+    time left at all, the job is at its limit, and the server stops a worker that goes on within
+    executor.KILL_AFTER_S of it, so the check is after that long, not every second; the sentence
+    promises no stop, since the server that stops it may not be running. When the estimate is not
+    known, the check is after the time left and there is no sentence."""
     remaining = limit - (elapsed or 0.0)
     again = f"calling {survey.TASK} again with the same arguments continues with what is done"
     if remaining <= 0:
         kill = executor.KILL_AFTER_S
-        return (f"The job is at its time limit of {limit:g} s and is stopped within {kill:g} s, and then {again}",
+        return (f"The job is at its time limit of {limit:g} s; once it has stopped, {again}",
                 f"after about {kill:g} s")
     wait = remaining if estimate is None else min(estimate, remaining)
     first = estimate is not None and estimate > remaining  # the limit comes before the end of what is left
@@ -1791,8 +1801,9 @@ async def survey_flares(
     at 120 s (measured on two stars of sector 1) and 6.7 MB at 20 s, plus about 0.8 MB for each
     QPP test (measured on one star-sector, AU Mic in sector 27: about 17 MB with its 10.6 MB
     download). So the default limit of 5 GB (FLARE_MCP_MAX_DISK_GB) holds on the order of 1000
-    star-sectors at 2-minute cadence and 300 at 20 s without QPP tests: the 100-star example needs
-    about 0.5 GB, the 1000-star one about 5 GB and the largest survey about 50 GB. Raise
+    star-sectors at 2-minute cadence and 300 at 20 s without QPP tests. At 2-minute cadence the
+    100-star example needs about 0.5 GB, the 1000-star one about 5 GB and the largest survey about
+    50 GB, and at 20 s about four times that. Raise
     FLARE_MCP_MAX_DISK_GB before a larger survey. A job that reaches the limit stops (disk_full),
     and the call is refused while the folder is at or over the limit; raise it or free space, then
     call again to continue.
