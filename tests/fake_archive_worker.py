@@ -13,7 +13,8 @@ rank_calls.txt in FLARE_MCP_HOME. FAKE_WORKER_DOWNLOAD_FAILS_ONCE="tic:sector,..
 download of those pairs fail. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
 raise MemoryError, a failure of the machine that stops the job; set to "library", every search
 there raises a library_failed for a ValueError raised while handling a MemoryError instead.
-FAKE_WORKER_HOLD holds the task until a file exists (see held below).
+FAKE_WORKER_HOLD holds the task until a file exists (see held below). FAKE_WORKER_FIT_STARTED and
+FAKE_WORKER_FIT_GATE mark and hold test_qpp's fits (see marked_fit below).
 """
 
 import os
@@ -86,15 +87,21 @@ def counted_detect(path, parameters, real=altaipony.detect):
 
 
 # With FIT_STARTED set to a folder, every AFINO fit first writes a file named after its process id
-# there, so a test can tell that a fit is under way. This runs at import, outside the guard below,
+# there, so a test can tell that a fit is under way. With FIT_GATE also set, the fit then waits for
+# as long as the file FIT_GATE names exists, so it cannot finish before the test has stopped the
+# worker, however fast the machine is. The wait has no limit of its own: a fit process ends itself
+# once its worker is gone (pool._follow_parent). This runs at import, outside the guard below,
 # because test_qpp's fit processes import this module again (see the guard) and that is where the
 # fits run.
 FIT_STARTED = os.environ.get("FAKE_WORKER_FIT_STARTED")
+FIT_GATE = os.environ.get("FAKE_WORKER_FIT_GATE")
 if FIT_STARTED:
     from flare_mcp.detectors import afino
 
     def marked_fit(*args, real=afino.fit, **kwargs):
         (Path(FIT_STARTED) / str(os.getpid())).touch()
+        while FIT_GATE and Path(FIT_GATE).exists():
+            time.sleep(0.05)
         return real(*args, **kwargs)
 
     afino.fit = marked_fit

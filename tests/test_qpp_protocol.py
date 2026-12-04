@@ -42,6 +42,17 @@ async def collect(client, job_id, timeout=900):  # generous: a slow CI runner mu
     raise AssertionError("job did not finish")
 
 
+async def detection_run(client):
+    """The run id of the detection on sector 10 at 20 s, collected through get_job if it answered
+    with a job (it does when it takes longer than the inline wait)."""
+    reply = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+    assert not reply.is_error, reply.content[0].text
+    if reply.structured_content["state"] != "done":
+        reply = await collect(client, reply.structured_content["job_id"])
+    assert reply.structured_content["state"] == "done", reply.content[0].text
+    return reply.structured_content["provenance"]["run_id"]
+
+
 @pytest.mark.anyio
 async def test_test_qpp_answers_with_a_job_and_get_job_collects_a_compact_result(worker_home, isolated_home):
     async with Client(server.mcp) as client:
@@ -252,12 +263,15 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
     from flare_mcp.tasks import qpp
 
     async with Client(server.mcp) as client:
-        detection = await client.call_tool("detect_flares", {"target": "TIC 5", "sector": 10, "cadence": 20})
+        run_id = await detection_run(client)
     monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")  # no more than a small CI runner has
     started = tmp_path / "fits-started"  # each fit process marks itself here as it enters a fit
     started.mkdir()
     monkeypatch.setenv("FAKE_WORKER_FIT_STARTED", str(started))
-    prepared = qpp.prepare(detection.structured_content["provenance"]["run_id"], 1, 10)  # 40 fits
+    gate = tmp_path / "fit-gate"  # the fits wait while it exists, so none ends before the kill
+    gate.touch()
+    monkeypatch.setenv("FAKE_WORKER_FIT_GATE", str(gate))
+    prepared = qpp.prepare(run_id, 1, 10)  # 40 fits
     qrid = prepared["params"]["qpp_run_id"]
     run_lock = store.run_dir(isolated_home, qrid).parent / ".locks" / f"{qrid}.lock"
     worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
@@ -283,6 +297,7 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
         # The fit processes do not outlive the worker ...
         assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
         # ... and nothing they held stops the same job from running again and finishing.
+        gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
         assert view.state in executor.LIVE
         groups.append(json.loads(status.read_text()).get("pid") if status.is_file() else None)
@@ -291,9 +306,80 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
         assert final and final.state == "done", final
         assert qpp.find_run(isolated_home, prepared["params"]["qpp_run_id"]) is not None
     finally:
+        gate.unlink(missing_ok=True)
         for group in groups:
             for member in _process_group(group) if group else []:
                 try:
                     os.kill(member, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+def _status(path):
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+@pytest.mark.anyio
+async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_folder_and_a_restart_removes_it(
+    worker_home, isolated_home, monkeypatch, tmp_path
+):
+    import shutil
+    import signal
+    import tempfile
+
+    from flare_mcp.config import load_config
+    from flare_mcp.tasks import qpp
+
+    async with Client(server.mcp) as client:
+        run_id = await detection_run(client)
+    monkeypatch.setenv("FLARE_MCP_WORKER_PROCESSES", "2")
+    started = tmp_path / "fits-started"
+    started.mkdir()
+    monkeypatch.setenv("FAKE_WORKER_FIT_STARTED", str(started))
+    gate = tmp_path / "fit-gate"  # the fits wait while it exists, so none ends before the kill
+    gate.touch()
+    monkeypatch.setenv("FAKE_WORKER_FIT_GATE", str(gate))
+    # The worker's system temp folder, where Python would put the socket: empty, and with a short
+    # path, so that the socket would fit there if it went there.
+    private = Path(tempfile.mkdtemp(dir="/tmp"))
+    monkeypatch.setenv("TMPDIR", str(private))
+    prepared = qpp.prepare(run_id, 1, 10)
+    worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
+    job = isolated_home / "jobs" / prepared["job_id"]
+    status = job / "status.json"
+    groups = []
+
+    def python_s_own():
+        return [p.name for p in private.iterdir() if p.name.startswith("pymp-")]
+
+    try:
+        qpp.submit(worker, load_config(), prepared)
+        pid = _wait_for(lambda: _status(status).get("pid"), 120)
+        groups.append(pid)
+        # Once a fit process has entered a fit, the fork server it came from is listening.
+        assert _wait_for(lambda: [p for p in started.iterdir() if int(p.name) != pid], 120), "no fit ever started"
+        assert python_s_own() == []
+        sockets = _wait_for(lambda: [p.name for p in (job / "mp").iterdir() if p.is_socket()]
+                            if (job / "mp").is_dir() else [], 120)
+        assert len(sockets) == 1, sockets
+        os.killpg(pid, signal.SIGKILL)  # as at the time limit: the whole job, fork server included
+        assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
+        gate.unlink()
+        view = qpp.submit(worker, load_config(), prepared)
+        assert view.state in executor.LIVE
+        final = _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state
+                          not in executor.LIVE and executor.read_job(isolated_home, prepared["job_id"]), 900, 0.5)
+        assert final and final.state == "done", final
+        record = _status(status)
+        groups.append(record["pid"])
+        assert _wait_for(lambda: not executor.pid_alive(record["pid"], record["proc_start"]), 60)
+        assert python_s_own() == []
+        assert [p for p in (isolated_home / "jobs").rglob("*") if p.name == sockets[0]] == []
+    finally:
+        gate.unlink(missing_ok=True)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        shutil.rmtree(private, ignore_errors=True)
