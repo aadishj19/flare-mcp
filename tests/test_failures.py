@@ -1,6 +1,8 @@
 """failures.machine_stop: a failure of the machine, told from an ordinary error."""
 
 import errno
+import socket
+import ssl
 
 import pytest
 
@@ -39,6 +41,23 @@ def test_other_errors_are_not_a_machine_stop(exc):
 def test_a_machine_failure_among_the_causes_is_found():
     exc = _chain(RuntimeError("outer"), ValueError("middle"), OSError(errno.ENOSPC, "No space left on device"))
     assert failures.machine_stop(exc)
+
+
+def test_the_exception_that_matched_is_returned_and_not_an_os_error_before_it():
+    memory = MemoryError()
+    # requests.ConnectionError is an OSError without an errno, raised from the MemoryError.
+    assert failures.machine_exception(_chain(RuntimeError("outer"), ConnectionError("reset"), memory)) is memory
+    assert failures.machine_exception(ValueError("plain")) is None
+
+
+@pytest.mark.parametrize("exc", [ssl.SSLSyscallError(errno.EIO, "EOF occurred in violation of protocol"),
+                                 ssl.SSLError(errno.ENOSPC, "x"), socket.gaierror(errno.EIO, "name lookup")],
+                         ids=["SSLSyscallError EIO", "SSLError ENOSPC", "gaierror EIO"])
+def test_an_ssl_or_name_lookup_error_is_never_a_machine_stop_by_its_errno_but_its_causes_count(exc):
+    assert failures.machine_stop(exc) is False
+    assert failures.machine_stop(exc, context=True) is False
+    full = OSError(errno.ENOSPC, "No space left on device")
+    assert failures.machine_exception(_chain(exc, full)) is full
 
 
 def test_a_machine_failure_only_in_the_context_counts_only_when_asked_for():

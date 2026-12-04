@@ -144,6 +144,19 @@ def test_the_temporary_file_of_a_killed_replacement_is_reclaimed_by_the_next(iso
     assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
 
 
+def test_a_link_left_at_the_temporary_name_is_removed_and_the_file_it_points_to_is_not_touched(
+        isolated_home, tmp_path):
+    path = isolated_home / "rows.jsonl"
+    store.append_line(path, "one")
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"not to be changed\n")
+    (isolated_home / ".rows.jsonl.replace").symlink_to(other)
+    store.replace_lines(path, ["two"])
+    assert other.read_bytes() == b"not to be changed\n"
+    assert path.read_bytes() == b"two\n" and not path.is_symlink()
+    assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
+
+
 def test_the_lines_lock_is_a_separate_file_held_while_a_line_is_written(isolated_home, monkeypatch):
     # The file itself is renamed by replace_lines, so a lock on it would not hold the new file.
     path = isolated_home / "rows.jsonl"

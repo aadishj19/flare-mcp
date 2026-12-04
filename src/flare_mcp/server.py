@@ -380,7 +380,8 @@ def _launch_time_limit(home, job_id: str) -> float | None:
 
 def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str = "detect_flares",
              params: dict | None = None) -> CallToolResult:
-    since = f", started {time.monotonic() - view.started_mono:.0f} s ago" if view.started_mono else ""
+    elapsed = time.monotonic() - view.started_mono if view.started_mono else None
+    since = f", started {elapsed:.0f} s ago" if elapsed is not None else ""
     home = load_config().home
     # The worker count and time limit the job was started with, which another server may have set
     # differently.
@@ -389,7 +390,8 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
     # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
     progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False, view.started_mono)
     if task == survey.TASK and view.state != "starting":
-        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono) or (run_time, check)
+        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono, elapsed) or (
+            run_time, check)
     summary = (
         f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
         f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
@@ -1631,23 +1633,30 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
 
 
 def _survey_time_left(home, params: dict | None, workers: int | None, time_limit: float | None,
-                      started: float | None) -> tuple[str, str] | None:
-    """For a survey job at its star-sectors (position.json in the phase "pairs", written by this
-    job), the time of the star-sectors left, each as a detection not stored yet with its QPP tests
-    (survey.expected_run_time_s), in place of the time estimated at the start. None otherwise."""
+                      started: float | None, elapsed: float | None = None) -> tuple[str, str] | None:
+    """For a survey job past its roster (position.json written by this job), in place of the time
+    estimated at the start: at its star-sectors (phase "pairs"), the time of those left, each as a
+    detection not stored yet with its QPP tests (survey.expected_run_time_s), and the check capped
+    by the time the job has left before its limit (``elapsed`` seconds of it are gone); at its
+    tables, that they are being written. None otherwise."""
     position = survey.progress(home, params, started) if params else None
-    if position is None or position["phase"] != "pairs" or position["total"] is None:
+    if position is None or position["phase"] == "roster":
+        return None
+    if position["phase"] == "table":
+        return "a few seconds left, for writing the tables", "after about 1 minute"
+    if position["total"] is None:
         return None
     config = load_config()
     workers, limit = workers or config.worker_processes, time_limit or config.job_time_limit_s
+    remaining = max(0.0, limit - (elapsed or 0.0))
     left = position["total"] - position["done"]
     total = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
     text = (f"at most about {_duration(total)} for the {_plural(left, 'star-sector')} left, a rough estimate; a "
             "star-sector whose work is stored takes about a second")
-    if total > limit:
-        text += (f". A job that reaches its time limit of {limit:g} s stops, and calling {survey.TASK} again with the "
-                 "same arguments continues with what is done")
-    return text, f"after about {_duration(min(total, limit))}"
+    if total > remaining:
+        text += (f". The job stops at its time limit of {limit:g} s before that, and calling {survey.TASK} again with "
+                 "the same arguments continues with what is done")
+    return text, f"after about {_duration(min(total, remaining))}"
 
 
 def _survey_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:

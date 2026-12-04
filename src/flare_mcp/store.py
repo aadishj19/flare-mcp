@@ -216,14 +216,17 @@ def replace_lines(path: Path, lines: Iterable[str]) -> None:
     in the same folder and renamed into place, under the exclusive hold of the lock that
     append_line takes, so a replacement and an append never mix. When anything fails, the old file
     stays as it was and the temporary file is removed. The temporary file has a fixed name, which
-    only the holder of that lock uses, so what a killed writer left there is overwritten by the
-    next replacement."""
+    only the holder of that lock uses: what a killed writer left there is removed first and the
+    file made anew, never opened, so a link left at that name cannot make this write to the file
+    it points to."""
     data = _encoded(lines)
     with file_lock(_lines_lock(path)):
         tmp = path.with_name(f".{path.name}.replace")
+        tmp.unlink(missing_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             # Private, as the files of write_atomic.
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+            with os.fdopen(os.open(tmp, flags, 0o600), "wb") as handle:
                 handle.write(data)
             os.replace(tmp, path)
         except BaseException:

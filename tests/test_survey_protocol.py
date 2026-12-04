@@ -292,6 +292,28 @@ async def test_get_job_says_which_star_is_searched_and_how_many_star_sectors_are
     assert server._survey_progress(isolated_home, None, True) == ""
 
 
+def test_the_time_left_of_a_survey_job_is_capped_by_the_time_before_its_limit(isolated_home, monkeypatch):
+    params = survey.prepare([f"TIC {i}" for i in range(1, 101)], 120, [11, 12], 0)["params"]
+    monkeypatch.setattr(survey, "_job", [5.0])  # the start stamp of the job, as its worker writes it
+    survey.save_position(isolated_home, params, "pairs", 0, 200, 1, 11)
+    # 200 star-sectors of 25 s are 5000 s, and 3000 s of the job's 3600 s are gone.
+    text, check = server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000)
+    assert text == ("at most about 83 minutes for the 200 star-sectors left, a rough estimate; a star-sector whose "
+                    "work is stored takes about a second. The job stops at its time limit of 3600 s before that, and "
+                    "calling survey_flares again with the same arguments continues with what is done")
+    assert check == "after about 10 minutes"
+    text, check = server._survey_time_left(isolated_home, params, 1, 65, 5.0, 60)
+    assert "The job stops at its time limit of 65 s before that" in text and check == "after about 1 minute"
+    # Two left, which fit in the time left.
+    survey.save_position(isolated_home, params, "pairs", 198, 200, 100, 11)
+    text, check = server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000)
+    assert "stops" not in text and check == "after about 1 minute"
+    # At its tables: they are being written, with no estimate from the start.
+    survey.save_position(isolated_home, params, "table", 200, 200, None, None)
+    assert server._survey_time_left(isolated_home, params, 1, 3600, 5.0, 3000) == (
+        "a few seconds left, for writing the tables", "after about 1 minute")
+
+
 @pytest.mark.anyio
 async def test_a_job_that_stopped_before_it_wrote_a_position_shows_no_earlier_jobs_progress(
         isolated_home, monkeypatch):

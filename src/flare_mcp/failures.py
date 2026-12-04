@@ -8,6 +8,8 @@ module can use it.
 
 import errno
 import itertools
+import socket
+import ssl
 from collections import deque
 from collections.abc import Callable
 
@@ -15,6 +17,8 @@ from collections.abc import Callable
 # the code or the input is wrong.
 MACHINE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.ENOMEM, errno.EIO, errno.EROFS, errno.EMFILE,
                             errno.ENFILE})
+# OSErrors whose errno is another library's own code, never the machine's (machine_exception).
+_NOT_BY_ERRNO = (ssl.SSLError, socket.gaierror)
 # At most this many exceptions of a chain are looked at.
 CHAIN_MAX = 20
 # At most this many exceptions are taken up in all, the ones already looked at included. Twice
@@ -26,15 +30,28 @@ TAKE_MAX = 2 * CHAIN_MAX
 def machine_stop(
     exc: BaseException, context: bool = False, *, also: Callable[[BaseException], bool] | None = None
 ) -> bool:
-    """True if ``exc``, or an exception reached from it along its causes (``raise ... from``), is a
-    MemoryError or an OSError whose errno is in MACHINE_ERRNOS, or one for which ``also`` (when
-    given) answers True. With ``context`` the contexts are followed too (the exception that was
-    being handled when another was raised, also one that ``raise ... from None`` hides).
+    """True if machine_exception finds one: ``exc``, or an exception reached from it, is a failure
+    of the machine."""
+    return machine_exception(exc, context, also=also) is not None
+
+
+def machine_exception(
+    exc: BaseException, context: bool = False, *, also: Callable[[BaseException], bool] | None = None
+) -> BaseException | None:
+    """The first exception, ``exc`` or one reached from it along its causes (``raise ... from``),
+    that is a MemoryError or an OSError whose errno is in MACHINE_ERRNOS, or one for which ``also``
+    (when given) answers True; None when there is none. With ``context`` the contexts are followed
+    too (the exception that was being handled when another was raised, also one that ``raise ...
+    from None`` hides).
+
+    An ssl.SSLError or a socket.gaierror is never one by its errno: their errno is the TLS
+    library's or the name lookup's own code (an SSLSyscallError can carry 5, EIO), not the
+    machine's. Their causes are still looked at.
 
     Only causes by default, because a library may raise an ordinary error while it handles an
     OSError it expected (matplotlib looking for a font, say); a cause is an explicit "because of".
     Each exception is looked at once, so a chain that loops back ends, and at most CHAIN_MAX of
-    them: an exception further down a longer chain is not looked at, and the answer is no.
+    them: an exception further down a longer chain is not looked at, and the answer is None.
 
     The members of an exception group are looked at as well, in the same count, because a library
     that runs several steps at once (a task group, say) reports their failures together in one.
@@ -42,7 +59,7 @@ def machine_stop(
 
     Every exception taken up counts toward TAKE_MAX, also one that was already looked at, so the
     work stays small when the same exception is reached many times, as in a group that holds one
-    exception many times over: past TAKE_MAX nothing more is taken up, and the answer is no.
+    exception many times over: past TAKE_MAX nothing more is taken up, and the answer is None.
     """
     seen: set[int] = set()
     todo: deque[BaseException | None] = deque([exc])
@@ -56,11 +73,12 @@ def machine_stop(
             continue
         seen.add(id(current))
         if isinstance(current, MemoryError):
-            return True
-        if isinstance(current, OSError) and current.errno in MACHINE_ERRNOS:
-            return True
+            return current
+        if (isinstance(current, OSError) and not isinstance(current, _NOT_BY_ERRNO)
+                and current.errno in MACHINE_ERRNOS):
+            return current
         if also is not None and also(current):
-            return True
+            return current
         # The links before the members: a group with many members would otherwise use up the
         # count before its own cause (a MemoryError the group was raised from, say) is looked at.
         todo.append(current.__cause__)
@@ -69,4 +87,4 @@ def machine_stop(
         if isinstance(current, BaseExceptionGroup):
             # No more members than can still be taken up, so a huge group is never queued whole.
             todo.extend(itertools.islice(current.exceptions, TAKE_MAX - taken))
-    return False
+    return None
