@@ -1018,5 +1018,6 @@ def test_worker_refuses_unknown_tasks_and_folders(tmp_path, capsys, isolated_hom
 def test_the_command_is_the_fixed_worker_module():
     command = executor.LocalExecutor().command
     assert command == [sys.executable, "-P", "-m", "flare_mcp.worker"]
-    assert set(worker.TASKS) == {"detect_flares", "test_qpp", "estimate_completeness", "rank_flare_rates"}
+    assert set(worker.TASKS) == {"detect_flares", "test_qpp", "estimate_completeness", "rank_flare_rates",
+                                 "survey_flares"}
     assert Path(sys.executable).exists()

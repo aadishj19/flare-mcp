@@ -135,6 +135,40 @@ DECLARATION = {
     "qpp_neighbors": qpp.NEIGHBOR_WARNING,
     "qpp_caveat": qpp_procedure.CAVEAT,
 }
+# What a reply carries of DECLARATION: the sentences a reader must not miss, each short. DECLARATION
+# is about 4000 characters as JSON, too long for a reply of under 6000 characters with its rows, so a
+# reply names provenance.json for the full text. The QPP entries are left out of the reply of a
+# survey without QPP tests (short_declaration).
+SHORT_DECLARATION = {
+    "flares_per_day": (
+        "flare-mcp's own: flares / observing_days, not corrected for missed flares and not comparable between "
+        "stars; rank_flare_rates compares stars"
+    ),
+    "short_detections": (
+        f"flares and flares_per_day include detections of {SHORT_CADENCES} cadences or fewer, which can be cosmic "
+        "rays or noise"
+    ),
+    "qpp_selection": (
+        f"flare-mcp's own: qpp_flares flares of each star-sector are tested, {QPP_SELECTION}; this favours long "
+        "flares, whose ED is the most underestimated"
+    ),
+    "qpp_candidates": (
+        f'flare-mcp\'s own count of the verdict "{qpp_procedure.CANDIDATE}" only; over qpp_tested it is not an '
+        "occurrence rate, as the false-alarm rate was not measured"
+    ),
+    "dated_record": "each row was true when it was made (made_at); a run made again later can differ",
+    "full_text": "the full declaration, with the caveats of detect_flares and test_qpp, is in provenance.json",
+}
+SHORT_QPP_KEYS = ("qpp_selection", "qpp_candidates")
+# The most characters SHORT_DECLARATION may have as JSON, so that a reply keeps room for its rows.
+SHORT_DECLARATION_MAX = 1000
+
+
+def short_declaration(qpp_tested: bool) -> dict:
+    """SHORT_DECLARATION for a reply: without the QPP entries when the survey tested no flare."""
+    return {key: text for key, text in SHORT_DECLARATION.items() if qpp_tested or key not in SHORT_QPP_KEYS}
+
+
 CAVEAT = (
     "These are raw detection counts. They are not corrected for missed flares and must not be compared between "
     "stars; rank_flare_rates compares stars. flares and flares_per_day include detections of "

@@ -50,11 +50,18 @@ def _rank_flare_rates(params: dict, folder: Path) -> dict:
     return rank.run(params, folder)
 
 
+def _survey_flares(params: dict, folder: Path) -> dict:
+    from flare_mcp.tasks import survey
+
+    return survey.run(params, folder)
+
+
 TASKS: dict[str, Callable[[dict, Path], dict]] = {
     "detect_flares": _detect_flares,
     "test_qpp": _test_qpp,
     "estimate_completeness": _estimate_completeness,
     "rank_flare_rates": _rank_flare_rates,
+    "survey_flares": _survey_flares,
 }
 
 
