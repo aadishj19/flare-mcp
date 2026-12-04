@@ -15,7 +15,7 @@ every value is text, and an undefined cell is an empty string.
 """
 
 from flare_mcp import qpp_procedure, rank_procedure
-from flare_mcp.tasks import flares, observations, qpp
+from flare_mcp.tasks import flares, observations, qpp, rank
 
 REVISION = 1
 # A detection of this many cadences or fewer is the one detect_flares warns about.
@@ -61,6 +61,13 @@ QPP_COLUMNS = (
 REPLY_STAR_COLUMNS = (
     "target", "tic_id", "status", "sectors_measured", "flares", "observing_days", "flares_per_day", "qpp_candidates",
 )
+# The QPP candidates the reply shows: rows of survey_qpp.csv whose verdict is CANDIDATE, so the
+# verdict itself is left out.
+REPLY_QPP_COLUMNS = ("tic_id", "sector", "flare", "period_s", "period_width_s", "low_fit_probability", "qpp_run_id")
+# The verdict of a flare chosen for a QPP test whose light-curve file lightkurve could not read for
+# it: the ranking's text for an unreadable file. It is not a test_qpp verdict, and such a flare is
+# not counted in qpp_tested.
+QPP_UNREADABLE = rank.UNREADABLE
 
 
 def procedure() -> dict:
@@ -104,6 +111,13 @@ DECLARATION = {
         "and no other verdict. A period listed with another verdict is not a detection. qpp_candidates divided by "
         "qpp_tested is not an occurrence rate of QPPs, because the false-alarm rate of the procedure was not "
         "measured."
+    ),
+    "qpp_columns": (
+        "survey_qpp.csv gives test_qpp's own verdict, period and width for each tested flare, empty where test_qpp "
+        "reports none. low_fit_probability is test_qpp's flag for a reported window whose bump model has an AFINO "
+        f"fit probability below {qpp_procedure.FIT_PROBABILITY_FLOOR:g} for a seed. fits_failed counts the fits "
+        "test_qpp records as failed, which count as not passing. A flare whose light-curve file could not be read "
+        f"has the verdict {QPP_UNREADABLE} and is not counted in qpp_tested."
     ),
     "names": (
         "A star name is matched to a TIC id by position only: MAST turns the name into sky coordinates, and the "

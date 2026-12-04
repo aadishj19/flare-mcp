@@ -6,8 +6,9 @@ survey id and the job id; ``find_run`` returns a finished survey that is still c
 starts the job; ``job_outcome`` reports a job with its survey. Worker side: ``run`` holds the
 survey's lock, resets a stored survey that is out of date, then ``roster`` resolves the names and
 finds the sectors of every star, ``pairs`` turns the roster into the star-sectors to run, each one
-without a finished row gets its detect_flares run (the run a direct request gives), and the tables
-are written from the rows.
+without a finished row gets its detect_flares run (the run a direct request gives) and, when
+qpp_flares is above 0, a test_qpp run of each of its largest flares, and the tables are written
+from the rows.
 
 What a survey request has done so far is kept in its own record, survey/<survey id>/ in the data
 folder, so that calling again with the same arguments goes on with what is left:
@@ -35,7 +36,7 @@ from flare_mcp.detectors import altaipony
 from flare_mcp.executor import Executor, JobView, TaskError, read_job, set_stage
 from flare_mcp.executor import submit as submit_job
 from flare_mcp.provenance import job_id, library_versions, survey_run_id
-from flare_mcp.tasks import flares, machine, observations, rank
+from flare_mcp.tasks import flares, machine, observations, qpp, rank
 from flare_mcp.validation import (
     MAX_FLARE_NUMBER,
     MAX_TIC_DIGITS,
@@ -65,7 +66,7 @@ QPP_NEEDS_20S = (
 SEARCH_S = 12
 
 # The files of a finished survey, in runs/<survey id>/. survey_qpp.csv only when qpp_flares is
-# above 0 (not written yet: the QPP tests come in a later step).
+# above 0.
 FILE_NAMES = {
     "sectors": "survey.csv",
     "stars": "survey_stars.csv",
@@ -100,7 +101,7 @@ QPP_SHOWN = 10
 # Bounds on the text of a stored survey, so that its reply can stay under 6000 characters. run()
 # writes a summary of at most about 300 characters (1000 targets, 10000 star-sectors) and at most
 # one warning of each kind, each a fixed sentence with its counts: under 330 characters each and
-# under 1600 together for the seven kinds there are.
+# under 2000 together for the nine kinds there are.
 SUMMARY_MAX = 400
 WARNINGS_MAX = 10
 WARNING_MAX = 400
@@ -132,7 +133,12 @@ _CANNOT_CODES = {
 }
 _ARCHIVE_CODES = ("search_failed", "download_failed", "download_incomplete")
 # The verdict of a QPP test: test_qpp's, or the reason the light curve could not be read for it.
-QPP_VERDICTS = (*qpp_procedure.VERDICTS, rank.UNREADABLE)
+QPP_VERDICTS = (*qpp_procedure.VERDICTS, procedure.QPP_UNREADABLE)
+# test_qpp's error codes that mean the detection a QPP test was built from went or changed while the
+# survey used it: the star-sector is then done once more from its detection (_pair).
+_QPP_CHANGED_CODES = ("data_changed", "run_gone", "params_invalid")
+# The stages at which afino.read raises library_failed: lightkurve could not read the file for the test.
+_QPP_READ_STAGES = ("lightkurve.read", "LightCurve.remove_nans")
 
 # ---- the record: survey/<survey id>/ ----
 
@@ -159,7 +165,9 @@ ROW_KEYS = (
 _ROW_NUMBERS = ("flares", "short_detections", "cadences", "largest_ed_s", "largest_amplitude")
 _DETECTION_KEYS = ("detection_run_id", "data_checksum", "flares_sha256")
 # The outcome of one QPP test, in a row's "qpp" list and in a "qpp" line. low_fit_probability is the
-# flag test_qpp warns with when the bump model of the reported window has a low fit probability.
+# flag test_qpp warns with when the bump model of the reported window has a low fit probability, and
+# fits_failed the number of fits it records an error for (the fits qpp.has_failures looks at). A
+# flare whose file could not be read for the test has the verdict QPP_UNREADABLE and no QPP run.
 QPP_OUTCOME_KEYS = (
     "ed_rec", "verdict", "period_s", "period_width_s", "low_fit_probability", "fits_failed", "qpp_run_id",
 )
@@ -178,12 +186,21 @@ _text = rank._text
 _CHECKSUM_RE, _SHA_RE = rank._CHECKSUM_RE, rank._SHA_RE
 
 
-def expected_run_time_s(searches: int, detections: int) -> float:
+def expected_run_time_s(searches: int, detections: int, qpp_flares: int = 0, seeds: int | None = None,
+                        workers: int = 1) -> float:
     """A rough upper estimate of a survey with ``searches`` star searches and ``detections``
     star-sectors whose detection is not stored yet: SEARCH_S each for the first and
-    rank.DETECTION_S each for the second. A star-sector whose detection is stored takes about a
-    second. With one named sector there is no star search, and a name costs one resolution."""
-    return searches * SEARCH_S + detections * rank.DETECTION_S
+    rank.DETECTION_S each for the second, and with ``qpp_flares`` above 0 that many QPP tests for
+    each of those star-sectors, each qpp.expected_run_time_s(seeds, workers). It is an upper
+    estimate for the tests too: a star-sector can have fewer flares. A star-sector whose detection
+    is stored takes about a second. With one named sector there is no star search, and a name costs
+    one resolution."""
+    total = searches * SEARCH_S + detections * rank.DETECTION_S
+    if qpp_flares:
+        if seeds is None:
+            raise ValueError("the seeds per window are needed for the time of the QPP tests")
+        total += detections * qpp_flares * qpp.expected_run_time_s(seeds, workers)
+    return total
 
 
 # ---- the request ----
@@ -498,6 +515,10 @@ def progress(home: Path, params: dict) -> dict | None:
 
 def _valid_qpp_outcome(entry: dict) -> bool:
     period, width = entry["period_s"], entry["period_width_s"]
+    if entry["verdict"] == procedure.QPP_UNREADABLE:  # no test was run: nothing but the flare's size
+        return (_finite(entry["ed_rec"]) and period is None and width is None
+                and entry["low_fit_probability"] is False and type(entry["fits_failed"]) is int
+                and entry["fits_failed"] == 0 and entry["qpp_run_id"] is None)
     return (
         _finite(entry["ed_rec"])
         and entry["verdict"] in QPP_VERDICTS
@@ -784,18 +805,20 @@ def star_targets(record: dict) -> tuple[dict, list[dict], list[tuple]]:
     return first, unresolved, merged
 
 
-def current_rows(home: Path, params: dict, to_run: list[tuple]) -> dict:
-    """The finished rows of the star-sectors ``to_run`` (pairs()[0]), {(tic, sector): row}. The
-    roster decides which rows count: when rows.jsonl holds rows or QPP lines of star-sectors the
-    roster no longer runs (after a refreshed roster lists other sectors), the file is rewritten
-    without them, so a later job cannot take them up again."""
+def current_rows(home: Path, params: dict, to_run: list[tuple]) -> tuple[dict, dict]:
+    """The finished rows of the star-sectors ``to_run`` (pairs()[0]), {(tic, sector): row}, and
+    their finished QPP tests, {qpp_key: QPP line}. The roster decides which rows count: when
+    rows.jsonl holds rows or QPP lines of star-sectors the roster no longer runs (after a refreshed
+    roster lists other sectors), the file is rewritten without them, so a later job cannot take
+    them up again."""
     rows, tests = read_record(home, params)
     wanted = set(to_run)
     kept = {pair: row for pair, row in rows.items() if pair in wanted}
-    kept_tests = [line for line in tests.values() if (line["tic_id"], line["sector"]) in wanted]
+    kept_tests = {key: line for key, line in tests.items() if (line["tic_id"], line["sector"]) in wanted}
     if len(kept) != len(rows) or len(kept_tests) != len(tests):
-        store.replace_lines(_path(home, params, "rows"), [_line(value) for value in [*kept.values(), *kept_tests]])
-    return kept
+        store.replace_lines(_path(home, params, "rows"),
+                            [_line(value) for value in [*kept.values(), *kept_tests.values()]])
+    return kept, kept_tests
 
 
 # ---- a stored survey that is out of date ----
@@ -852,12 +875,12 @@ def reset(home: Path, params: dict) -> None:
 
 
 def _row(tic: int, sector: int, status: str, made_at: str, detection: dict | None = None,
-         numbers: dict | None = None) -> dict:
-    """A row of rows.jsonl (ROW_KEYS): ``numbers`` (sector_numbers and cadences) only for a measured
-    row, ``detection`` (rank.read_detection's keys run_id, data_checksum, sha256) when it names
-    one."""
+         numbers: dict | None = None, tests: list[dict] | None = None) -> dict:
+    """A row of rows.jsonl (ROW_KEYS): ``numbers`` (sector_numbers and cadences) and ``tests`` (its
+    QPP tests, QPP_ENTRY_KEYS) only for a measured row, ``detection`` (rank.read_detection's keys
+    run_id, data_checksum, sha256) when it names one."""
     row = dict.fromkeys(ROW_KEYS)
-    row.update(tic_id=tic, sector=sector, status=status, made_at=made_at, qpp=[],
+    row.update(tic_id=tic, sector=sector, status=status, made_at=made_at, qpp=tests or [],
                archive=detection is None or status == rank.MISMATCH)
     if detection is not None:
         row.update(detection_run_id=detection["run_id"], data_checksum=detection["data_checksum"],
@@ -884,10 +907,105 @@ def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
     raise exc
 
 
-def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
+def _flare_times(row: dict) -> tuple[float, float]:
+    """AltaiPony's tstart and tstop of a row of flares.csv, read as test_qpp reads them (float of
+    the cell). A cell that is not a finite time, or a stop before the start, is a damaged table
+    (rank.Mismatch), as for every other cell the survey reads."""
+    try:
+        tstart, tstop = float(row["tstart"]), float(row["tstop"])
+    except (TypeError, ValueError) as exc:
+        raise rank.Mismatch from exc
+    if not (math.isfinite(tstart) and math.isfinite(tstop) and tstop >= tstart):
+        raise rank.Mismatch
+    return tstart, tstop
+
+
+def _qpp_outcome(result: dict, qrid: str) -> dict:
+    """The outcome fields of a finished test_qpp result as test_qpp reports them: its verdict, the
+    period and width of its reported window (None where it reports none), the flag of its
+    low-fit-probability warning, and the fits it records an error for."""
+    low = qpp_procedure.fit_probability_warning(result["windows"], result["reported_window"])
+    return {
+        "verdict": result["verdict"],
+        "period_s": result["period_s"],
+        "period_width_s": result["period_width_s"],
+        "low_fit_probability": low is not None,
+        "fits_failed": sum(1 for fit in result["fits"] if fit.get("error")),
+        "qpp_run_id": qrid,
+    }
+
+
+def _qpp_test(home: Path, folder: Path, params: dict, tic: int, sector: int, did: str, flare: int,
+              read: tuple) -> dict:
+    """Row ``flare`` of detection ``did`` tested with test_qpp, the run a direct request with the
+    survey's seeds gives: the outcome fields of its line (QPP_OUTCOME_KEYS but ed_rec). ``read`` is
+    (tstart, tstop, data checksum) as the survey has just read them.
+
+    rank.Changed when the detection went or changed under the survey: qpp.build_params refuses it,
+    the times or data checksum it builds the test from are not ``read``, or qpp.run finds the run
+    or its data changed. A library failure of the read is a failure of the machine, which stops the
+    job, or else the verdict QPP_UNREADABLE without a QPP run. Every other exception (an OSError or
+    MemoryError of a fit among them) goes through and stops the job."""
+    try:
+        qparams = qpp.build_params(home, did, flare, params["seeds"])
+    except InvalidInput as exc:  # RunGone and DataChanged among them
+        raise rank.Changed from exc
+    if (qparams["tstart"], qparams["tstop"], qparams["data_checksum"]) != read:
+        raise rank.Changed
+    try:
+        result = qpp.run(qparams, folder)
+    except TaskError as exc:
+        set_stage("survey pairs")
+        if exc.code in _QPP_CHANGED_CODES:
+            raise rank.Changed from exc
+        if exc.code != "library_failed" or exc.stage not in _QPP_READ_STAGES:
+            raise
+        # lightkurve.read wraps every exception, a MemoryError or OSError of the machine too.
+        chain, found = machine.failure(exc)
+        if chain:
+            raise machine.stop(TASK, exc, chain, found, tic, sector) from exc
+        return {"verdict": procedure.QPP_UNREADABLE, "period_s": None, "period_width_s": None,
+                "low_fit_probability": False, "fits_failed": 0, "qpp_run_id": None}
+    set_stage("survey pairs")
+    return _qpp_outcome(result, qparams["qpp_run_id"])
+
+
+def _qpp_tests(home: Path, folder: Path, params: dict, tic: int, sector: int, detection: dict, chosen: list[int],
+               tests: dict) -> list[dict]:
+    """The QPP tests of the flares ``chosen`` (procedure.largest) of a measured star-sector whose
+    detection was just read (rank.read_detection), as the entries of its row (QPP_ENTRY_KEYS).
+
+    A flare with a QPP line in ``tests`` made for this detection's data checksum and flare table and
+    for this row, start and stop is taken from that line, also when some of its fits failed (a
+    result qpp.find_run never reuses, so a job that keeps stopping would compute it again each
+    time). Any other is tested (_qpp_test) and its line appended to the record at once and added to
+    ``tests``, so a job that stops keeps every test it finished. rank.Changed, also when flares.csv
+    is not the same file after the tests as before them: the row would mix two tables."""
+    did, checksum, sha = detection["run_id"], detection["data_checksum"], detection["sha256"]
+    entries = []
+    for flare in chosen:
+        row = detection["rows"][flare - 1]
+        tstart, tstop = _flare_times(row)
+        line = tests.get((tic, sector, flare, tstart, tstop, checksum, sha))
+        if line is None:
+            line = {"kind": "qpp", "tic_id": tic, "sector": sector, "flare": flare, "tstart": tstart,
+                    "tstop": tstop, "data_checksum": checksum, "flares_sha256": sha,
+                    "ed_rec": rank_procedure._number(row["ed_rec"], "ed_rec"),
+                    **_qpp_test(home, folder, params, tic, sector, did, flare, (tstart, tstop, checksum))}
+            append_qpp(home, params, line)
+            tests[qpp_key(line)] = line
+        entries.append({key: line[key] for key in QPP_ENTRY_KEYS})
+    if rank._digest(store.run_dir(home, did) / flares.FILE_NAMES["flares"]) != sha:
+        raise rank.Changed
+    return entries
+
+
+def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None,
+             tests: dict) -> dict:
     """Run (or find) the detection of one star-sector, the run a direct detect_flares request
-    gives, and read its flare table into a row. Any exception that is not a TaskError (an OSError of
-    the disk, say) goes through and stops the job."""
+    gives, read its flare table into a row and, when qpp_flares is above 0, test its largest flares
+    for QPP (_qpp_tests, which reuses the finished tests in ``tests``). Any exception that is not a
+    TaskError (an OSError of the disk, say) goes through and stops the job."""
     detection_params = flares.build_params(tic, sector, params["cadence"], params["parameters"])["params"]
     did = detection_params["run_id"]
     if flares.find_run(home, did) is None:
@@ -908,10 +1026,12 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int, now:
         return _row(tic, sector, rank.NO_CADENCES, _stamp(_now(now)), detection)
     try:
         numbers = procedure.sector_numbers(detection["rows"])
+        chosen = procedure.largest(detection["rows"], params["qpp_flares"])
     except ValueError as exc:  # a damaged cell
         raise rank.Mismatch from exc
+    tested = _qpp_tests(home, folder, params, tic, sector, detection, chosen, tests) if chosen else []
     return _row(tic, sector, procedure.MEASURED, _stamp(_now(now)), detection,
-                {**numbers, "cadences": detection["cadences"]})
+                {**numbers, "cadences": detection["cadences"]}, tested)
 
 
 def _mismatch(home: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
@@ -927,13 +1047,15 @@ def _mismatch(home: Path, params: dict, tic: int, sector: int, now: datetime | N
     return _row(tic, sector, rank.MISMATCH, _stamp(_now(now)), detection)
 
 
-def _pair(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None) -> dict:
-    """One star-sector, done once more when its detection went or changed while it was read (a
-    second time stops the job: survey_changed), and a MISMATCH row when its flare table does not
-    agree with its run twice, so a damaged table cannot stop the survey for good."""
+def _pair(home: Path, folder: Path, params: dict, tic: int, sector: int, now: datetime | None,
+          tests: dict) -> dict:
+    """One star-sector, done once more from its detection when the detection went or changed while
+    it was read or its flares were tested for QPP (a second time stops the job: survey_changed), and
+    a MISMATCH row when its flare table does not agree with its run twice, so a damaged table cannot
+    stop the survey for good."""
     for attempt in (0, 1):
         try:
-            return _measure(home, folder, params, tic, sector, now)
+            return _measure(home, folder, params, tic, sector, now, tests)
         except rank.Changed as exc:
             if attempt:
                 raise TaskError("survey_changed", "survey pairs") from exc
@@ -970,14 +1092,15 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
         save_position(home, params, "roster", 0, len(params["targets"]), None, None)
         record = roster(home, params, now)
         to_run, _ = pairs(params, record)
-        rows = current_rows(home, params, to_run)
+        rows, tests = current_rows(home, params, to_run)
         set_stage("survey pairs")
         done = sum(1 for pair in to_run if pair in rows)
         for tic, sector in to_run:
             if (tic, sector) in rows:
                 continue
             save_position(home, params, "pairs", done, len(to_run), tic, sector)
-            row = _pair(home, folder, params, tic, sector, now)
+            # Its finished QPP tests are appended as they come, and the row after the last of them.
+            row = _pair(home, folder, params, tic, sector, now, tests)
             append_row(home, params, row)
             rows[(tic, sector)] = row
             done += 1
@@ -1013,6 +1136,12 @@ def _candidates(row: dict) -> int:
     return sum(1 for entry in row["qpp"] if entry["verdict"] == qpp_procedure.CANDIDATE)
 
 
+def _tested(row: dict) -> int:
+    """DECLARATION["qpp_columns"]: the flares of a row with a test_qpp verdict, so not those whose
+    file could not be read for the test."""
+    return sum(1 for entry in row["qpp"] if entry["verdict"] != procedure.QPP_UNREADABLE)
+
+
 def _sector_row(target: str, row: dict, cadence: int, tested: bool) -> dict:
     """A row of survey.csv (SURVEY_COLUMNS). A star-sector that is not measured has None, an empty
     cell, for every number."""
@@ -1024,10 +1153,11 @@ def _sector_row(target: str, row: dict, cadence: int, tested: bool) -> dict:
         flares_per_day=row["flares"] / days if measured else None,
         largest_ed_s=row["largest_ed_s"],
         largest_amplitude=row["largest_amplitude"],
-        qpp_tested=len(row["qpp"]) if measured and tested else None,
+        qpp_tested=_tested(row) if measured and tested else None,
         qpp_candidates=_candidates(row) if measured and tested else None,
         **{key: row[key] for key in ("detection_run_id", "data_checksum", "flares_sha256", "made_at")},
         cadences=row["cadences"],  # for the star's sums; not a column
+        tests=row["qpp"],  # for survey_qpp.csv; not a column
     )
     return out
 
@@ -1113,6 +1243,24 @@ def _warnings(record: dict, first: dict, unresolved: list, merged: list, sector_
             f"{_plural(not_measured, 'star-sector')} could not be measured; the status column of survey.csv gives "
             f"the reason for {'it' if one else 'each'}."
         )
+    tests = [entry for row in sector_rows for entry in row["tests"]]
+    failed = [entry["fits_failed"] for entry in tests if entry["fits_failed"]]
+    if failed:
+        one = len(failed) == 1
+        warnings.append(
+            f"{_plural(len(failed), 'QPP test')} had AFINO fits that failed ({_plural(sum(failed), 'fit')}, "
+            "fits_failed in survey_qpp.csv), which count as not passing. The survey does not compute "
+            f"{'it' if one else 'them'} again; test_qpp on {'that flare' if one else 'one of those flares'} computes "
+            "it again."
+        )
+    unread = sum(1 for entry in tests if entry["verdict"] == procedure.QPP_UNREADABLE)
+    if unread:
+        one = unread == 1
+        warnings.append(
+            f"For {_plural(unread, 'flare')} chosen for a QPP test the light-curve file could not be read, so "
+            f"{'it was' if one else 'they were'} not tested; survey_qpp.csv gives {'it' if one else 'them'} that "
+            f"reason as {'its' if one else 'their'} verdict."
+        )
     return warnings
 
 
@@ -1129,10 +1277,11 @@ def _archive_dependent(params: dict, rows: list[dict]) -> bool:
 
 
 def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: str) -> dict:
-    """Write survey.csv, survey_stars.csv, provenance.json and result.json into ``build`` from the
-    finished roster ``record`` and ``rows``, {(tic, sector): row} with a row for every star-sector
-    pairs() runs, and return the result. Per-row data is only in the CSV files: result.json lists
-    the first STARS_SHOWN star rows and counts, so both JSON files stay small at the most
+    """Write survey.csv, survey_stars.csv, survey_qpp.csv (when qpp_flares is above 0),
+    provenance.json and result.json into ``build`` from the finished roster ``record`` and
+    ``rows``, {(tic, sector): row} with a row for every star-sector pairs() runs, and return the
+    result. Per-row data is only in the CSV files: result.json lists the first STARS_SHOWN star
+    rows, the first QPP_SHOWN QPP candidates and counts, so both JSON files stay small at the most
     star-sectors a survey may run."""
     rid, cadence, tested = params["survey_run_id"], params["cadence"], params["qpp_flares"] > 0
     to_run, without = pairs(params, record)
@@ -1161,6 +1310,16 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
     set_stage("survey table")
     rank._write_csv(build / FILE_NAMES["sectors"], procedure.SURVEY_COLUMNS, sector_rows)
     rank._write_csv(build / FILE_NAMES["stars"], procedure.STAR_COLUMNS, star_rows)
+    # One row per tested flare, in the order of survey.csv. Each value is test_qpp's as the survey
+    # recorded it; an empty cell where it reports none.
+    qpp_rows = [{"tic_id": row["tic_id"], "sector": row["sector"], **entry, "flares_sha256": row["flares_sha256"]}
+                for row in sector_rows for entry in row["tests"]]
+    names = [FILE_NAMES["sectors"], FILE_NAMES["stars"]]
+    if tested:
+        rank._write_csv(build / FILE_NAMES["qpp"], procedure.QPP_COLUMNS, qpp_rows)
+        names.append(FILE_NAMES["qpp"])
+    shown = [{key: row[key] for key in procedure.REPLY_QPP_COLUMNS}
+             for row in qpp_rows if row["verdict"] == qpp_procedure.CANDIDATE][:QPP_SHOWN]
 
     measured = [row for row in sector_rows if row["status"] == procedure.MEASURED]
     counts = {
@@ -1199,7 +1358,7 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
         "counts": counts,
     }
     store.write_atomic(build / FILE_NAMES["provenance"], provenance)
-    names = [FILE_NAMES["sectors"], FILE_NAMES["stars"], FILE_NAMES["provenance"]]
+    names.append(FILE_NAMES["provenance"])
     qpp_flares = params["qpp_flares"]
     result = {
         "summary": (
@@ -1213,8 +1372,9 @@ def build_tables(build: Path, params: dict, record: dict, rows: dict, made_at: s
         ),
         "counts": counts,
         "stars": [{key: row[key] for key in procedure.REPLY_STAR_COLUMNS} for row in star_rows[:STARS_SHOWN]],
-        "qpp_candidates": [],
-        "not_shown": {"stars": max(0, len(star_rows) - STARS_SHOWN), "qpp_candidates": counts["qpp_candidates"] or 0},
+        "qpp_candidates": shown,
+        "not_shown": {"stars": max(0, len(star_rows) - STARS_SHOWN),
+                      "qpp_candidates": (counts["qpp_candidates"] or 0) - len(shown)},
         "declaration": procedure.DECLARATION,
         "caveat": procedure.CAVEAT,
         "warnings": _warnings(record, first, unresolved, merged, sector_rows),
@@ -1294,8 +1454,25 @@ def _valid_star_row(row: object, cadence: int, qpp_flares: int) -> bool:
     )
 
 
-def _valid_files(files: object, rid: str) -> bool:
-    """Every file of the survey but result.json, each with its sha256."""
+def _valid_candidate(row: object) -> bool:
+    """A row of the result's qpp_candidates (REPLY_QPP_COLUMNS) as build_tables writes it."""
+    if not isinstance(row, dict) or tuple(row) != procedure.REPLY_QPP_COLUMNS:
+        return False
+    period, width = row["period_s"], row["period_width_s"]
+    return (
+        _tic(row["tic_id"])
+        and _sector(row["sector"])
+        and type(row["flare"]) is int and 1 <= row["flare"] <= MAX_FLARE_NUMBER
+        and (period is None or (_finite(period) and period > 0))
+        and (width is None or (_finite(width) and width >= 0))
+        and type(row["low_fit_probability"]) is bool
+        and _run_id(row["qpp_run_id"])
+    )
+
+
+def _valid_files(files: object, rid: str, qpp_flares: int) -> bool:
+    """Every file of the survey but result.json, each with its sha256: survey_qpp.csv exactly when
+    qpp_flares is above 0."""
     if not isinstance(files, dict):
         return False
     names = []
@@ -1304,7 +1481,8 @@ def _valid_files(files: object, rid: str) -> bool:
         if match is None or match.group(1) != rid or not (isinstance(sha, str) and _SHA_RE.fullmatch(sha)):
             return False
         names.append(match.group(2))
-    return sorted(names) == sorted(FILE_NAMES[key] for key in ("sectors", "stars", "provenance"))
+    keys = ("sectors", "stars", "qpp", "provenance") if qpp_flares else ("sectors", "stars", "provenance")
+    return sorted(names) == sorted(FILE_NAMES[key] for key in keys)
 
 
 def _valid_provenance(prov: object, rid: str) -> bool:
@@ -1345,22 +1523,25 @@ def valid_result(result: object, rid: str) -> bool:
             return False
         if not (isinstance(hidden, dict) and tuple(hidden) == NOT_SHOWN_KEYS and all(map(_count, hidden.values()))):
             return False
+        shown, candidates = result["qpp_candidates"], counts["qpp_candidates"] or 0
+        if not (isinstance(shown, list) and all(_valid_candidate(row) for row in shown)):
+            return False
         ok = (
             _text(result["summary"], SUMMARY_MAX) and rank._unescaped(result["summary"])
             and counts["targets"] == prov["targets"]
             and len(stars) == min(STARS_SHOWN, star_rows)
             and len({row["target"] for row in stars}) == len(stars)
             and hidden["stars"] == star_rows - len(stars)
-            # QPP candidates are listed only once QPP tests are run, which this version does not do.
-            and result["qpp_candidates"] == []
-            and hidden["qpp_candidates"] == (counts["qpp_candidates"] or 0)
+            and len(shown) == min(QPP_SHOWN, candidates)
+            and len({(row["tic_id"], row["sector"], row["flare"]) for row in shown}) == len(shown)
+            and hidden["qpp_candidates"] == candidates - len(shown)
             and result["declaration"] == procedure.DECLARATION
             and result["caveat"] == procedure.CAVEAT
             and isinstance(warnings, list)
             and len(warnings) <= WARNINGS_MAX
             and all(_text(w, WARNING_MAX) and rank._unescaped(w) for w in warnings)
             and sum(map(len, warnings)) <= WARNINGS_TOTAL_MAX
-            and _valid_files(result["files"], rid)
+            and _valid_files(result["files"], rid, qpp_flares)
             and _time(result["made_at"]) is not None
             and type(result["archive_dependent"]) is bool
             # A name that was not resolved is an archive answer (_archive_dependent).

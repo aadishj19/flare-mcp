@@ -17,8 +17,12 @@ in the default mask), so 7100 cadences are left after cleaning (C, 3 days, has 2
     TIC 108            sectors 1 to 70 at 120 s in the roster
     TIC 109            the archive answers with no light curve at all
     TIC 110            the roster lists sector 11 at 120 s, but the product search finds nothing
+    TIC 111            1 day, two flares, each carrying a 60 s oscillation (the spec of sector 10 of
+                       fake_archive_worker.py), for the QPP tests of a survey at 20 s
+    TIC 112            1 day, no flare, for a survey at 20 s
 "Twin A" is a second name of TIC 101, and "Nowhere" does not resolve. A light curve is written at
-the cadence its product name asks for (the ranking tests use 120 s only). With
+the cadence its product name asks for (the ranking tests use 120 s only, and none of TIC 111 and
+112). With
 FAKE_WORKER_SEARCH_FAILS_ONCE="tic,...", the first roster search of those stars fails as it does
 when the archive cannot be reached.
 
@@ -57,7 +61,12 @@ STARS = {
     105: {"noise": 1.0, "flares": ((1501.5, 40.0),), "days": 3.0},
     106: {"noise": 1.0, "flares": ()},
     107: {"noise": 1.0, "flares": ()},
+    # Away from the flagged cadences, which start at 1500.46 d at 20 s.
+    111: {"noise": 1.0, "flares": ((1500.2, 40.0), (1500.75, 30.0)), "days": 1.0, "oscillation": (60.0, 0.15)},
+    112: {"noise": 1.0, "flares": (), "days": 1.0},
 }
+OSCILLATING = 111
+NO_FLARE_20S = 112
 NAMES = {"Star A": 101, "Twin A": 101, "Star B": 103, "Star C": 105}
 MANY_SECTORS = 108
 NOTHING = 109
@@ -182,7 +191,7 @@ def download(rows, folder: Path) -> Path:
     spec = STARS[tic]
     return synthetic.write_spoc_file(folder / name, tic=tic, sector=sector, cadence=cadence,
                                      days=spec.get("days", DAYS), flares=spec["flares"], quality=QUALITY,
-                                     noise=spec["noise"])
+                                     noise=spec["noise"], oscillation=spec.get("oscillation"))
 
 
 def counting_builds(flares_module, completeness_module) -> tuple:

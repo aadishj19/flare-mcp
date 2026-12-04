@@ -19,11 +19,11 @@ from astropy.io import fits
 
 import rank_fixtures as rf
 import synthetic
-from flare_mcp import provenance, store
+from flare_mcp import provenance, qpp_procedure, store
 from flare_mcp import survey_procedure as procedure
-from flare_mcp.detectors import altaipony
+from flare_mcp.detectors import afino, altaipony
 from flare_mcp.executor import TaskError
-from flare_mcp.tasks import flares, observations, rank, survey
+from flare_mcp.tasks import flares, observations, qpp, rank, survey
 from flare_mcp.validation import InvalidInput
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -464,6 +464,12 @@ def qpp_entry(flare, **changes):
     return {**entry, **changes}
 
 
+def unread_entry(flare, **changes):
+    """A flare whose light-curve file could not be read for its QPP test: no test, no QPP run."""
+    return qpp_entry(flare, **{"verdict": procedure.QPP_UNREADABLE, "period_s": None, "period_width_s": None,
+                               "qpp_run_id": None, **changes})
+
+
 def qpp_line(flare=1, **changes):
     entry = qpp_entry(flare)
     return {"kind": "qpp", "tic_id": 101, "sector": 11, "data_checksum": "sha256:" + "b" * 64,
@@ -481,7 +487,7 @@ def not_measured(status, tic=101, sector=11, detection=False, **changes):
 def test_the_rows_of_the_wrong_shape_count_as_absent(isolated_home):
     params = params_of(["TIC 101", "TIC 102"], 20, [11, 12], 2)
     good = [
-        measured_row(qpp=[qpp_entry(1), qpp_entry(3)]),
+        measured_row(qpp=[qpp_entry(1), unread_entry(3)]),
         measured_row(sector=12, flares=0, short_detections=0, largest_ed_s=None, largest_amplitude=None),
         not_measured(procedure.NO_PRODUCT, tic=102),
         not_measured(rank.NO_CADENCES, detection=True, tic=102, sector=12),
@@ -501,6 +507,10 @@ def test_the_rows_of_the_wrong_shape_count_as_absent(isolated_home):
         measured_row(tic=102, qpp=[qpp_entry(1), qpp_entry(1)]),
         measured_row(tic=102, qpp=[qpp_entry(4)]),  # not one of its 3 flares
         measured_row(tic=102, qpp=[qpp_entry(1, verdict="maybe")]),
+        measured_row(tic=102, qpp=[unread_entry(1, qpp_run_id="d" * 16)]),  # no QPP run behind it
+        measured_row(tic=102, qpp=[unread_entry(1, period_s=60.0)]),
+        measured_row(tic=102, qpp=[unread_entry(1, fits_failed=1)]),
+        measured_row(tic=102, qpp=[qpp_entry(1, qpp_run_id=None)]),  # a test_qpp verdict has its run
         measured_row(tic=102, data_checksum="b" * 64),
         measured_row(tic=102, status="passes"),
         measured_row(tic=102, made_at="2026-12-01T12:00:00"),  # no offset
@@ -1042,24 +1052,366 @@ def test_a_detection_without_cadences_left_is_a_row_without_numbers(template, is
     assert not result["archive_dependent"]
 
 
-def test_the_expected_run_time_counts_the_searches_and_the_detections():
+def test_the_expected_run_time_counts_the_searches_the_detections_and_the_qpp_tests():
     assert survey.expected_run_time_s(0, 0) == 0
     assert survey.expected_run_time_s(300, 0) == 300 * survey.SEARCH_S == 3600
     assert survey.expected_run_time_s(0, 100) == 100 * rank.DETECTION_S
     assert survey.expected_run_time_s(2, 3) == 2 * 12 + 3 * 25
+    # qpp_flares tests for every detection, each as test_qpp estimates one.
+    assert survey.expected_run_time_s(2, 3, 2, 5, 8) == 2 * 12 + 3 * 25 + 3 * 2 * qpp.expected_run_time_s(5, 8)
+    assert survey.expected_run_time_s(0, 10, 5, 5, 1) == 10 * 25 + 50 * qpp.expected_run_time_s(5, 1)
+    assert survey.expected_run_time_s(0, 10, 0, 5, 8) == 10 * 25
+    with pytest.raises(ValueError):
+        survey.expected_run_time_s(0, 1, 2)  # the seeds are needed
+
+
+# ---- QPP tests in a survey ----
+
+QPP_TICS = (rf.OSCILLATING, rf.NO_FLARE_20S)
+
+
+def qpp_settings(mp):
+    """One seed per window and one worker process: a QPP test takes a few seconds, and with one
+    linear-algebra thread per fit its numbers do not depend on the machine."""
+    mp.setenv("FLARE_MCP_QPP_SEEDS_DEFAULT", "1")
+    mp.setenv("FLARE_MCP_WORKER_PROCESSES", "1")
+
+
+@pytest.fixture(scope="module")
+def qpp_template(tmp_path_factory):
+    """A data folder holding the 20 s detect_flares runs of TIC 111 and 112 in sector 11, and the
+    test_qpp runs (one seed) of both flares of TIC 111, each made by a direct request (qpp.prepare
+    and qpp.run): {"home", "tests": [(params, result) of flare 1, of flare 2]}."""
+    base = tmp_path_factory.mktemp("survey_qpp")
+    home = base / "flare-mcp-home"
+    with pytest.MonkeyPatch.context() as mp:
+        _fake_archive(mp, home, base / "user")
+        mp.setenv("MPLCONFIGDIR", os.environ["MPLCONFIGDIR"])
+        qpp_settings(mp)
+        (base / "job").mkdir()
+        for tic in QPP_TICS:
+            flares.run(detection_params(tic, cadence=20), base / "job")
+        did = detection_params(rf.OSCILLATING, cadence=20)["run_id"]
+        tests = []
+        for flare in (1, 2):
+            params = qpp.prepare(did, flare, None)["params"]
+            tests.append((params, qpp.run(params, base / "job")))
+    (home / "rank_calls.txt").unlink()
+    return {"home": home, "tests": tests}
+
+
+def stored_qpp(qpp_template, home, with_tests=True):
+    """Copy the QPP template into ``home``, without its test_qpp runs when ``with_tests`` is False."""
+    shutil.copytree(qpp_template["home"], home, dirs_exist_ok=True)
+    if not with_tests:
+        for params, _ in qpp_template["tests"]:
+            shutil.rmtree(store.run_dir(home, params["qpp_run_id"]))
+
+
+def counting_qpp(monkeypatch):
+    """qpp.run and qpp._build counted: the flares a test was asked for, and those it was computed
+    for (a stored result without failed fits is returned without a build)."""
+    real_run, real_build = qpp.run, qpp._build
+    runs, built = [], []
+
+    def run(params, folder):
+        runs.append(params["flare"])
+        return real_run(params, folder)
+
+    def build(home, build_dir, params, *args):
+        built.append(params["flare"])
+        return real_build(home, build_dir, params, *args)
+
+    monkeypatch.setattr(qpp, "run", run)
+    monkeypatch.setattr(qpp, "_build", build)
+    return runs, built
+
+
+def surveyed_qpp(home, targets, qpp_flares):
+    """prepare() and run() of a survey at 20 s of sector 11."""
+    params = params_of(targets, 20, [11], qpp_flares)
+    return params, survey.run(params, home.parent / "job")
+
+
+def oscillating_flares(home):
+    did = detection_params(rf.OSCILLATING, cadence=20)["run_id"]
+    return store.run_dir(home, did) / "flares.csv"
+
+
+def test_the_qpp_tests_of_a_survey_are_those_of_a_direct_test_qpp_and_its_candidates_are_counted(
+        qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home, with_tests=False)
+    runs, built = counting_qpp(monkeypatch)
+    params, result = surveyed_qpp(isolated_home, ["TIC 111"], 2)
+    rid = params["survey_run_id"]
+    assert built == [1, 2] and builds(isolated_home) == []  # the survey made the tests; the detection was stored
+    path = oscillating_flares(isolated_home)
+    flare_rows = read_csv(path)
+    rows = table(isolated_home, params, "qpp")
+    assert [int(row["flare"]) for row in rows] == [1, 2]
+    for row, (direct_params, direct) in zip(rows, qpp_template["tests"]):
+        flare = direct_params["flare"]
+        assert (row["tic_id"], row["sector"], int(row["flare"])) == ("111", "11", flare)
+        assert row["qpp_run_id"] == direct_params["qpp_run_id"] and row["verdict"] == direct["verdict"]
+        assert float(row["period_s"]) == direct["period_s"]
+        assert float(row["period_width_s"]) == direct["period_width_s"]
+        low = any("would exclude it" in warning for warning in direct["warnings"])
+        assert (row["low_fit_probability"], row["fits_failed"]) == (str(low), "0")
+        assert (float(row["tstart"]), float(row["tstop"])) == (direct_params["tstart"], direct_params["tstop"])
+        assert float(row["ed_rec"]) == float(flare_rows[flare - 1]["ed_rec"])
+        assert row["flares_sha256"] == store.sha256_file(path)
+    candidates = [row for row in rows if row["verdict"] == qpp_procedure.CANDIDATE]
+    assert candidates  # the oscillating flares are candidates, and counted as such
+    found = len(candidates)
+    assert (result["counts"]["qpp_tested"], result["counts"]["qpp_candidates"]) == (2, found)
+    sector, star = table(isolated_home, params, "sectors")[0], table(isolated_home, params, "stars")[0]
+    assert (sector["qpp_tested"], sector["qpp_candidates"]) == (star["qpp_tested"], star["qpp_candidates"]) == (
+        "2", str(found))
+    assert result["stars"][0]["qpp_candidates"] == found
+    assert result["qpp_candidates"] == [
+        {"tic_id": 111, "sector": 11, "flare": int(row["flare"]), "period_s": float(row["period_s"]),
+         "period_width_s": float(row["period_width_s"]), "low_fit_probability": row["low_fit_probability"] == "True",
+         "qpp_run_id": row["qpp_run_id"]} for row in candidates]
+    assert result["not_shown"]["qpp_candidates"] == 0
+    assert f"2 flares tested for QPP, {found} candidates." in result["summary"]
+    folder = store.run_dir(isolated_home, rid)
+    assert result["files"][f"runs/{rid}/survey_qpp.csv"] == store.sha256_file(folder / "survey_qpp.csv")
+    assert survey.valid_result(result, rid) and result["warnings"] == []
+    # Each test went into the record as it finished, and the row after the last of them.
+    lines = [json.loads(text) for text in store.read_lines(path_of(isolated_home, params, "rows"))]
+    assert [line.get("kind") for line in lines] == ["qpp", "qpp", None]
+    assert lines[2]["qpp"] == [{key: line[key] for key in survey.QPP_ENTRY_KEYS} for line in lines[:2]]
+
+
+def test_a_job_stopped_after_the_first_of_two_qpp_tests_runs_only_the_second_when_it_goes_on(
+        qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    real, ran, stop = qpp.run, [], [True]
+
+    def run(params, folder):
+        ran.append(params["flare"])
+        if stop[0] and len(ran) == 2:
+            raise OSError(28, "No space left on device")  # the data folder: it stops the job, never a row
+        return real(params, folder)
+
+    monkeypatch.setattr(qpp, "run", run)
+    params = params_of(["TIC 111"], 20, [11], 2)
+    with pytest.raises(OSError):
+        survey.run(params, isolated_home.parent / "job")
+    rows, tests = survey.read_record(isolated_home, params)
+    assert rows == {} and [line["flare"] for line in tests.values()] == [1]
+    first = next(iter(tests.values()))
+    assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 0, "total": 1, "tic_id": 111,
+                                                      "sector": 11}
+    stop[0] = False
+    ran.clear()
+    result = survey.run(params, isolated_home.parent / "job")
+    assert ran == [2] and result["counts"]["qpp_tested"] == 2
+    row = survey.read_record(isolated_home, params)[0][(111, 11)]
+    assert [entry["flare"] for entry in row["qpp"]] == [1, 2]
+    assert row["qpp"][0] == {key: first[key] for key in survey.QPP_ENTRY_KEYS}
+
+
+def test_stored_qpp_runs_are_reused_and_a_star_sector_tests_the_flares_it_has(
+        qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    runs, built = counting_qpp(monkeypatch)
+    params, result = surveyed_qpp(isolated_home, ["TIC 111", "TIC 112"], 3)  # TIC 111 has 2 flares, 112 none
+    assert runs == [1, 2] and built == [] and builds(isolated_home) == []
+    sectors = {int(row["tic_id"]): row for row in table(isolated_home, params, "sectors")}
+    assert (sectors[111]["flares"], sectors[111]["qpp_tested"]) == ("2", "2")
+    # No flare, no test: a zero, not an empty cell, since the star-sector was measured.
+    assert [sectors[112][key] for key in ("status", "flares", "qpp_tested", "qpp_candidates")] == [
+        "measured", "0", "0", "0"]
+    assert survey.read_record(isolated_home, params)[0][(112, 11)]["qpp"] == []
+    rows = table(isolated_home, params, "qpp")
+    assert [(row["tic_id"], row["qpp_run_id"], row["verdict"]) for row in rows] == [
+        ("111", direct_params["qpp_run_id"], direct["verdict"]) for direct_params, direct in qpp_template["tests"]]
+    assert result["counts"]["qpp_tested"] == 2
+
+
+def test_a_survey_without_qpp_tests_runs_none_and_writes_no_qpp_table(qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    runs, built = counting_qpp(monkeypatch)
+    params, result = surveyed_qpp(isolated_home, ["TIC 111"], 0)
+    rid = params["survey_run_id"]
+    assert runs == [] and built == []
+    assert not (store.run_dir(isolated_home, rid) / "survey_qpp.csv").exists()
+    assert sorted(result["files"]) == [f"runs/{rid}/{name}" for name in (
+        "provenance.json", "survey.csv", "survey_stars.csv")]
+    assert (result["counts"]["qpp_tested"], result["qpp_candidates"]) == (None, [])
+    assert table(isolated_home, params, "sectors")[0]["qpp_tested"] == ""
+    assert survey.read_record(isolated_home, params)[1] == {}
+
+
+CHANGES = ("refused", "run gone", "data changed", "other times", "other checksum", "run: data_changed",
+           "run: run_gone", "run: params_invalid", "flares.csv")
+
+
+def changing(monkeypatch, home, change, times):
+    """The detection of TIC 111 changes under the survey's QPP tests at the test of its flare 1, as
+    ``change`` says, the first ``times`` times that test is asked for."""
+    left = [times]
+
+    def due(flare):
+        if flare == 1 and left[0]:
+            left[0] -= 1
+            return True
+        return False
+
+    real_build, real_run = qpp.build_params, qpp.run
+
+    def build(home_, did, flare, seeds):
+        params = real_build(home_, did, flare, seeds)
+        if not due(flare):
+            return params
+        if change == "refused":
+            raise InvalidInput(f"Row 1 of the flare table of run {did} cannot be read.")
+        if change == "run gone":
+            raise qpp.RunGone("There is no current detect_flares run.")
+        if change == "data changed":
+            raise qpp.DataChanged("The light-curve file changed.")
+        if change == "other times":
+            return {**params, "tstart": params["tstart"] + 1e-6}
+        return {**params, "data_checksum": "sha256:" + "0" * 64}
+
+    def run(params, folder):
+        if due(params["flare"]):
+            if change == "flares.csv":  # the same rows in other bytes: one line break written as "\n"
+                path = oscillating_flares(home)
+                path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n", 1))
+            else:
+                raise TaskError(change.removeprefix("run: "), "params")
+        return real_run(params, folder)
+
+    if change.startswith("run:") or change == "flares.csv":
+        monkeypatch.setattr(qpp, "run", run)
+    else:
+        monkeypatch.setattr(qpp, "build_params", build)
+    return left
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_detection_that_changes_under_the_qpp_tests_once_is_done_again_and_twice_stops_the_job(
+        qpp_template, isolated_home, monkeypatch, change):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home)
+    left = changing(monkeypatch, isolated_home, change, 2)
+    params = params_of(["TIC 111"], 20, [11], 2)
+    with pytest.raises(TaskError) as caught:
+        survey.run(params, isolated_home.parent / "job")
+    assert (caught.value.code, caught.value.stage) == ("survey_changed", "survey pairs")
+    assert left == [0] and survey.read_record(isolated_home, params)[0] == {}
+    left[0] = 1  # once is done again
+    result = survey.run(params, isolated_home.parent / "job")
+    assert left == [0] and result["counts"]["qpp_tested"] == 2
+    row = survey.read_record(isolated_home, params)[0][(111, 11)]
+    assert row["flares_sha256"] == store.sha256_file(oscillating_flares(isolated_home))
+    assert [entry["qpp_run_id"] for entry in row["qpp"]] == [p["qpp_run_id"] for p, _ in qpp_template["tests"]]
+
+
+def test_a_failed_fit_is_recorded_with_its_count_and_not_computed_again_by_the_survey(
+        qpp_template, isolated_home, monkeypatch):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home, with_tests=False)
+    real_fit, real_run = afino.fit, qpp.run
+    ran, stop = [], [True]
+
+    def failing(times_s, flux, seed, **kwargs):
+        raise ValueError("could not read /home/someone/private/file.fits")
+
+    def run(params, folder):
+        ran.append(params["flare"])
+        if stop[0] and len(ran) == 2:
+            raise TaskError("unexpected", "AFINO main_analysis", "MemoryError")
+        return real_run(params, folder)
+
+    monkeypatch.setattr(afino, "fit", failing)
+    monkeypatch.setattr(qpp, "run", run)
+    params = params_of(["TIC 111"], 20, [11], 2)
+    with pytest.raises(TaskError):
+        survey.run(params, isolated_home.parent / "job")
+    (first,) = survey.read_record(isolated_home, params)[1].values()
+    made = qpp.find_run(isolated_home, first["qpp_run_id"], with_failures=True)
+    failed = sum(1 for fit in made["fits"] if fit["error"] == "ValueError")
+    assert first["fits_failed"] == failed > 0
+    assert qpp.find_run(isolated_home, first["qpp_run_id"]) is None  # test_qpp would compute it again
+    monkeypatch.setattr(afino, "fit", real_fit)
+    stop[0] = False
+    ran.clear()
+    result = survey.run(params, isolated_home.parent / "job")
+    assert ran == [2]  # the test with failed fits is not run again
+    row = survey.read_record(isolated_home, params)[0][(111, 11)]
+    assert [entry["fits_failed"] for entry in row["qpp"]] == [failed, 0]
+    assert [row["fits_failed"] for row in table(isolated_home, params, "qpp")] == [str(failed), "0"]
+    assert result["warnings"] == [
+        f"1 QPP test had AFINO fits that failed ({failed} fits, fits_failed in survey_qpp.csv), which count as not "
+        "passing. The survey does not compute it again; test_qpp on that flare computes it again."]
+    assert "someone" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("error", "stops"), [
+    (ValueError("x"), None), (MemoryError(), "unexpected"), (gzip.BadGzipFile("x"), "data_folder")])
+def test_a_file_that_cannot_be_read_for_a_qpp_test_is_its_verdict_unless_the_machine_failed(
+        qpp_template, isolated_home, monkeypatch, error, stops):
+    qpp_settings(monkeypatch)
+    stored_qpp(qpp_template, isolated_home, with_tests=False)
+
+    def unreadable(path):
+        raise TaskError("library_failed", "lightkurve.read", type(error).__name__) from error
+
+    monkeypatch.setattr(afino, "read", unreadable)
+    params = params_of(["TIC 111"], 20, [11], 1)
+    if stops:
+        with pytest.raises(TaskError) as caught:
+            survey.run(params, isolated_home.parent / "job")
+        assert caught.value.record() == {"code": stops, "stage": "lightkurve.read", "class": type(error).__name__}
+        assert survey.read_record(isolated_home, params) == ({}, {})
+        return
+    result = survey.run(params, isolated_home.parent / "job")
+    (row,) = table(isolated_home, params, "qpp")
+    assert (row["verdict"], row["qpp_run_id"], row["period_s"], row["fits_failed"]) == (
+        rank.UNREADABLE, "", "", "0")
+    assert (result["counts"]["qpp_tested"], result["counts"]["qpp_candidates"]) == (0, 0)
+    assert table(isolated_home, params, "sectors")[0]["qpp_tested"] == "0"
+    assert result["warnings"] == [
+        "For 1 flare chosen for a QPP test the light-curve file could not be read, so it was not tested; "
+        "survey_qpp.csv gives it that reason as its verdict."]
 
 
 # ---- the largest survey ----
 
 
-def made_up_survey(home):
+MADE_UP_VERDICTS = (*qpp_procedure.VERDICTS, procedure.QPP_UNREADABLE)
+
+
+def made_up_tests(n, qpp_flares):
+    """The QPP tests of made-up row ``n``: every verdict in turn, some with failed fits."""
+    tests = []
+    for flare in range(1, qpp_flares + 1):
+        verdict = MADE_UP_VERDICTS[(n + flare) % len(MADE_UP_VERDICTS)]
+        if verdict == procedure.QPP_UNREADABLE:
+            tests.append(unread_entry(flare, ed_rec=1.2345678901234567e300))
+        else:
+            tests.append(qpp_entry(flare, verdict=verdict, ed_rec=1.2345678901234567e300, period_s=1.2345678901234567,
+                                   period_width_s=1.2345678901234567e-300, low_fit_probability=flare % 2 == 0,
+                                   fits_failed=flare % 3, qpp_run_id=f"{n:08x}{flare:08x}"))
+    return tests
+
+
+def made_up_survey(home, qpp_flares=0):
     """The params, a finished roster and rows of the largest survey: 1000 names of 40 characters,
     996 stars with 10 star-sectors and one with 40 (10000 star-sectors), a merged name, a name not
     resolved and a star the archive lists nothing for; every row with large numbers, and every
-    tenth one not measured. Every kind of warning is there."""
+    tenth one not measured. Every kind of warning is there. With ``qpp_flares`` (at 20 s), every
+    measured row has that many QPP tests (made_up_tests)."""
     stamp = "2026-12-01T12:00:00+00:00"
     names = [f"S{i:04d}" + "a" * 35 for i in range(1000)]
-    params = params_of(names)
+    params = params_of(names, 20, None, qpp_flares) if qpp_flares else params_of(names)
     record = survey._new_roster(params)
     record["stars"] = {}
     for i, entry in enumerate(record["targets"]):
@@ -1082,12 +1434,16 @@ def made_up_survey(home):
         else:
             rows[(tic, sector)] = measured_row(tic, sector, flares=99999, short_detections=99999,
                                                cadences=2**40 + n, largest_ed_s=1.2345678901234567e300,
-                                               largest_amplitude=1.2345678901234567e-300)
+                                               largest_amplitude=1.2345678901234567e-300,
+                                               qpp=made_up_tests(n, qpp_flares))
     return params, record, rows
 
 
-def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_home, tmp_path):
-    params, record, rows = made_up_survey(isolated_home)
+@pytest.mark.parametrize("qpp_flares", [0, 20])
+def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_home, tmp_path, monkeypatch,
+                                                                    qpp_flares):
+    monkeypatch.setenv("FLARE_MCP_MAX_SURVEY_QPP_FLARES", "20")
+    params, record, rows = made_up_survey(isolated_home, qpp_flares)
     assert len(rows) == 10000
     build = tmp_path / "build"
     build.mkdir()
@@ -1102,9 +1458,19 @@ def test_the_tables_of_the_largest_survey_stay_under_the_size_limit(isolated_hom
     assert len(result["stars"]) == survey.STARS_SHOWN and result["not_shown"]["stars"] == 999 - survey.STARS_SHOWN
     assert len(result["summary"]) <= survey.SUMMARY_MAX
     warnings = result["warnings"]
-    assert len(warnings) == 7  # every kind there is
+    assert len(warnings) == (9 if qpp_flares else 7)  # every kind there is
     assert all(len(w) <= survey.WARNING_MAX for w in warnings)
     assert sum(map(len, warnings)) <= survey.WARNINGS_TOTAL_MAX
+    if not qpp_flares:
+        assert not (build / "survey_qpp.csv").exists() and result["qpp_candidates"] == []
+        return
+    tests = [entry for row in rows.values() for entry in row["qpp"]]
+    unread = sum(1 for entry in tests if entry["verdict"] == procedure.QPP_UNREADABLE)
+    candidates = sum(1 for entry in tests if entry["verdict"] == qpp_procedure.CANDIDATE)
+    assert len(read_csv(build / "survey_qpp.csv")) == len(tests) == 9000 * 20
+    assert (counts["qpp_tested"], counts["qpp_candidates"]) == (len(tests) - unread, candidates)
+    assert len(result["qpp_candidates"]) == survey.QPP_SHOWN
+    assert result["not_shown"]["qpp_candidates"] == candidates - survey.QPP_SHOWN
 
 
 def test_a_damaged_survey_result_is_never_served(isolated_home, tmp_path):
@@ -1149,6 +1515,49 @@ def test_a_damaged_survey_result_is_never_served(isolated_home, tmp_path):
     assert survey.valid_result(good, rid) and not survey.valid_result(good, "0" * 16)
     for index, bad in enumerate(variants):
         assert not survey.valid_result(bad, rid), index
+
+
+def test_a_damaged_qpp_part_of_a_survey_result_is_never_served(isolated_home, tmp_path):
+    params, record, rows = made_up_survey(isolated_home, 2)
+    build = tmp_path / "build"
+    build.mkdir()
+    good = survey.build_tables(build, params, record, rows, "2026-12-01T12:00:00+00:00")
+    rid = params["survey_run_id"]
+    shown = good["qpp_candidates"]
+    assert len(shown) == survey.QPP_SHOWN and good["not_shown"]["qpp_candidates"] > 0
+
+    def damaged(change):
+        bad = copy.deepcopy(good)
+        change(bad)
+        return bad
+
+    qpp_file = f"runs/{rid}/survey_qpp.csv"
+    variants = [
+        damaged(lambda r: r["qpp_candidates"].pop()),
+        damaged(lambda r: r["qpp_candidates"].append(shown[0])),
+        damaged(lambda r: r["qpp_candidates"].__setitem__(1, shown[0])),  # the same flare twice
+        damaged(lambda r: r["not_shown"].update(qpp_candidates=r["not_shown"]["qpp_candidates"] + 1)),
+        damaged(lambda r: r["qpp_candidates"][0].update(period_s=-1.0)),
+        damaged(lambda r: r["qpp_candidates"][0].update(qpp_run_id=None)),
+        damaged(lambda r: r["qpp_candidates"][0].update(low_fit_probability=0)),
+        damaged(lambda r: r["qpp_candidates"][0].update(verdict=qpp_procedure.CANDIDATE)),
+        damaged(lambda r: r["qpp_candidates"][0].pop("flare")),
+        damaged(lambda r: r["files"].pop(qpp_file)),
+        damaged(lambda r: r["counts"].update(qpp_candidates=r["counts"]["qpp_tested"] + 1)),
+    ]
+    assert survey.valid_result(good, rid)
+    for index, bad in enumerate(variants):
+        assert not survey.valid_result(bad, rid), index
+    # Without QPP tests there is no survey_qpp.csv and no candidate.
+    plain_params, plain_record, plain_rows = made_up_survey(isolated_home)
+    other = tmp_path / "other"
+    other.mkdir()
+    plain = survey.build_tables(other, plain_params, plain_record, plain_rows, "2026-12-01T12:00:00+00:00")
+    plain_rid = plain_params["survey_run_id"]
+    assert survey.valid_result(plain, plain_rid)
+    for bad in ({**plain, "files": {**plain["files"], f"runs/{plain_rid}/survey_qpp.csv": "0" * 64}},
+                {**plain, "qpp_candidates": shown[:1]}):
+        assert not survey.valid_result(bad, plain_rid)
 
 
 def test_the_sectors_asked_for_are_written_as_ranges():
