@@ -319,6 +319,33 @@ def _status(path):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
+_SHM = Path("/dev/shm")  # where Linux keeps named semaphores, as sem.<name>; macOS has no such folder
+
+
+def _own_semaphores():
+    """The names of the named semaphores in /dev/shm that belong to this user; none without /dev/shm."""
+    if not _SHM.is_dir():
+        return set()
+    names = set()
+    for entry in _SHM.iterdir():
+        try:
+            if entry.name.startswith("sem.") and entry.lstat().st_uid == os.getuid():
+                names.add(entry.name)
+        except FileNotFoundError:  # removed by its owner in the meantime
+            pass
+    return names
+
+
+def _remove_semaphores_of(pids, before):
+    """Remove the semaphores of this user that are new since ``before`` and whose name carries one
+    of ``pids``, as loky's names do (sem.loky-<pid>-<random>). A process killed with its group never
+    removes its own, because the process that would do it is killed with it."""
+    marks = {str(pid) for pid in pids}
+    for name in _own_semaphores() - before:
+        if marks & set(name.split("-")):
+            (_SHM / name).unlink(missing_ok=True)
+
+
 @pytest.mark.anyio
 async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_folder_and_a_restart_removes_it(
     worker_home, isolated_home, monkeypatch, tmp_path
@@ -352,16 +379,23 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
     def python_s_own():
         return [p.name for p in private.iterdir() if p.name.startswith("pymp-")]
 
+    semaphores = _own_semaphores()  # to remove only the ones the killed processes leave behind
+    killed = set()
     try:
         qpp.submit(worker, load_config(), prepared)
         pid = _wait_for(lambda: _status(status).get("pid"), 120)
         groups.append(pid)
+        killed.add(pid)
         # Once a fit process has entered a fit, the fork server it came from is listening.
         assert _wait_for(lambda: [p for p in started.iterdir() if int(p.name) != pid], 120), "no fit ever started"
         assert python_s_own() == []
         sockets = _wait_for(lambda: [p.name for p in (job / "mp").iterdir() if p.is_socket()]
                             if (job / "mp").is_dir() else [], 120)
         assert len(sockets) == 1, sockets
+        # The pids the semaphores left by the kill can carry: the worker's (seen so far), the fits'.
+        killed.update(int(p.name) for p in started.iterdir())
+        if Path("/proc/self/stat").is_file():
+            killed.update(_process_group(pid))
         os.killpg(pid, signal.SIGKILL)  # as at the time limit: the whole job, fork server included
         assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
         gate.unlink()
@@ -383,3 +417,4 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
             except ProcessLookupError:
                 pass
         shutil.rmtree(private, ignore_errors=True)
+        _remove_semaphores_of(killed, semaphores)
