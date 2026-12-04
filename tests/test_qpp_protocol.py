@@ -4,6 +4,7 @@ search and download of the detection run are faked; lightkurve and AFINO run for
 import base64
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -211,8 +212,11 @@ async def test_get_job_says_to_run_detect_flares_again_when_the_detection_run_is
         assert refused.is_error and "Call detect_flares again, then test_qpp" in refused.content[0].text
 
 
+_HAS_PROC = os.path.exists("/proc/self/stat")  # Linux; macOS has no /proc
+
+
 def _process_group(pgid):
-    """The live processes of process group ``pgid``, read from /proc."""
+    """The live processes of process group ``pgid``, read from /proc (Linux only)."""
     members = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -237,6 +241,26 @@ def _wait_for(condition, timeout, step=0.2):
     return condition()
 
 
+def _group_has_no_live_member(pgid):
+    """True once process group ``pgid`` has no live member, asked with signal 0, which only checks.
+    Without /proc this is the only way to see the whole group, including a fit process that
+    started late, the fork server and the resource tracker. macOS answers EPERM rather than ESRCH
+    for a group that is left with zombies only (XNU's killpg1 skips them and finds no one); all
+    of a job's processes run as this user, so EPERM cannot mean someone else's process."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return True
+    return False
+
+
+def _kill_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _holders(pids, path):
     """The processes among ``pids`` that have ``path`` open, read from /proc/<pid>/fd."""
     target = os.path.realpath(path)
@@ -251,13 +275,10 @@ def _holders(pids, path):
     return holding
 
 
-@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads process groups from /proc")
 @pytest.mark.anyio
 async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_blocks_a_restart(
     worker_home, isolated_home, monkeypatch, tmp_path
 ):
-    import signal
-
     from flare_mcp import store
     from flare_mcp.config import load_config
     from flare_mcp.tasks import qpp
@@ -286,16 +307,26 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
         # Wait until a fit process has entered a fit (not just until the fork server is up).
         fitting = _wait_for(lambda: [int(p.name) for p in started.iterdir() if int(p.name) != pid], 120)
         assert fitting, "no fit process ever entered a fit"
-        members = _process_group(pid)
-        assert set(fitting) & set(members), "the fit processes are not in the worker's group"
-        # The worker holds the run lock; no other process of the job does (with fork they would).
-        assert _holders([pid], run_lock) == [pid]
-        assert _holders([m for m in members if m != pid], run_lock) == []
+        if _HAS_PROC:
+            members = _process_group(pid)
+            assert set(fitting) & set(members), "the fit processes are not in the worker's group"
+            # The worker holds the run lock; no other process of the job does (with fork they would).
+            assert _holders([pid], run_lock) == [pid]
+            assert _holders([m for m in members if m != pid], run_lock) == []
+        else:  # the fits wait at the gate, so each one is still there to be asked
+            assert all(os.getpgid(p) == os.getpgid(pid) for p in fitting), "a fit process is not in the worker's group"
         os.kill(pid, signal.SIGKILL)  # only the worker, not its group
         assert executor.read_job(isolated_home, prepared["job_id"]) is not None
         assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
         # The fit processes do not outlive the worker ...
-        assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
+        if _HAS_PROC:
+            assert _wait_for(lambda: not _process_group(pid), 60), "fit processes outlived the worker"
+        else:
+            # pid_alive also reaps the worker, a child of this process: it can be seen as a zombie
+            # before it can be reaped, and would then stay in its group as one.
+            assert _wait_for(lambda: not executor.pid_alive(pid, None) and _group_has_no_live_member(pid), 60), (
+                "fit processes outlived the worker"
+            )
         # ... and nothing they held stops the same job from running again and finishing.
         gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
@@ -308,7 +339,12 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
     finally:
         gate.unlink(missing_ok=True)
         for group in groups:
-            for member in _process_group(group) if group else []:
+            if not group:
+                continue
+            if not _HAS_PROC:
+                _kill_group(group)
+                continue
+            for member in _process_group(group):
                 try:
                     os.kill(member, signal.SIGKILL)
                 except ProcessLookupError:

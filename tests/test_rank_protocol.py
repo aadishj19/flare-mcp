@@ -199,7 +199,8 @@ def _checkpoint(home, params, position):
 
 
 def _running_status():
-    """A running job whose worker is this test process (its start time is None without /proc)."""
+    """A running job whose worker is this test process (its start time is None where the system
+    cannot give it: neither /proc nor macOS's libproc)."""
     me = os.getpid()
     return {"state": "running", "pid": me, "proc_start": executor.process_start(me), "started_at": 1.0,
             "started_mono": time.monotonic(), "time_limit_s": 3600}
@@ -248,7 +249,6 @@ async def test_get_job_says_how_far_a_ranking_got_while_running_failed_or_timed_
     assert server._rank_progress(isolated_home, None, True) == ""
 
 
-@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="tells a dead worker by its start time in /proc")
 @pytest.mark.anyio
 async def test_get_job_says_where_a_dead_ranking_stopped(isolated_home, monkeypatch):
     rf.settings(monkeypatch)

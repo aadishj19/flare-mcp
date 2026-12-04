@@ -395,13 +395,103 @@ def test_a_gone_worker_without_a_time_limit_record_is_dead(isolated_home):
 
 def test_a_reused_process_id_is_not_taken_for_the_worker(isolated_home, late_clock):
     me, start = os.getpid(), executor.process_start(os.getpid())
-    assert start is not None  # Linux: /proc is there
+    assert start is not None  # Linux and macOS: the start time can be read
     now = time.monotonic()
     assert executor.job_view(write_status(isolated_home, JOB_A, running(me, start, now, 100))).state == "running"
     assert executor.job_view(write_status(isolated_home, JOB_B, running(me, start + 1, now, 100))).state == "dead"
     # Without a start time to compare, a live pid far past the limit is not taken for the worker.
     old = now - 100 - executor.UNVERIFIED_GRACE_S - 1
     assert executor.job_view(write_status(isolated_home, JOB_C, running(me, None, old, 100))).state == "dead"
+
+
+def test_the_start_time_of_a_process_is_the_same_whoever_reads_it():
+    start = executor.process_start(os.getpid())
+    assert type(start) is int
+    assert executor.process_start(os.getpid()) == start
+    code = "import os; from flare_mcp import executor; print(executor.process_start(os.getppid()))"
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert int(child.stdout) == start  # so a server can tell its worker by it
+
+
+def test_a_zombie_child_is_not_alive():
+    child = subprocess.Popen(["true"])  # never registered in _CHILDREN, so nothing reaps it here
+    try:
+        ends = time.monotonic() + 30
+        while time.monotonic() < ends:
+            stat = executor._proc_stat(child.pid)
+            if stat == executor._GONE or (isinstance(stat, tuple) and stat[0] == "Z"):
+                break
+            time.sleep(0.02)
+        # macOS reports a zombie as gone; Linux shows it in the zombie state.
+        assert stat == executor._GONE or (isinstance(stat, tuple) and stat[0] == "Z"), stat
+        assert not executor.pid_alive(child.pid, None)
+    finally:
+        child.wait()
+
+
+def test_the_same_pid_with_another_start_time_is_not_alive():
+    me, start = os.getpid(), executor.process_start(os.getpid())
+    assert executor.pid_alive(me, start)
+    assert not executor.pid_alive(me, start + 1)
+
+
+def _overdue_sleeper(home, pid, start):
+    """A running job whose worker is ``pid``, past its limit and KILL_AFTER_S (needs late_clock)."""
+    long_ago = time.monotonic() - 1 - executor.KILL_AFTER_S - 1
+    return write_status(home, JOB_A, running(pid, start, long_ago))
+
+
+def _no_kills(monkeypatch):
+    kills = []
+    monkeypatch.setattr(executor, "_signal_kill", kills.append)
+    return kills
+
+
+def test_a_process_that_cannot_be_looked_at_is_alive_and_never_killed(isolated_home, monkeypatch, late_clock, sleeper):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    monkeypatch.setattr(executor, "_proc_stat", lambda pid: None)  # as when libproc or /proc fails
+    assert executor.pid_alive(pid, start)
+    assert executor.job_view(_overdue_sleeper(isolated_home, pid, start)).state == "running"
+    assert kills == []
+    assert status_of(isolated_home, JOB_A)["state"] == "running"
+
+
+def test_a_process_reported_gone_is_not_alive(monkeypatch, sleeper):
+    pid, start = sleeper  # os.kill(pid, 0) still succeeds: the answer must come from _proc_stat
+    monkeypatch.setattr(executor, "_proc_stat", lambda pid: executor._GONE)
+    assert not executor.pid_alive(pid, start)
+    assert not executor.pid_alive(pid, None)
+
+
+@pytest.mark.parametrize(
+    ("last", "state"),
+    [
+        (lambda start: ("Z", start), "dead"),  # it died while the kill waited for the lock
+        (lambda start: ("R", start + 1), "dead"),  # and its pid went to another process
+        (lambda start: executor._GONE, "dead"),
+        (lambda start: None, "running"),  # it could not be looked at: left alone
+    ],
+    ids=["zombie", "other start", "gone", "cannot tell"],
+)
+def test_the_worker_is_checked_once_more_right_before_it_is_killed(
+    isolated_home, monkeypatch, late_clock, sleeper, last, state
+):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    real, calls = executor._proc_stat, []
+
+    def changes_after_the_first_look(asked):
+        calls.append(asked)
+        return real(asked) if len(calls) == 1 else last(start)
+
+    monkeypatch.setattr(executor, "_proc_stat", changes_after_the_first_look)
+    view = executor.job_view(_overdue_sleeper(isolated_home, pid, start))
+    assert view.state == state
+    assert len(calls) >= 2  # the look in pid_alive, then the one under the lock
+    assert kills == []
+    assert os.waitpid(pid, os.WNOHANG) == (0, 0)  # the sleeper still runs
+    assert status_of(isolated_home, JOB_A)["state"] == "running"  # no timed_out record
 
 
 def _in_threads(*targets):

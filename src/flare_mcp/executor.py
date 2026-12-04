@@ -35,6 +35,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from flare_mcp import macos_proc
 from flare_mcp.config import Config
 from flare_mcp.store import check_disk, file_lock, job_dir, jobs_root, read_json, write_atomic
 from flare_mcp.validation import InvalidInput, validate_job_id
@@ -48,8 +49,9 @@ STARTUP_GRACE_S = 60.0
 # A worker still alive this long past its time limit did not stop itself (its own timer could
 # not run, for example inside a long library call), so the server kills it.
 KILL_AFTER_S = 30.0
-# Without /proc the start time of a process cannot be read, so a live pid cannot be told apart
-# from a reused one. A pid still alive this long past the limit is then not taken for the worker.
+# A record without a start time (the worker's own could not be read when it started, from /proc
+# on Linux or libproc on macOS, or the system has neither) cannot tell a live pid apart from a
+# reused one. A pid still alive this long past the limit is then not taken for the worker.
 UNVERIFIED_GRACE_S = 120.0
 # Stages a job can fail at. Tasks set the current one with set_stage().
 STAGES = (
@@ -215,26 +217,43 @@ _CHILDREN: dict[int, subprocess.Popen] = {}
 _CHILDREN_LOCK = threading.Lock()
 
 
-def _proc_stat(pid: int) -> tuple[str, int] | None:
-    """(state letter, start time in clock ticks after boot) from /proc, or None where there is
-    no /proc (not Linux) or the process is gone."""
+_HAS_PROC = os.path.exists("/proc/self/stat")
+_GONE = macos_proc.GONE
+
+
+def _proc_stat(pid: int) -> tuple[str, int] | str | None:
+    """One of three answers about process ``pid``: a tuple (state letter, start time), the
+    constant _GONE when the system says there is no such process, or None when it cannot be told.
+
+    The start time is an integer that the system sets once when the process is created: clock
+    ticks after boot from /proc on Linux, microseconds from macOS's libproc (macos_proc) where
+    there is no /proc. On any other system the answer is always None. None never means gone:
+    a read that failed for another reason says nothing about the process."""
+    if not _HAS_PROC:
+        return macos_proc.stat(pid)
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             text = handle.read().decode("ascii", "replace")
         # The command name in field 2 can hold spaces and parentheses, so split after the last ')'.
         fields = text[text.rindex(")") + 2 :].split()
         return fields[0], int(fields[19])  # fields 3 and 22 of proc(5)
+    except (FileNotFoundError, ProcessLookupError):  # no such process, or it ended during the read
+        return _GONE
     except (OSError, ValueError, IndexError):
         return None
 
 
 def process_start(pid: int) -> int | None:
+    """The start time of ``pid`` (see _proc_stat), or None when it cannot be read."""
     stat = _proc_stat(pid)
-    return None if stat is None else stat[1]
+    return stat[1] if isinstance(stat, tuple) else None
 
 
 def pid_alive(pid: int, start: int | None) -> bool:
-    """True if ``pid`` is a live process that started at ``start`` (when that can be checked)."""
+    """True if ``pid`` is a live process that started at ``start`` (when that can be checked).
+
+    Only a confirmed exit, a zombie or another start time makes it false. When the process
+    cannot be looked at (_proc_stat answers None), it is taken as alive and unverified."""
     with _CHILDREN_LOCK:
         child = _CHILDREN.get(pid)
         if child is not None and child.poll() is not None:
@@ -248,7 +267,9 @@ def pid_alive(pid: int, start: int | None) -> bool:
         return False
     stat = _proc_stat(pid)
     if stat is None:
-        return True  # nothing more can be told without /proc
+        return True  # it cannot be looked at, which never means it is gone
+    if stat == _GONE:
+        return False
     state, started = stat
     if state == "Z":
         return False
@@ -364,8 +385,10 @@ def _overdue(folder: Path, status: dict, pid: int, start: int | None, since_mono
     server kills it and records timed_out, the view of the job's state after that.
 
     The kill and the record each happen under the jobs lock, and only if the status still names
-    the same worker, so a job that another server has just restarted is left alone. Waiting for
-    the process to die happens outside the lock, so a stuck worker does not hold up others."""
+    the same worker, so a job that another server has just restarted is left alone. Right before
+    the kill the process is looked at once more: it must still be that worker and not a zombie,
+    and one that cannot be looked at is not killed. Waiting for the process to die happens
+    outside the lock, so a stuck worker does not hold up others."""
     over = time.monotonic() - since_mono - status["time_limit_s"]
     if over <= KILL_AFTER_S or start is None:
         return None
@@ -373,6 +396,13 @@ def _overdue(folder: Path, status: dict, pid: int, start: int | None, since_mono
     with file_lock(lock):
         if _same_worker(folder, pid, start) is None:
             return job_view(folder, may_kill=False)
+        # Looked at once more: while this call waited for the lock the worker may have died, and
+        # its pid may even belong to another process by now.
+        now = _proc_stat(pid)
+        if now is None:
+            return None  # it cannot be looked at: left alone, never killed blind
+        if now == _GONE or now[0] == "Z" or now[1] != start:
+            return job_view(folder, may_kill=False)  # the worker is gone: no time limit to record
         _signal_kill(pid)
     if not _gone(pid, start):
         return None
