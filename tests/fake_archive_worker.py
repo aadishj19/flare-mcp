@@ -80,10 +80,10 @@ def download(rows, folder):
     return synthetic.write_spoc_file(folder / name, tic=tic, sector=sector, cadence=cadence, **spec)
 
 
-def counted_detect(path, parameters, real=altaipony.detect):
+def counted_detect(path, parameters, expect=None, real=altaipony.detect):
     with open(Path(os.environ["FLARE_MCP_HOME"]) / "detections.txt", "a") as handle:
         handle.write("1\n")
-    return real(path, parameters)
+    return real(path, parameters, expect=expect)
 
 
 # With FIT_STARTED set to a folder, every AFINO fit first writes a file named after its process id

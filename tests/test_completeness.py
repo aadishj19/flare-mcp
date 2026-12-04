@@ -816,7 +816,7 @@ def test_a_data_file_replaced_before_the_snapshot_never_reaches_a_library(templa
         return mine
 
     monkeypatch.setattr(store, "snapshot_existing", replaced)
-    monkeypatch.setattr(altaipony, "prepare", lambda *a: pytest.fail("the changed file must not be read"))
+    monkeypatch.setattr(altaipony, "prepare", lambda *a, expect=None: pytest.fail("the changed file must not be read"))
     with pytest.raises(TaskError) as caught:
         _estimate(templates["run_id"], tmp_path, rounds=1)
     assert (caught.value.code, caught.value.stage) == ("data_changed", "read run")
@@ -846,7 +846,7 @@ def test_requests_are_checked_and_a_lower_maximum_keeps_stored_jobs_readable(tem
 def test_params_other_than_prepare_builds_never_reach_a_library(templates, isolated_home, tmp_path, monkeypatch):
     copy_of(templates, isolated_home)
     params = templates["prepared"]["params"]
-    monkeypatch.setattr(altaipony, "prepare", lambda *a: pytest.fail("no library call"))
+    monkeypatch.setattr(altaipony, "prepare", lambda *a, expect=None: pytest.fail("no library call"))
     other = copy.deepcopy(params)
     other["parameters"]["find_flares"]["N1"] = 4
     for change in ({"rounds": 2.0}, {"rounds": True}, {"rounds": 0}, {"cadence": 20},

@@ -2,17 +2,21 @@
 lightkurve's reader and quality mask, AltaiPony's detrending and detection, the plots and the
 run folder are all real."""
 
+import builtins
 import contextlib
 import copy
 import csv
+import errno
 import functools
 import getpass
 import json
+import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,7 +24,7 @@ from astropy.table import Table
 
 import plot_faults
 import synthetic
-from flare_mcp import derived, store
+from flare_mcp import derived, failures, store
 from flare_mcp.detectors import altaipony
 from flare_mcp.executor import TaskError
 from flare_mcp.tasks import flares, observations
@@ -98,8 +102,8 @@ def captured(monkeypatch):
     seen = []
     real = altaipony.detect
 
-    def spy(path, parameters):
-        flc, steps = real(path, parameters)
+    def spy(path, parameters, expect=None):
+        flc, steps = real(path, parameters, expect=expect)
         seen.append(flc)
         return flc, steps
 
@@ -465,12 +469,12 @@ def test_two_jobs_repairing_one_broken_file_download_it_once(archive, isolated_h
     real = altaipony.detect
     b_failed, first_try = threading.Event(), {"A": True, "B": True}
 
-    def staged(path, parameters):
+    def staged(path, parameters, expect=None):
         who = threading.current_thread().name
         if who == "A" and first_try["A"]:
             b_failed.wait(10)
         try:
-            return real(path, parameters)
+            return real(path, parameters, expect=expect)
         except altaipony.Unreadable:
             if who == "B" and first_try["B"]:
                 b_failed.set()
@@ -528,16 +532,16 @@ def test_a_repair_between_making_sure_of_the_file_and_snapshotting_it_cannot_fai
     def is_download_lock(path):
         return path.parent.name == ".locks" and path.name == f"{name}.lock"
 
-    def staged(path, parameters):
+    def staged(path, parameters, expect=None):
         if threading.current_thread().name == "B" and b_first[0]:
             b_first[0] = False
             b_reading.set()
             try:
-                return real_detect(path, parameters)
+                return real_detect(path, parameters, expect=expect)
             except altaipony.Unreadable:
                 wait_for(a_let_go, "A to let go of the lock")  # only then does B remove the file
                 raise
-        return real_detect(path, parameters)
+        return real_detect(path, parameters, expect=expect)
 
     @contextlib.contextmanager
     def watched_lock(path, shared=False):
@@ -642,11 +646,11 @@ def test_a_failed_detection_leaves_no_copy_of_the_data_file_in_the_job_folder(
     name = archive["add"](120)
     real, seen = altaipony.detect, []
 
-    def staged(path, parameters):
+    def staged(path, parameters, expect=None):
         seen.append(path.is_file())
         if failure == "other":
             raise RuntimeError("an error that is not a TaskError")
-        return real(path, parameters)
+        return real(path, parameters, expect=expect)
 
     def broken_detrend(self, *args, **kwargs):
         raise ValueError("detrending failed")
@@ -667,9 +671,9 @@ def test_a_successful_run_leaves_no_copy_of_the_data_file_in_the_job_folder(arch
     name = archive["add"](120)
     real, seen = altaipony.detect, []
 
-    def spy(path, parameters):
+    def spy(path, parameters, expect=None):
         seen.append(path)
-        return real(path, parameters)
+        return real(path, parameters, expect=expect)
 
     monkeypatch.setattr(altaipony, "detect", spy)
     prepared, result = detect(tmp_path, 120)
@@ -707,6 +711,166 @@ def test_clear_failures(archive, isolated_home, tmp_path, setup, code):
     assert caught.value.code == code
     runs = isolated_home / "runs"
     assert not runs.exists() or [p.name for p in runs.iterdir() if p.name != ".locks"] == []
+
+
+def _place(home, tic=TIC):
+    """A complete light curve of TIC ``tic`` in the shared download folder, under the name of the
+    product of TIC TIC, as an earlier download left it. Returns the file."""
+    path = home / "mast" / "tess" / synthetic.product_name(TIC, SECTOR, 120)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return synthetic.write_spoc_file(path, tic=tic, sector=SECTOR, cadence=120, days=DAYS[120], flares=PEAKS[120])
+
+
+def _disk_error_on(monkeypatch, shared):
+    """Make every plain open of the shared download ``shared`` fail as a failing disk does. The
+    private copy in the job folder has the same name, so the folder is compared too."""
+    real = builtins.open
+
+    def failing(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and (Path(file).parent.name, Path(file).name) == ("tess", shared.name):
+            raise OSError(errno.EIO, "Input/output error")
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", failing)
+
+
+def test_a_wrong_star_download_is_removed_and_the_corrected_entry_is_fetched_on_the_next_call(
+    archive, isolated_home, tmp_path
+):
+    name = archive["add"](120, file_tic=TIC + 1)
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.code == "wrong_star"
+    assert not (isolated_home / "mast" / "tess" / name).exists()
+    assert list((tmp_path / "job").iterdir()) == []  # no private copy either
+    assert archive["downloads"] == 1  # not fetched again in the same job: the archive would send the same file
+    archive["add"](120)  # the archive corrects its entry, under the same product name
+    _, result = detect(tmp_path, 120)
+    assert archive["downloads"] == 2
+    assert len(result["top_flares"]) == 3
+
+
+def test_a_wrong_star_is_found_before_the_light_curve_is_detrended(archive, isolated_home, tmp_path, monkeypatch):
+    from altaipony.flarelc import FlareLightCurve
+
+    real, detrended = FlareLightCurve.detrend, []
+
+    def spy(self, *args, **kwargs):
+        detrended.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FlareLightCurve, "detrend", spy)
+    archive["add"](120, file_tic=TIC + 1)
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.record() == {"code": "wrong_star", "stage": "lightkurve.read", "class": None}
+    assert detrended == []
+
+
+def test_a_file_whose_header_names_no_star_is_a_wrong_star(archive, isolated_home, tmp_path):
+    from astropy.io import fits
+
+    archive["add"](120)
+    cached = _place(isolated_home)
+    fits.delval(cached, "TICID", ext=0)
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.code == "wrong_star"  # not a KeyError
+    assert archive["downloads"] == 0
+    assert not cached.exists()
+
+
+def test_a_wrong_star_file_another_job_has_already_replaced_is_read_again_and_kept(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    name = archive["add"](120, file_tic=TIC + 1)
+    shared = isolated_home / "mast" / "tess" / name
+    real, seen = altaipony.detect, []
+
+    def replaced_meanwhile(path, parameters, expect=None):
+        seen.append(path)
+        if len(seen) == 1:
+            # Another job puts the right file in place while this one reads its private link to the
+            # wrong one. The private file is a hard link and write_spoc_file does not overwrite, so the
+            # new file is written beside the shared one and renamed over it.
+            fresh = synthetic.write_spoc_file(shared.with_name("fresh.fits"), tic=TIC, sector=SECTOR, cadence=120,
+                                              days=DAYS[120], flares=PEAKS[120])
+            os.replace(fresh, shared)
+        return real(path, parameters, expect=expect)
+
+    monkeypatch.setattr(altaipony, "detect", replaced_meanwhile)
+    _, result = detect(tmp_path, 120)
+    assert seen == [tmp_path / "job" / name] * 2  # the second time on a snapshot of the good file
+    assert len(result["top_flares"]) == 3
+    assert result["provenance"]["data_checksum"] == "sha256:" + store.sha256_file(shared)
+    assert archive["downloads"] == 1  # the good file was kept, not downloaded again
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+def test_a_disk_error_at_the_wrong_star_check_keeps_the_file_and_fails_the_job(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    archive["add"](120)
+    shared = _place(isolated_home, tic=TIC + 1)
+    inode = shared.stat().st_ino
+    _disk_error_on(monkeypatch, shared)
+    with pytest.raises(OSError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.errno == errno.EIO
+    assert shared.stat().st_ino == inode  # the file is kept: the disk failed, not the file
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+def test_a_disk_error_when_an_unreadable_file_is_checked_again_keeps_the_file_and_fails_the_job(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    archive["add"](120)
+    shared = _place(isolated_home)
+    inode = shared.stat().st_ino
+
+    def unreadable(path, arguments):
+        raise altaipony.Unreadable("LightkurveError")  # as lightkurve reports a disk error: with no cause
+
+    monkeypatch.setattr(altaipony, "_read", unreadable)
+    _disk_error_on(monkeypatch, shared)
+    with pytest.raises(OSError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value.errno == errno.EIO
+    assert shared.stat().st_ino == inode
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+@pytest.mark.parametrize("cause", [MemoryError, lambda: OSError(errno.ENOMEM, "Cannot allocate memory")],
+                         ids=["MemoryError", "ENOMEM"])
+@pytest.mark.parametrize("where", ["first read", "check under the lock"])
+def test_a_read_that_runs_out_of_memory_keeps_the_file_and_fails_the_job(
+    archive, isolated_home, tmp_path, monkeypatch, cause, where
+):
+    # ENOMEM with the bytes readable is astropy's memory mapping failing on a good file.
+    archive["add"](120)
+    shared = _place(isolated_home)
+    inode = shared.stat().st_ino
+    reads = []
+
+    def read(path, arguments):
+        reads.append(path.parent.name)
+        if where == "check under the lock" and len(reads) == 1:
+            raise altaipony.Unreadable("LightkurveError")  # an ordinary unreadable file, as far as this read goes
+        try:
+            raise cause()
+        except Exception as exc:  # noqa: BLE001
+            raise altaipony.Unreadable(type(exc).__name__) from exc
+
+    monkeypatch.setattr(altaipony, "_read", read)
+    with pytest.raises(altaipony.Unreadable) as caught:
+        detect(tmp_path, 120)
+    assert failures.machine_stop(caught.value)  # the read that ran out of memory
+    assert reads == (["job"] if where == "first read" else ["job", "tess"])
+    assert shared.stat().st_ino == inode
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
 
 
 def test_archive_errors_are_told_apart_from_missing_data(archive, isolated_home, tmp_path):

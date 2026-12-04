@@ -624,26 +624,47 @@ def _count(n: int, noun: str) -> str:
 
 def _detect(home: Path, folder: Path, tic_id: int, sector: int, cadence: int, parameters: dict):
     """Find, download and run the detection on a private link to the downloaded file, taken in
-    the same hold of the download lock as the download (store.snapshot_download). A file
-    lightkurve cannot read is removed under its download lock, if it is still unreadable there,
-    and fetched once more. Returns the product name, the private file and AltaiPony's output.
-    The private file is removed on every exception; on success
-    run() removes it after the build. A worker killed outright (its time limit, or a kill from
-    outside) leaves it in the job folder until that job is started again. It is normally a hard
-    link, which store.disk_use_bytes counts once together with the download; it takes its full
-    size when the download has since been removed or replaced, or where hard links are
-    impossible and it is a copy."""
+    the same hold of the download lock as the download (store.snapshot_download). Returns the
+    product name, the private file and AltaiPony's output.
+
+    A shared download is removed only under its download lock, and only if it is still bad there
+    (store.discard_download): another job may have just replaced it with a good copy. A file
+    lightkurve cannot read is removed and fetched once more. A file whose header names another
+    star or sector (WrongStar) is removed and the job fails: the archive would send the same file
+    again at once, and the next call downloads afresh. If another job has already put a good file
+    in its place, the detection runs once more on that file, which is never downloaded here. A
+    read that failed because the machine did (a full disk, no memory left) fails the job and keeps
+    the file, and so does a disk error while the file is checked under the lock.
+
+    The private file is removed on every exception; on success run() removes it after the build.
+    A worker killed outright (its time limit, or a kill from outside) leaves it in the job folder
+    until that job is started again. It is normally a hard link, which store.disk_use_bytes counts
+    once together with the download; it takes its full size when the download has since been
+    removed or replaced, or where hard links are impossible and it is a copy."""
     product, rows = _find_product(tic_id, sector, cadence)
     path = store.data_file(home, product)
+    wrong = None  # the first pass's WrongStar, when another job had already replaced the file
     for attempt in range(2):
         set_stage("download")
-        mine = store.snapshot_download(path, lambda partial: _fetch(rows, product, partial), folder)
+        if wrong is None:
+            mine = store.snapshot_download(path, lambda partial: _fetch(rows, product, partial), folder)
+        else:
+            try:
+                mine = store.snapshot_existing(path, folder)
+            except store.DownloadMissing:
+                raise wrong from None  # removed again in between: the first answer stands
         try:
-            flc, steps = altaipony.detect(mine, parameters)
+            flc, steps = altaipony.detect(mine, parameters, expect=(tic_id, sector))
             return product, mine, flc, steps
-        except altaipony.Unreadable:
+        except altaipony.WrongStar as exc:
             mine.unlink(missing_ok=True)
-            if attempt:
+            removed = store.discard_download(path, lambda p: altaipony.holds_other_star(p, tic_id, sector))
+            if removed or attempt:
+                raise
+            wrong = exc
+        except altaipony.Unreadable as exc:
+            mine.unlink(missing_ok=True)
+            if attempt or altaipony.machine_stopped(exc):
                 raise
             store.discard_download(path, altaipony.unreadable)
         except BaseException:
@@ -684,9 +705,6 @@ def _build(home: Path, build: Path, params: dict, product: str, path: Path, flc:
     """Write the run into ``build`` from AltaiPony's output and the private data file ``path``."""
     tic_id, sector, cadence, rid = params["tic_id"], params["sector"], params["cadence"], params["run_id"]
     parameters = params["parameters"]
-    meta = {key.lower(): value for key, value in flc.meta.items()}
-    if meta.get("ticid") != tic_id or meta.get("sector") != sector:
-        raise TaskError("wrong_star", "lightkurve.read")
     checksum = store.sha256_file(path)
     set_stage("flare table")
     columns, table = altaipony.flare_table(flc)
