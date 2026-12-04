@@ -197,7 +197,7 @@ def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
     except Exception as exc:
         for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
             path.unlink(missing_ok=True)
-        if failures.machine_stop(exc) or _pillow_out_of_memory(exc):
+        if failures.machine_stop(exc, also=_pillow_out_of_memory):
             raise
         failed.append(what)
         return []
@@ -214,23 +214,16 @@ _PILLOW_OUT_OF_MEMORY = frozenset(
 
 
 def _pillow_out_of_memory(exc: BaseException) -> bool:
-    """True if ``exc``, or an exception reached from it along its causes, is the error Pillow
-    raises when its encoder runs out of memory: an OSError with no errno and exactly that text.
-    At most failures.CHAIN_MAX exceptions are looked at, each once."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen and len(seen) < failures.CHAIN_MAX:
-        seen.add(id(current))
-        if (
-            type(current) is OSError
-            and current.errno is None
-            and len(current.args) == 1
-            and isinstance(current.args[0], str)
-            and current.args[0] in _PILLOW_OUT_OF_MEMORY
-        ):
-            return True
-        current = current.__cause__
-    return False
+    """True if ``exc`` itself is the error Pillow raises when its encoder runs out of memory: an
+    OSError with no errno and exactly that text. Its causes and the members of a group are
+    reached by failures.machine_stop, which calls this on each exception it looks at."""
+    return (
+        type(exc) is OSError
+        and exc.errno is None
+        and len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0] in _PILLOW_OUT_OF_MEMORY
+    )
 
 
 # At most this many stars that were not ranked are named under the ranking plot; the rest are counted.

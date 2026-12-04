@@ -474,6 +474,23 @@ def test_a_png_encoder_out_of_memory_is_raised_again_like_any_failure_of_the_mac
         assert failed == [] and not (tmp_path / "fig.png").exists()
 
 
+def test_a_png_encoder_out_of_memory_inside_an_exception_group_is_raised_again(tmp_path):
+    from flare_mcp import plots
+
+    caused = plot_faults._linked(RuntimeError("savefig"), "__cause__", _pillow_error(-9))
+    for raised in (ExceptionGroup("draw", [ValueError("other"), _pillow_error(-9)]),
+                   ExceptionGroup("draw", [ExceptionGroup("inner", [caused])])):
+        failed = []
+
+        def draw():
+            raise raised
+
+        with pytest.raises(ExceptionGroup) as caught:
+            plots.attempt(failed, "the overview", tmp_path / "fig", draw)
+        assert caught.value is raised
+        assert failed == []
+
+
 @pytest.mark.parametrize(
     "make",
     [lambda: _pillow_error(-2), lambda: OSError("out of memory"), lambda: OSError("/home/someone/fig.png"),

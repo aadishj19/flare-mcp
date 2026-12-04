@@ -90,3 +90,48 @@ def test_past_twenty_exceptions_the_answer_is_no():
     assert failures.CHAIN_MAX == 20
     assert failures.machine_stop(within)
     assert failures.machine_stop(beyond) is False
+
+
+def test_with_contexts_a_raise_from_chain_is_still_looked_at_to_its_twentieth_exception():
+    # ``raise ... from`` inside ``except`` makes the cause also the context, so each one is
+    # reached twice; that must not shorten the chain.
+    within = _chain(*(RuntimeError(str(k)) for k in range(19)), MemoryError())
+    _chain(*_links(within), link="__context__")
+    assert failures.machine_stop(within, context=True)
+
+
+def _links(exc):
+    """``exc`` and the exceptions after it along the causes."""
+    found = []
+    while exc is not None:
+        found.append(exc)
+        exc = exc.__cause__
+    return found
+
+
+@pytest.mark.parametrize("context", [False, True])
+def test_a_group_that_holds_one_error_many_times_is_given_up_after_a_bounded_amount_of_work(context):
+    read = []  # each member the walk takes out of the group
+
+    class CountingGroup(ExceptionGroup):
+        @property
+        def exceptions(self):
+            for member in super().exceptions:
+                read.append(member)
+                yield member
+
+    error = ValueError("the same one")
+    group = CountingGroup("many", [error] * 100_000)
+    assert failures.machine_stop(group, context=context) is False
+    assert 0 < len(read) <= failures.TAKE_MAX
+
+
+def test_an_error_that_also_says_is_a_machine_stop_along_causes_and_in_groups():
+    def also(exc):
+        return isinstance(exc, KeyError)
+
+    assert failures.machine_stop(KeyError("x")) is False
+    assert failures.machine_stop(KeyError("x"), also=also)
+    assert failures.machine_stop(_chain(RuntimeError("outer"), KeyError("x")), also=also)
+    assert failures.machine_stop(ExceptionGroup("job", [ValueError("a"), KeyError("x")]), also=also)
+    assert failures.machine_stop(ValueError("a"), also=also) is False
