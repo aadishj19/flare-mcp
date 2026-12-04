@@ -807,6 +807,69 @@ def test_a_wrong_star_file_another_job_has_already_replaced_is_read_again_and_ke
     assert list((tmp_path / "job").iterdir()) == []
 
 
+def test_a_replaced_wrong_star_file_that_is_gone_again_fails_with_the_first_wrong_star(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    name = archive["add"](120, file_tic=TIC + 1)
+    shared = isolated_home / "mast" / "tess" / name
+    real_detect, real_snapshot, raised = altaipony.detect, store.snapshot_existing, []
+
+    def replaced_meanwhile(path, parameters, expect=None):
+        # As in the test above: another job puts the right file in place during the first read.
+        fresh = synthetic.write_spoc_file(shared.with_name("fresh.fits"), tic=TIC, sector=SECTOR, cadence=120,
+                                          days=DAYS[120], flares=PEAKS[120])
+        os.replace(fresh, shared)
+        try:
+            return real_detect(path, parameters, expect=expect)
+        except altaipony.WrongStar as exc:
+            raised.append(exc)
+            raise
+
+    def removed_again(final, folder):
+        final.unlink()  # yet another job removes it before this one takes its snapshot
+        return real_snapshot(final, folder)
+
+    monkeypatch.setattr(altaipony, "detect", replaced_meanwhile)
+    monkeypatch.setattr(store, "snapshot_existing", removed_again)
+    with pytest.raises(TaskError) as caught:
+        detect(tmp_path, 120)
+    assert len(raised) == 1 and caught.value is raised[0]  # the first pass's wrong_star, not DownloadMissing
+    assert caught.value.code == "wrong_star"
+    assert archive["downloads"] == 1  # the second pass never downloads
+    assert not shared.exists()
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+@pytest.mark.parametrize("cause", [MemoryError, lambda: OSError(errno.ENOMEM, "Cannot allocate memory")],
+                         ids=["MemoryError", "ENOMEM"])
+def test_a_wrong_star_check_that_runs_out_of_memory_keeps_the_file_and_fails_the_job(
+    archive, isolated_home, tmp_path, monkeypatch, cause
+):
+    archive["add"](120)
+    shared = _place(isolated_home, tic=TIC + 1)
+    inode = shared.stat().st_ino
+    real, reads, raised = altaipony._read, [], []
+
+    def read(path, arguments):
+        reads.append(path.parent.name)
+        if len(reads) == 1:
+            return real(path, arguments)  # the first read finds the other star
+        try:
+            raise cause()
+        except Exception as exc:  # noqa: BLE001
+            raised.append(altaipony.Unreadable(type(exc).__name__))
+            raise raised[-1] from exc
+
+    monkeypatch.setattr(altaipony, "_read", read)
+    with pytest.raises(altaipony.Unreadable) as caught:
+        detect(tmp_path, 120)
+    assert caught.value is raised[0]  # the check's own error, not wrong_star
+    assert reads == ["job", "tess"]  # the private link, then the shared file under the lock
+    assert shared.stat().st_ino == inode  # kept: the machine failed, not the file
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
+
+
 def test_a_disk_error_at_the_wrong_star_check_keeps_the_file_and_fails_the_job(
     archive, isolated_home, tmp_path, monkeypatch
 ):
