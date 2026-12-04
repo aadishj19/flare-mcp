@@ -386,12 +386,13 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
     # The worker count and time limit the job was started with, which another server may have set
     # differently.
     workers, limit = executor.launch_workers(home, job_id), _launch_time_limit(home, job_id)
-    run_time, check = _run_time(task, params, workers, limit)
     # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
     progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False, view.started_mono)
-    if task == survey.TASK and view.state != "starting":
-        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono, elapsed) or (
-            run_time, check)
+    if task == survey.TASK:
+        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono, elapsed,
+                                            view.state != "starting")
+    else:
+        run_time, check = _run_time(task, params, workers, limit)
     summary = (
         f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
         f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
@@ -1582,19 +1583,44 @@ def _duration(seconds: float) -> str:
     return f"{hours:.1f} hours" if hours < 10 else f"{round(hours)} hours"
 
 
-def _survey_run_time(params: dict | None, workers: int | None, time_limit: float | None = None) -> tuple[str, str]:
+# What writing a survey's tables is taken to take, for when to check a job at its tables.
+_SURVEY_TABLE_S = 10
+
+
+def _survey_wait(estimate: float | None, limit: float, elapsed: float | None) -> tuple[str, str | None]:
+    """The one place that says when to check a survey job, in every phase: after ``estimate`` (the
+    time of what is left) or the time left before the job's ``limit`` (``elapsed`` seconds of it
+    are gone), whichever is shorter, in seconds under a minute. With it, a sentence when the limit
+    comes first: that the job stops at it before that, or, with no time left, that it is at it.
+    ("", None) when the estimate is not known and there is time left."""
+    remaining = max(0.0, limit - (elapsed or 0.0))
+    again = f"calling {survey.TASK} again with the same arguments continues with what is done"
+    if remaining < 1:
+        return f"The job is at its time limit of {limit:g} s and stops, and then {again}", "after about 1 s"
+    if estimate is None:
+        return "", None
+    wait = min(estimate, remaining)
+    first = estimate > remaining  # the limit comes before the end of what is left
+    sentence = f"The job stops at its time limit of {limit:g} s before that, and {again}" if first else ""
+    return sentence,f"after about {_duration(wait) if wait >= 60 else f'{max(1, int(wait))} s'}"
+
+
+def _survey_run_time(params: dict | None, workers: int | None, time_limit: float | None = None,
+                     elapsed: float | None = None) -> tuple[str, str]:
     """The times of a survey by part (survey.expected_run_time_s): its archive searches, a detection
     not stored yet and a QPP test; the total when the sectors were named, and the searches alone
     when not (the star-sectors are known only after them), with the detections said to come on top
-    and that a job stopped at its time limit goes on when called again. Compared with the job's
-    time limit."""
+    and that a job stopped at its time limit goes on when called again. When to check, and whether
+    the job stops at its time limit first, from _survey_wait (``elapsed`` seconds of the job gone)."""
     config = load_config()
     workers = workers or config.worker_processes
     limit = time_limit or config.job_time_limit_s
     if params is None:
         text = (f"about {survey.SEARCH_S} s for each star's archive search and about {rank.DETECTION_S} s for each "
                 "star-sector whose detection is not stored yet, a rough estimate, plus the QPP tests when asked for")
-        return text, f"after about {rank.DETECTION_S} s for each star-sector"
+        sentence, check = _survey_wait(None, limit, elapsed)
+        return (f"{text}. {sentence}" if sentence else text), check or (
+            f"after about {rank.DETECTION_S} s for each star-sector")
     targets, sectors, tests = params["targets"], params["sectors"], params["qpp_flares"]
     names = sum(1 for target in targets if isinstance(validate_target(target), str))
     one_sector = sectors is not None and len(sectors) == 1
@@ -1619,44 +1645,40 @@ def _survey_run_time(params: dict | None, workers: int | None, time_limit: float
         total = survey.expected_run_time_s(searches, 0)
         text += (f". The archive search{'' if searches == 1 else 'es'} take{'s' if searches == 1 else ''} about "
                  f"{_duration(total)}. How many star-sectors there are is not known before the searches, and their "
-                 f"detections, about {rank.DETECTION_S} s each, come on top. A job that reaches its time limit of "
-                 f"{limit:g} s stops, and calling {survey.TASK} again with the same arguments continues with what is "
-                 "done")
-    check = f"after about {_duration(min(total, limit))}"
+                 f"detections, about {rank.DETECTION_S} s each, come on top")
+    sentence, check = _survey_wait(total, limit, elapsed)
+    if sentence:
+        text += f". {sentence}"
+    elif sectors is None:
+        text += (f". A job that reaches its time limit of {limit:g} s stops, and calling {survey.TASK} again with the "
+                 "same arguments continues with what is done")
     if max(rank.DETECTION_S, test_s) > limit:
         text += (f". One detection or QPP test alone takes longer than this job's time limit of {limit:g} s, so the "
                  "limit (FLARE_MCP_JOB_TIME_LIMIT_S) is too short on this machine")
-    elif sectors is not None and total > limit:
-        text += (f". That is more than this job's time limit of {limit:g} s: the job may stop at the limit, and "
-                 f"calling {survey.TASK} again with the same arguments continues with what is done")
     return text, check
 
 
 def _survey_time_left(home, params: dict | None, workers: int | None, time_limit: float | None,
-                      started: float | None, elapsed: float | None = None) -> tuple[str, str] | None:
-    """For a survey job past its roster (position.json written by this job), in place of the time
-    estimated at the start: at its star-sectors (phase "pairs"), the time of those left, each as a
-    detection not stored yet with its QPP tests (survey.expected_run_time_s), and the check capped
-    by the time the job has left before its limit (``elapsed`` seconds of it are gone); at its
-    tables, that they are being written. None otherwise."""
-    position = survey.progress(home, params, started) if params else None
-    if position is None or position["phase"] == "roster":
-        return None
-    if position["phase"] == "table":
-        return "a few seconds left, for writing the tables", "after about 1 minute"
-    if position["total"] is None:
-        return None
+                      started: float | None, elapsed: float | None = None, running: bool = True) -> tuple[str, str]:
+    """For a live survey job, what is left in words and when to check (_survey_wait), ``elapsed``
+    seconds of the job gone. Past the roster of a ``running`` job (position.json written by this
+    job): at its star-sectors (phase "pairs"), the time of those left, each as a detection not
+    stored yet with its QPP tests (survey.expected_run_time_s); at its tables, a few seconds
+    (_SURVEY_TABLE_S). Otherwise the estimate made at the start (_survey_run_time)."""
     config = load_config()
     workers, limit = workers or config.worker_processes, time_limit or config.job_time_limit_s
-    remaining = max(0.0, limit - (elapsed or 0.0))
-    left = position["total"] - position["done"]
-    total = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
-    text = (f"at most about {_duration(total)} for the {_plural(left, 'star-sector')} left, a rough estimate; a "
-            "star-sector whose work is stored takes about a second")
-    if total > remaining:
-        text += (f". The job stops at its time limit of {limit:g} s before that, and calling {survey.TASK} again with "
-                 "the same arguments continues with what is done")
-    return text, f"after about {_duration(min(total, remaining))}"
+    position = survey.progress(home, params, started) if params and running else None
+    if position is None or position["phase"] == "roster" or position["total"] is None:
+        return _survey_run_time(params, workers, limit, elapsed)
+    if position["phase"] == "table":
+        text, estimate = "a few seconds left, for writing the tables", _SURVEY_TABLE_S
+    else:
+        left = position["total"] - position["done"]
+        estimate = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
+        text = (f"at most about {_duration(estimate)} for the {_plural(left, 'star-sector')} left, a rough estimate; "
+                "a star-sector whose work is stored takes about a second")
+    sentence, check = _survey_wait(estimate, limit, elapsed)
+    return (f"{text}. {sentence}" if sentence else text), check
 
 
 def _survey_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:

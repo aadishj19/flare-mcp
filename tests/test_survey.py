@@ -892,13 +892,84 @@ def test_a_star_whose_sectors_all_fail_counts_once_and_the_stars_after_it_are_do
     with pytest.raises(TaskError) as caught:
         survey.run(params, isolated_home.parent / "job")
     assert caught.value.record() == {"code": "survey_archive", "stage": "download", "class": "ConnectionError"}
-    # TIC 101 fails at its first sector and its other two are skipped; both later stars are done.
-    assert ran == [(101, 1), (105, 1), (105, 2), (105, 3), (106, 1), (106, 2), (106, 3)]
+    # TIC 101 fails at each of its sectors, which counts once; both later stars are done.
+    assert ran == [(tic, s) for tic in (101, 105, 106) for s in (1, 2, 3)]
     assert list(survey.read_record(isolated_home, params)[0]) == [(tic, s) for tic in (105, 106) for s in (1, 2, 3)]
     assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 6, "total": 9, "tic_id": 101,
                                                       "sector": 1}
     # Each star-sector after the failed one starts at the survey's own stage, not the download's.
     assert set(stages) == {"survey pairs"}
+
+
+def archive_failing(monkeypatch, sectors, fails):
+    """The archive lists each star ``tic`` in the sectors ``sectors[tic]`` at 120 s; flares.run fails
+    with a download error at the star-sectors ``fails`` and finds no product (a row) at the others.
+    Returns the list of the star-sectors it was called for."""
+    monkeypatch.setattr(observations, "search_mast", lambda tic: [rf._row(tic, s, rf.CADENCE) for s in sectors[tic]])
+    ran = []
+
+    def run(params, folder):
+        pair = (params["tic_id"], params["sector"])
+        ran.append(pair)
+        if pair in fails:
+            raise TaskError("download_failed", "download", "ConnectionError")
+        raise TaskError("no_product", "search")
+
+    monkeypatch.setattr(flares, "run", run)
+    return ran
+
+
+def test_a_star_sector_that_always_fails_does_not_keep_the_stars_other_sectors_from_being_done(
+        isolated_home, monkeypatch):
+    ran = archive_failing(monkeypatch, {101: (11, 12), 105: (11,)}, {(101, 11)})
+    params = params_of(["TIC 101", "TIC 105"])
+    with pytest.raises(TaskError) as caught:
+        survey.run(params, isolated_home.parent / "job")
+    assert caught.value.record() == {"code": "survey_archive", "stage": "download", "class": "ConnectionError"}
+    # One job is enough for sector 12 of TIC 101 and for TIC 105.
+    assert ran == [(101, 11), (101, 12), (105, 11)]
+    assert list(survey.read_record(isolated_home, params)[0]) == [(101, 12), (105, 11)]
+    assert survey.progress(isolated_home, params) == {"phase": "pairs", "done": 2, "total": 3, "tic_id": 101,
+                                                      "sector": 11}
+
+
+@pytest.mark.parametrize("failing", [1, 2])
+def test_three_stars_in_a_row_that_each_fail_a_star_sector_stop_the_job_whatever_else_they_finish(
+        isolated_home, monkeypatch, failing):
+    tics = (101, 102, 103, 105)
+    ran = archive_failing(monkeypatch, {tic: (1, 2) for tic in tics}, {(tic, failing) for tic in tics[:3]})
+    params = params_of([f"TIC {tic}" for tic in tics])
+    with pytest.raises(TaskError) as caught:
+        survey.run(params, isolated_home.parent / "job")
+    assert caught.value.record()["code"] == "survey_archive"
+    # A sector finished before or after the failed one does not clear the count, and the third star's
+    # first failed sector stops the job at once: TIC 105 is not tried.
+    expected = [(tic, s) for tic in tics[:3] for s in (1, 2)]
+    assert ran == (expected if failing == 2 else expected[:-1])
+    assert survey.progress(isolated_home, params)["tic_id"] == 101
+    assert survey.progress(isolated_home, params)["sector"] == failing
+
+
+def test_a_star_measured_in_full_clears_the_count_and_a_star_with_nothing_to_try_does_not(
+        isolated_home, monkeypatch):
+    tics = (101, 102, 103, 105, 106)
+    # TIC 101 fails, 102 is done in full, 103 and 105 fail: two in a row, so TIC 106 is done too.
+    fails = {(101, 1), (103, 1), (105, 1)}
+    ran = archive_failing(monkeypatch, {tic: (1, 2) for tic in tics}, fails)
+    params = params_of([f"TIC {tic}" for tic in tics])
+    with pytest.raises(TaskError):
+        survey.run(params, isolated_home.parent / "job")
+    assert ran == [(tic, s) for tic in tics for s in (1, 2)]
+    assert sorted(survey.read_record(isolated_home, params)[0]) == sorted(
+        (tic, s) for tic in tics for s in (1, 2) if (tic, s) not in fails)
+    # The next job, with the rows of TIC 106 gone: TIC 102 has all its rows, so nothing is tried there
+    # and the count goes on over 101, 103 and 105. The job stops before TIC 106.
+    ran.clear()
+    rows_path = path_of(isolated_home, params, "rows")
+    store.replace_lines(rows_path, [line for line in store.read_lines(rows_path) if json.loads(line)["tic_id"] != 106])
+    with pytest.raises(TaskError):
+        survey.run(params, isolated_home.parent / "job")
+    assert ran == [(101, 1), (103, 1), (105, 1)]
 
 
 def _caused_by(exc, cause):
@@ -1072,21 +1143,23 @@ def test_a_finished_survey_whose_result_was_removed_is_built_again_while_young_a
     assert survey.read_built(isolated_home, params) == {"made_at": later["made_at"], "archive_dependent": True}
 
 
-def test_a_reset_that_fails_at_its_first_step_is_done_again_by_the_next_job(template, isolated_home, monkeypatch):
+@pytest.mark.parametrize("step", ["reset_roster", "reset_rows"])
+def test_a_reset_that_fails_at_one_of_its_first_steps_is_done_again_by_the_next_job(
+        template, isolated_home, monkeypatch, step):
     monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
     stored(template, isolated_home, (101,))
     params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
     asked = rf.calls(isolated_home)
-    real, failed = survey.reset_roster, []
+    real, failed = getattr(survey, step), []
 
-    def reset_roster(home, params_):
+    def failing(home, params_):  # with reset_rows, after the roster was reset
         if not failed:
             failed.append(True)
             raise OSError(errno.ENOSPC, "No space left on device")
         real(home, params_)
 
-    monkeypatch.setattr(survey, "reset_roster", reset_roster)
+    monkeypatch.setattr(survey, step, failing)
     later = T0 + timedelta(days=14)  # the tables built from the record are too old by now
     with pytest.raises(OSError):
         survey.run(params, isolated_home.parent / "job", later)
@@ -1127,6 +1200,74 @@ def test_tables_built_again_keep_their_made_at_only_when_nothing_was_added_to_th
     # Built again with nothing added to the record: the made_at of the tables built before.
     (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
     assert survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=2)) == again
+
+
+def fail_once(monkeypatch, owner, name):
+    """``owner.name`` that raises OSError on its first call, after the real call."""
+    real, failed = getattr(owner, name), []
+
+    def once(*args):
+        out = real(*args)
+        if not failed:
+            failed.append(True)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return out
+
+    monkeypatch.setattr(owner, name, once)
+
+
+@pytest.mark.parametrize("changed", ["a row", "the roster"])
+def test_tables_are_of_now_when_an_earlier_job_changed_the_record_and_stopped_before_its_tables(
+        template, isolated_home, monkeypatch, changed):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101,))
+    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
+    if changed == "a row":
+        # The first job makes the row again and stops while it writes the tables.
+        rows_path = path_of(isolated_home, params, "rows")
+        store.replace_lines(rows_path, [line for line in store.read_lines(rows_path)
+                                        if json.loads(line)["tic_id"] != 110])
+        fail_once(monkeypatch, survey, "build_tables")
+    else:
+        # The first job searches both stars again and stops right after its last answer was written.
+        survey.reset_roster(isolated_home, params)
+        fail_once(monkeypatch, survey, "roster")
+    (store.run_dir(isolated_home, params["survey_run_id"]) / "result.json").unlink()
+    with pytest.raises(OSError):
+        survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
+    # The second adds nothing to the record, which changed since the tables of T0 were built.
+    again = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=2))
+    assert again["made_at"] == "2026-12-03T12:00:00+00:00"
+    assert survey.read_built(isolated_home, params) == {"made_at": again["made_at"], "archive_dependent": True}
+
+
+def test_a_reset_stopped_before_it_removed_built_json_is_not_done_again_after_a_job_went_on_from_it(
+        template, isolated_home, monkeypatch):
+    monkeypatch.setenv("FLARE_MCP_SEARCH_CACHE_DAYS", "7")
+    stored(template, isolated_home, (101,))
+    params, first = surveyed(isolated_home, ["Star A", "TIC 110"], now=T0)
+    rid = params["survey_run_id"]
+    path = store.run_dir(isolated_home, rid) / "survey.csv"
+    path.write_bytes(path.read_bytes() + b" ")  # a changed file: the next job resets the survey
+    # The reset stops right after result.json is discarded, so built.json of T0 stays.
+    fail_once(monkeypatch, store, "discard_run")
+    with pytest.raises(OSError):
+        survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
+    assert survey.read_built(isolated_home, params)["made_at"] == first["made_at"]
+    # The next job searches both stars again and asks again for the archive-only row, then stops
+    # while it writes the tables.
+    shutil.rmtree(isolated_home / "mast" / "searches")
+    asked = rf.calls(isolated_home)
+    fail_once(monkeypatch, survey, "build_tables")
+    with pytest.raises(OSError):
+        survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=1))
+    assert rf.calls(isolated_home)[len(asked):] == ["search_mast 101", "search_mast 110", "product 110 11"]
+    # Past the search cache counted from T0, but not from those searches: no second reset, nothing asked.
+    shutil.rmtree(isolated_home / "mast" / "searches")
+    asked = rf.calls(isolated_home)
+    later = survey.run(params, isolated_home.parent / "job", T0 + timedelta(days=7, hours=12))
+    assert rf.calls(isolated_home) == asked
+    assert later["made_at"] == "2026-12-09T00:00:00+00:00"
 
 
 def test_a_refreshed_roster_decides_over_an_old_measured_row(template, isolated_home, monkeypatch):
@@ -1177,11 +1318,12 @@ def test_a_damaged_flare_table_is_a_row_and_the_survey_finishes(template, isolat
 def test_a_second_worker_waits_for_the_surveys_lock(isolated_home, monkeypatch):
     params = params_of(["TIC 109"])
     lock, real_lock, reached, out = survey.lock_path(isolated_home, params), store.file_lock, threading.Event(), {}
-    contention = []
+    contention, modes = [], []
 
     @contextlib.contextmanager
     def watched(path, shared=False):
         if path == lock:
+            modes.append(shared)
             # First a try that does not wait, on a file of its own: is the survey's lock held?
             with open(path, "a") as probe:
                 try:
@@ -1207,6 +1349,7 @@ def test_a_second_worker_waits_for_the_surveys_lock(isolated_home, monkeypatch):
         worker.start()
         assert reached.wait(60)
         assert contention == [True]  # the worker asked for the lock this thread holds
+        assert modes == [False]  # and asked for it exclusively, not as a reader
         # It cannot go on while the lock is held: nothing asked of the archive, no position written.
         assert worker.is_alive() and archive_calls(isolated_home) == []
         assert not path_of(isolated_home, params, "position").exists()

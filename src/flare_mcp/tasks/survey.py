@@ -28,6 +28,7 @@ import math
 import re
 import threading
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 
 from flare_mcp import __version__, failures, qpp_procedure, rank_procedure, store
@@ -133,8 +134,12 @@ _CANNOT_CODES = {
     "no_product": procedure.NO_PRODUCT,
 }
 _ARCHIVE_CODES = ("search_failed", "download_failed", "download_incomplete")
-# A star-sector whose search or download fails is skipped, with the star's other sectors, and the job
-# goes on (run()); this many stars in a row stop it at once, so that an archive that is down costs a
+# A star-sector whose search or download fails gets no row and the job goes on with the next one
+# (run()). A star failed in a job when at least one of its star-sectors failed so. The count of stars
+# failed in a row goes up by one at a star's first failed star-sector (its later ones add nothing),
+# and is set back to zero only when every star-sector of a star that the job tried finished without
+# such a failure; a star with a row for each of its star-sectors, so nothing tried, neither adds nor
+# clears. When the count reaches this the job stops at once, so that an archive that is down costs a
 # few time-outs, not one per star-sector.
 ARCHIVE_FAILURES_IN_A_ROW = 3
 # The verdict of a QPP test: test_qpp's, or the reason the light curve could not be read for it.
@@ -547,6 +552,19 @@ def read_built(home: Path, params: dict) -> dict | None:
     return saved if _time(saved["made_at"]) is not None else None
 
 
+def _record_changes(home: Path, params: dict) -> None:
+    """Called before a job changes the record (the roster or rows.jsonl) outside a reset:
+    built.json removed, so that tables built before do not keep their made_at for a record that
+    changed since, also when this job stops before its own tables."""
+    _path(home, params, "built").unlink(missing_ok=True)
+
+
+def _pending(record: dict) -> bool:
+    """True if roster() would ask the archive about something in the roster ``record``."""
+    return (any(entry["status"] == PENDING for entry in record["targets"])
+            or any(star["status"] == PENDING for star in record["stars"].values()))
+
+
 # ---- rows.jsonl ----
 
 
@@ -693,16 +711,20 @@ def _line(value: dict) -> str:
 
 
 def append_row(home: Path, params: dict, row: dict) -> None:
-    """Add a finished star-sector to rows.jsonl. The row must have the shape valid_row() accepts."""
+    """Add a finished star-sector to rows.jsonl, after built.json is removed (_record_changes).
+    The row must have the shape valid_row() accepts."""
     if not valid_row(row, params):
         raise RuntimeError("the row does not have the shape valid_row expects")
+    _record_changes(home, params)
     store.append_line(_path(home, params, "rows"), _line(row))
 
 
 def append_qpp(home: Path, params: dict, line: dict) -> None:
-    """Add a finished QPP test to rows.jsonl. The line must have the shape valid_qpp_line() accepts."""
+    """Add a finished QPP test to rows.jsonl, after built.json is removed (_record_changes). The
+    line must have the shape valid_qpp_line() accepts."""
     if not valid_qpp_line(line, params):
         raise RuntimeError("the QPP line does not have the shape valid_qpp_line expects")
+    _record_changes(home, params)
     store.append_line(_path(home, params, "rows"), _line(line))
 
 
@@ -911,8 +933,9 @@ def reset(home: Path, params: dict) -> None:
     built.json removed, so that no table counts as built from the record any more. Before the
     discard a new job still finds the result.json and resets again. When result.json was gone
     before the reset, the reset is due because built.json is too old, and built.json stays until
-    the last step, so a new job resets again then too. Each step can be done again, so a job that
-    is killed or fails between two of them leaves nothing the next job cannot finish."""
+    the last step, so a new job resets again then too. A job removes built.json before that only
+    after it found no reset due, or finished one (run()). Each step can be done again, so a job
+    that is killed or fails between two of them leaves nothing the next job cannot finish."""
     reset_roster(home, params)
     reset_rows(home, params)
     store.discard_run(home, params["survey_run_id"], FILE_NAMES["result"])
@@ -1155,20 +1178,27 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
     returned without writing anything, and one that is not is reset (reset). So is a record whose
     tables were built (built.json) and are gone, when they would be too old by now; while they
     would still be current, they are built again from the record (with their own made_at when
-    nothing was added to it, below). Then the roster, which goes on from the record; the
+    the record did not change since, below). Then the roster, which goes on from the record; the
     star-sectors without a finished row, each written to the record as it finishes; and the
     tables. A job that stops keeps every finished row, and the same request goes on from them.
 
-    A star-sector whose search or download fails (survey_archive) is skipped, and so are the
-    star's later sectors in this job, which are not tried (the next job tries them), so that a star
-    that always fails cannot keep the other stars from being done. None of them gets a row: after
-    the other stars the job stops with the first such failure, and position.json names that
-    star-sector. Each star counts once: ARCHIVE_FAILURES_IN_A_ROW stars in a row that failed so,
-    with no star-sector finished between them, stop the job at once (the archive is down).
+    Every star-sector without a row is tried in every job. One whose search or download fails
+    (survey_archive) gets no row and the job goes on with the next, the star's own later sectors
+    among them, so that one that always fails cannot keep any other from being done. A star failed
+    in this job when at least one of its star-sectors failed so. The count of stars failed in a row
+    goes up by one at a star's first failed star-sector (its later ones add nothing), and is set
+    back to zero only when every star-sector of a star that this job tried finished without such a
+    failure: a star that finishes one sector and fails another does not clear it, and a star with
+    a row for each of its star-sectors, so nothing tried, neither adds nor clears. When the count
+    reaches ARCHIVE_FAILURES_IN_A_ROW the job stops at once (the archive is down). After the
+    star-sectors, any such failure stops the job with survey_archive and the first star-sector
+    that failed, which position.json names; no table is built.
 
-    The tables keep the made_at of the tables last built from the record (built.json) only when
-    this job wrote no row, changed nothing in the roster (so asked the archive nothing), and the
-    tables rest on the archive as those did (archive_dependent); otherwise they are stamped now."""
+    built.json is removed before this job first changes the record: before the roster asks the
+    archive anything (something in it is pending) and before a row or a QPP test is appended
+    (append_row, append_qpp); reset() removes it last. The tables keep the made_at of the tables
+    last built from the record only when built.json is still there when they are built and they
+    rest on the archive as those did (archive_dependent); otherwise they are stamped now."""
     set_stage("params")
     params = checked_params(params)
     _job[0] = _job_started(folder)
@@ -1183,47 +1213,52 @@ def run(params: dict, folder: Path, now: datetime | None = None) -> dict:
             built["made_at"], _now(now), config.search_cache_days)
         if (store.run_dir(home, rid) / FILE_NAMES["result"]).exists() or too_old:
             reset(home, params)
-            built = None
         # Nothing done by this job yet: the position recorded is an earlier job's until now.
         save_position(home, params, "roster", 0, len(params["targets"]), None, None)
-        saved_roster = read_roster(home, params)
+        saved = read_roster(home, params)
+        if saved is None or _pending(saved):
+            _record_changes(home, params)  # roster() asks the archive and writes the answers
         record = roster(home, params, now)
         to_run, _ = pairs(params, record)
         rows, tests = current_rows(home, params, to_run)
         set_stage("survey pairs")
         done = sum(1 for pair in to_run if pair in rows)
-        failed, in_a_row, given_up, wrote = None, 0, set(), False
-        for tic, sector in to_run:
-            if (tic, sector) in rows or tic in given_up:
-                continue
-            save_position(home, params, "pairs", done, len(to_run), tic, sector)
-            try:
-                # Its finished QPP tests are appended as they come, and the row after the last of them.
-                row = _pair(home, folder, params, tic, sector, now, tests)
-            except TaskError as exc:
-                if exc.code != "survey_archive":
-                    raise
-                set_stage("survey pairs")
-                # The pairs are sorted by star, so the star's later sectors come next: all skipped.
-                failed, in_a_row = failed or (exc, tic, sector), in_a_row + 1
-                given_up.add(tic)
-                if in_a_row >= ARCHIVE_FAILURES_IN_A_ROW:
-                    break
-                continue
-            in_a_row = 0
-            append_row(home, params, row)
-            rows[(tic, sector)] = row
-            done += 1
-            wrote = True
+        failed, in_a_row = None, 0
+        # The pairs are sorted by (tic, sector), so the star-sectors of a star come one after the other.
+        for tic, star_pairs in groupby(to_run, key=lambda pair: pair[0]):
+            tried, star_failed = [pair for pair in star_pairs if pair not in rows], False
+            for _, sector in tried:
+                save_position(home, params, "pairs", done, len(to_run), tic, sector)
+                try:
+                    # Its finished QPP tests are appended as they come, and the row after the last of them.
+                    row = _pair(home, folder, params, tic, sector, now, tests)
+                except TaskError as exc:
+                    if exc.code != "survey_archive":
+                        raise
+                    set_stage("survey pairs")
+                    failed = failed or (exc, tic, sector)
+                    if not star_failed:  # a star counts once, at its first failed star-sector
+                        star_failed, in_a_row = True, in_a_row + 1
+                        if in_a_row >= ARCHIVE_FAILURES_IN_A_ROW:
+                            break
+                    continue
+                append_row(home, params, row)
+                rows[(tic, sector)] = row
+                done += 1
+            if in_a_row >= ARCHIVE_FAILURES_IN_A_ROW:
+                break
+            if tried and not star_failed:
+                in_a_row = 0
         if failed is not None:
             exc, tic, sector = failed
             save_position(home, params, "pairs", done, len(to_run), tic, sector)
             raise exc
         set_stage("survey table")
         save_position(home, params, "table", done, len(to_run), None, None)
-        # The tables built before are made again from the same record only when nothing was added to it.
-        same = (built is not None and not wrote and record == saved_roster
-                and built["archive_dependent"] == _archive_dependent(params, [rows[pair] for pair in to_run]))
+        # built.json is still there only when the record did not change since those tables were built.
+        built = read_built(home, params)
+        same = built is not None and built["archive_dependent"] == _archive_dependent(
+            params, [rows[pair] for pair in to_run])
         made_at = built["made_at"] if same else _stamp(_now(now))
         # No current() for building_run: the survey's lock keeps every other job of this survey out.
         with store.building_run(home, rid) as (build, _):
