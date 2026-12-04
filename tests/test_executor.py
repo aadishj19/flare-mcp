@@ -202,6 +202,28 @@ def test_the_ranking_errors_read_without_fields_and_its_stages_exist():
     executor.set_stage("start")
 
 
+def test_the_survey_errors_read_without_fields_name_no_path_and_its_stages_exist():
+    # A survey's parameters, like a ranking's, have no tic_id, sector or cadence of one star.
+    params = {"targets": ["TIC 5"], "cadence": 120, "sectors": None, "qpp_flares": 0}
+    texts = {
+        "survey_archive": "The archive did not answer, or a search or download failed. What the survey has done "
+                          "is kept: call again later to continue.",
+        "survey_changed": "The files of one star-sector kept changing while the survey ran. What is done is kept: "
+                          "call again to continue.",
+        "survey_too_many_pairs": "The stars have more sectors at this cadence than one survey may run "
+                                 "(FLARE_MCP_MAX_SURVEY_PAIRS). Pass fewer stars or fewer sectors.",
+    }
+    for code, text in texts.items():
+        assert executor.ERROR_TEMPLATES[code] == text
+        assert not any(c in text for c in "/\\~")
+        error = executor.TaskError(code, "survey pairs").record()
+        assert executor.describe(error, params, JOB_A, "survey_flares") == text
+    for stage in ("survey roster", "survey pairs", "survey table"):
+        executor.set_stage(stage)
+        assert executor.current_stage() == stage
+    executor.set_stage("start")
+
+
 def test_a_task_error_is_a_code_rendered_from_the_job_parameters(local, isolated_home):
     executor.submit(local, config(), "refuse", JOB_A, {})
     view = wait(isolated_home, JOB_A)

@@ -246,6 +246,41 @@ def rank_run_id(
     )
 
 
+def survey_run_id(
+    *,
+    targets: list,
+    cadence: int,
+    sectors: list | None,
+    parameters: dict,
+    qpp_flares: int,
+    seeds: int | None,
+    procedure: dict,
+    qpp_procedure: dict,
+    libraries: dict | None = None,
+    project_version: str = __version__,
+) -> str:
+    """Id of one survey_flares result: the targets as stored and in their order, the cadence, the
+    sectors asked for, the detection settings, the number of flares per star-sector tested for QPP,
+    the seeds per window of those tests, every setting of the survey and of the QPP test, and the
+    library and project versions. The caller passes None for the seeds of a survey without QPP
+    tests, so that a change of the seed setting does not change its id."""
+    return _digest(
+        {
+            "kind": "survey",
+            "targets": targets,
+            "cadence": cadence,
+            "sectors": sectors,
+            "parameters": _require_dict(parameters, "parameters"),
+            "qpp_flares": qpp_flares,
+            "seeds": seeds,
+            "procedure": _require_dict(procedure, "procedure"),
+            "qpp_procedure": _require_dict(qpp_procedure, "qpp_procedure"),
+            "libraries": _hashed_libraries(library_versions() if libraries is None else libraries),
+            "flare_mcp": project_version,
+        }
+    )
+
+
 def home_relative(path: Path, home: Path) -> str:
     """Path as stored in provenance: relative to FLARE_MCP_HOME, so it holds no username."""
     return Path(path).resolve().relative_to(Path(home).resolve()).as_posix()

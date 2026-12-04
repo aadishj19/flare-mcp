@@ -57,6 +57,9 @@ class Config:
     worker_processes: int
     max_rank_stars: int
     max_rank_pairs: int
+    max_survey_stars: int
+    max_survey_pairs: int
+    max_survey_qpp_flares: int
     injection_rounds_default: int
     injection_rounds_max: int
     qpp_seeds_default: int
@@ -74,6 +77,13 @@ _LIMITS: dict[str, tuple[type, float, float, float]] = {
     "worker_processes": (int, _default_worker_processes(), 1, 256),
     "max_rank_stars": (int, 20, 1, 1000),
     "max_rank_pairs": (int, 60, 1, 10000),
+    "max_survey_stars": (int, 1000, 1, 1000),
+    # About what the default disk limit of 5 GB holds at 2-minute cadence, where one download is
+    # 2 MB and its detection run adds a little: each star-sector keeps both.
+    "max_survey_pairs": (int, 2000, 1, 10000),
+    # The flares per star-sector a survey may test for QPP. The upper end also bounds the size of
+    # a survey's record of finished work.
+    "max_survey_qpp_flares": (int, 5, 0, 20),
     "injection_rounds_default": (int, 48, 1, 10000),
     "injection_rounds_max": (int, 100, 1, 10000),
     "qpp_seeds_default": (int, 5, 1, 100),

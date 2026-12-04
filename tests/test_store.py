@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -49,6 +50,132 @@ def test_read_json_reads_a_good_file(isolated_home):
     assert store.read_json(isolated_home / "f.json") == {"a": [1, 2]}
 
 
+# ---- files of lines: appended one at a time, read back whole ----
+
+
+def test_a_missing_file_of_lines_reads_as_empty_and_the_first_append_makes_it(isolated_home):
+    path = isolated_home / "survey" / "rows.jsonl"
+    assert store.read_lines(path) == []
+    assert not (isolated_home / "survey").exists()  # reading made nothing
+    store.append_line(path, '{"a": 1}')
+    store.append_line(path, "second")
+    assert path.read_bytes() == b'{"a": 1}\nsecond\n'
+    assert store.read_lines(path) == ['{"a": 1}', "second"]
+
+
+@pytest.mark.parametrize(("before", "kept"), [(b"one\ntwo\nthr", b"one\ntwo\n"), (b"half a li", b""),
+                                              (b"one\n" + b"x" * 200_000, b"one\n")])
+def test_a_torn_tail_is_cut_before_the_next_line_is_written(isolated_home, before, kept):
+    # What a job killed in the middle of a write leaves: a last line without its newline. The
+    # 200,000-byte tail is longer than one block of the backwards search for the last newline.
+    path = isolated_home / "rows.jsonl"
+    isolated_home.mkdir()
+    path.write_bytes(before)
+    assert store.read_lines(path) == kept.decode().splitlines()
+    store.append_line(path, "next")
+    assert path.read_bytes() == kept + b"next\n"
+    assert store.read_lines(path) == [*kept.decode().splitlines(), "next"]
+
+
+def test_a_line_that_is_not_utf8_is_left_out_and_the_others_are_read(isolated_home):
+    path = isolated_home / "rows.jsonl"
+    isolated_home.mkdir()
+    path.write_bytes(b"one\n\xff\xfe\ntwo\n")
+    assert store.read_lines(path) == ["one", "two"]
+
+
+def test_a_line_holding_a_newline_is_refused_and_nothing_is_written(isolated_home):
+    path = isolated_home / "rows.jsonl"
+    store.append_line(path, "one")
+    with pytest.raises(ValueError, match="newline"):
+        store.append_line(path, "two\nthree")
+    with pytest.raises(ValueError, match="newline"):
+        store.replace_lines(path, ["two", "three\n"])
+    assert store.read_lines(path) == ["one"]
+    assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
+
+
+def test_replace_lines_puts_the_new_lines_in_place_and_appends_go_on_after_them(isolated_home):
+    path = isolated_home / "rows.jsonl"
+    for text in ("one", "two", "three"):
+        store.append_line(path, text)
+    store.replace_lines(path, ["one", "three"])
+    store.append_line(path, "four")
+    assert store.read_lines(path) == ["one", "three", "four"]
+    store.replace_lines(path, [])
+    assert path.read_bytes() == b"" and store.read_lines(path) == []
+
+
+def test_replace_lines_leaves_the_old_file_and_no_temporary_file_when_it_fails(isolated_home, monkeypatch):
+    path = isolated_home / "rows.jsonl"
+    store.append_line(path, "one")
+    store.append_line(path, "two")
+
+    def no_rename(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store.os, "replace", no_rename)
+    with pytest.raises(OSError, match="disk full"):
+        store.replace_lines(path, ["new"])
+    assert path.read_bytes() == b"one\ntwo\n"
+    assert sorted(p.name for p in isolated_home.iterdir()) == [".rows.jsonl.lock", "rows.jsonl"]
+
+
+def test_the_lines_lock_is_a_separate_file_held_while_a_line_is_written(isolated_home, monkeypatch):
+    # The file itself is renamed by replace_lines, so a lock on it would not hold the new file.
+    path = isolated_home / "rows.jsonl"
+    isolated_home.mkdir()
+    held = []
+    real_write = os.write
+
+    def write_and_look(fd, data):
+        try:
+            with open(isolated_home / ".rows.jsonl.lock", "a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            held.append(False)
+        except BlockingIOError:
+            held.append(True)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(store.os, "write", write_and_look)
+    store.append_line(path, "one")
+    assert held == [True]
+
+
+LINE_WRITER = """
+import sys
+from pathlib import Path
+from flare_mcp import store
+path, tag, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+for i in range(count):
+    store.append_line(path, f"{tag} {i} " + tag * 20_000)
+"""
+
+
+def test_lines_survive_a_reader_and_another_writer_during_a_write(isolated_home, tmp_path):
+    # Two processes append long lines while this one reads: every read gives whole lines only,
+    # each writer's lines in its own order, and at the end every line of both.
+    path, count = isolated_home / "rows.jsonl", 200
+    isolated_home.mkdir()
+    script = tmp_path / "writer.py"
+    script.write_text(LINE_WRITER)
+    writers = [subprocess.Popen([sys.executable, str(script), str(path), tag, str(count)]) for tag in "ab"]
+
+    def check(lines):
+        seen = {"a": -1, "b": -1}
+        for line in lines:
+            tag, number, body = line.split(" ")
+            assert body == tag * 20_000 and int(number) == seen[tag] + 1
+            seen[tag] += 1
+        return seen
+
+    while any(writer.poll() is None for writer in writers):
+        check(store.read_lines(path))
+    assert [writer.returncode for writer in writers] == [0, 0]
+    assert check(store.read_lines(path)) == {"a": count - 1, "b": count - 1}
+
+
 # ---- matplotlib folder (moved here from observations) ----
 
 
@@ -81,11 +208,14 @@ def test_id_paths_are_checked(isolated_home, bad):
         store.job_dir(isolated_home, bad)
     with pytest.raises(InvalidInput):
         store.run_dir(isolated_home, bad)
+    with pytest.raises(InvalidInput):
+        store.survey_dir(isolated_home, bad)
 
 
 def test_id_paths(isolated_home):
     assert store.job_dir(isolated_home, GOOD_ID) == isolated_home / "jobs" / GOOD_ID
     assert store.run_dir(isolated_home, GOOD_ID) == isolated_home / "runs" / GOOD_ID
+    assert store.survey_dir(isolated_home, GOOD_ID) == isolated_home / "survey" / GOOD_ID
 
 
 @pytest.mark.parametrize(

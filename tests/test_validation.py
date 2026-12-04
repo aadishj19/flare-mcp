@@ -166,6 +166,20 @@ def test_rounds():
     assert len(str(caught.value)) < 200
 
 
+def test_qpp_flares():
+    assert [v.validate_qpp_flares(x, 5) for x in (0, 1, 5)] == [0, 1, 5]
+    assert v.validate_qpp_flares(0, 0) == 0
+    for bad, maximum in ((-1, 5), (6, 5), (1, 0)):
+        with pytest.raises(InvalidInput, match=f"qpp_flares must be between 0 and {maximum}"):
+            v.validate_qpp_flares(bad, maximum)
+    for bad in (None, True, False, 2.0, "2", [2]):
+        with pytest.raises(InvalidInput, match="qpp_flares must be an integer"):
+            v.validate_qpp_flares(bad, 5)
+    with pytest.raises(InvalidInput) as caught:
+        v.validate_qpp_flares(10**5000, 5)
+    assert len(str(caught.value)) < 200
+
+
 def test_targets():
     assert v.validate_targets(["tic 05", " AU   Mic ", "TIC 441420236"], 20) == ["TIC 5", "AU Mic", "TIC 441420236"]
     for stored in v.validate_targets(["tic 05", "AU  Mic"], 20):
