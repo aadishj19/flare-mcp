@@ -296,6 +296,8 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
     qrid = prepared["params"]["qpp_run_id"]
     run_lock = store.run_dir(isolated_home, qrid).parent / ".locks" / f"{qrid}.lock"
     worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
+    # The groups the cleanup below kills. A group seen to have no live member is taken off at once:
+    # by the cleanup its id may belong to someone else's group.
     groups = []
     try:
         qpp.submit(worker, load_config(), prepared)
@@ -327,6 +329,7 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
             assert _wait_for(lambda: not executor.pid_alive(pid, None) and _group_has_no_live_member(pid), 60), (
                 "fit processes outlived the worker"
             )
+        groups.remove(pid)
         # ... and nothing they held stops the same job from running again and finishing.
         gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
@@ -373,22 +376,41 @@ def _own_semaphores():
 
 
 def _remove_semaphores_of(pids, before):
-    """Remove the semaphores of this user that are new since ``before`` and whose name carries one
-    of ``pids``, as loky's names do (sem.loky-<pid>-<random>). A process killed with its group never
-    removes its own, because the process that would do it is killed with it."""
-    marks = {str(pid) for pid in pids}
+    """Remove the semaphores of this user that are new since ``before`` and that loky made in one of
+    ``pids``: loky names them sem.loky-<pid>-<random> (SemLock._make_name in loky's
+    synchronize.py). A process killed with its group never removes its own, because the process
+    that would do it is killed with it. multiprocessing's own names (sem.mp-<random>) carry no pid,
+    so they cannot be tied to the killed processes and are left alone."""
+    prefixes = tuple(f"sem.loky-{pid}-" for pid in pids)
     for name in _own_semaphores() - before:
-        if marks & set(name.split("-")):
+        if prefixes and name.startswith(prefixes):
             (_SHM / name).unlink(missing_ok=True)
+
+
+def _group_ended(pgid):
+    """True once process group ``pgid`` has no live member: read from /proc where there is one,
+    otherwise asked with signal 0 (_group_has_no_live_member)."""
+    return not _process_group(pgid) if _HAS_PROC else _group_has_no_live_member(pgid)
+
+
+@pytest.fixture
+def private_tmp():
+    """An empty folder with a short path, removed after the test (as in test_pool.py)."""
+    import shutil
+    import tempfile
+
+    folder = Path(tempfile.mkdtemp(dir="/tmp"))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.mark.anyio
 async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_folder_and_a_restart_removes_it(
-    worker_home, isolated_home, monkeypatch, tmp_path
+    worker_home, isolated_home, monkeypatch, tmp_path, private_tmp
 ):
-    import shutil
     import signal
-    import tempfile
 
     from flare_mcp.config import load_config
     from flare_mcp.tasks import qpp
@@ -404,12 +426,14 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
     monkeypatch.setenv("FAKE_WORKER_FIT_GATE", str(gate))
     # The worker's system temp folder, where Python would put the socket: empty, and with a short
     # path, so that the socket would fit there if it went there.
-    private = Path(tempfile.mkdtemp(dir="/tmp"))
+    private = private_tmp
     monkeypatch.setenv("TMPDIR", str(private))
     prepared = qpp.prepare(run_id, 1, 10)
     worker = executor.LocalExecutor([sys.executable, FAKE_WORKER, "0"])
     job = isolated_home / "jobs" / prepared["job_id"]
     status = job / "status.json"
+    # The groups the cleanup below kills. A group seen to have no live member is taken off at once:
+    # by the cleanup its id may belong to someone else's group.
     groups = []
 
     def python_s_own():
@@ -434,6 +458,8 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
             killed.update(_process_group(pid))
         os.killpg(pid, signal.SIGKILL)  # as at the time limit: the whole job, fork server included
         assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
+        if _wait_for(lambda: _group_ended(pid), 60):
+            groups.remove(pid)
         gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
         assert view.state in executor.LIVE
@@ -443,6 +469,8 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
         record = _status(status)
         groups.append(record["pid"])
         assert _wait_for(lambda: not executor.pid_alive(record["pid"], record["proc_start"]), 60)
+        if _wait_for(lambda: _group_ended(record["pid"]), 60):
+            groups.remove(record["pid"])
         assert python_s_own() == []
         assert [p for p in (isolated_home / "jobs").rglob("*") if p.name == sockets[0]] == []
     finally:
@@ -452,5 +480,4 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
                 os.killpg(group, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        shutil.rmtree(private, ignore_errors=True)
         _remove_semaphores_of(killed, semaphores)
