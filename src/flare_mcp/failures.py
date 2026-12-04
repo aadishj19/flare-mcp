@@ -26,6 +26,9 @@ def machine_stop(exc: BaseException, context: bool = False) -> bool:
     OSError it expected (matplotlib looking for a font, say); a cause is an explicit "because of".
     Each exception is looked at once, so a chain that loops back ends, and at most CHAIN_MAX of
     them: an exception further down a longer chain is not looked at, and the answer is no.
+
+    The members of an exception group are looked at as well, in the same count, because a library
+    that runs several steps at once (a task group, say) reports their failures together in one.
     """
     seen: set[int] = set()
     todo: list[BaseException | None] = [exc]
@@ -38,6 +41,8 @@ def machine_stop(exc: BaseException, context: bool = False) -> bool:
             return True
         if isinstance(current, OSError) and current.errno in MACHINE_ERRNOS:
             return True
+        if isinstance(current, BaseExceptionGroup):
+            todo.extend(current.exceptions)
         todo.append(current.__cause__)
         if context:
             todo.append(current.__context__)

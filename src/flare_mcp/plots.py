@@ -197,10 +197,40 @@ def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
     except Exception as exc:
         for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
             path.unlink(missing_ok=True)
-        if failures.machine_stop(exc):
+        if failures.machine_stop(exc) or _pillow_out_of_memory(exc):
             raise
         failed.append(what)
         return []
+
+
+# Pillow, which writes the PNG files, reports an encoder that ran out of memory (its status -9) as
+# a plain OSError without an errno, which failures.machine_stop cannot tell from any other error.
+# Its text is built in PIL/ImageFile.py (_get_oserror): the status text "out of memory" from
+# Pillow's C core, or "out of memory error" from ImageFile.ERRORS where the core gives none, then
+# " when writing image file".
+_PILLOW_OUT_OF_MEMORY = frozenset(
+    {"out of memory when writing image file", "out of memory error when writing image file"}
+)
+
+
+def _pillow_out_of_memory(exc: BaseException) -> bool:
+    """True if ``exc``, or an exception reached from it along its causes, is the error Pillow
+    raises when its encoder runs out of memory: an OSError with no errno and exactly that text.
+    At most failures.CHAIN_MAX exceptions are looked at, each once."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) < failures.CHAIN_MAX:
+        seen.add(id(current))
+        if (
+            type(current) is OSError
+            and current.errno is None
+            and len(current.args) == 1
+            and isinstance(current.args[0], str)
+            and current.args[0] in _PILLOW_OUT_OF_MEMORY
+        ):
+            return True
+        current = current.__cause__
+    return False
 
 
 # At most this many stars that were not ranked are named under the ranking plot; the rest are counted.

@@ -449,6 +449,49 @@ def test_a_figure_that_fails_for_another_reason_is_still_a_warning(archive, isol
     assert not (isolated_home / "runs" / rid / f"{stems[0].name}.pdf").exists()
 
 
+def _pillow_error(status):
+    """The OSError Pillow raises when its PNG encoder stops with ``status``, built by Pillow itself."""
+    from PIL import ImageFile
+
+    return ImageFile._get_oserror(status, encoder=True)
+
+
+def test_a_png_encoder_out_of_memory_is_raised_again_like_any_failure_of_the_machine(tmp_path):
+    from flare_mcp import plots
+
+    no_memory = _pillow_error(-9)
+    assert no_memory.errno is None  # so failures.machine_stop alone does not see it
+    for raised in (no_memory, plot_faults._linked(RuntimeError("savefig"), "__cause__", no_memory)):
+        failed = []
+
+        def draw():
+            (tmp_path / "fig.png").write_bytes(b"half")  # as if it broke half-way
+            raise raised
+
+        with pytest.raises(type(raised)) as caught:
+            plots.attempt(failed, "the overview", tmp_path / "fig", draw)
+        assert caught.value is raised
+        assert failed == [] and not (tmp_path / "fig.png").exists()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: _pillow_error(-2), lambda: OSError("out of memory"), lambda: OSError("/home/someone/fig.png"),
+     lambda: OSError(errno.EINVAL, "out of memory when writing image file")],
+    ids=["another Pillow status", "another text", "a path", "with an errno"],
+)
+def test_another_os_error_of_a_figure_is_still_a_warning(tmp_path, make):
+    from flare_mcp import plots
+
+    failed = []
+
+    def draw():
+        raise make()
+
+    assert plots.attempt(failed, "the overview", tmp_path / "fig", draw) == []
+    assert failed == ["the overview"]
+
+
 def test_an_unreadable_cached_file_is_fetched_again_once(archive, isolated_home, tmp_path):
     name = archive["add"](120)
     cached = isolated_home / "mast" / "tess" / name
@@ -932,6 +975,70 @@ def test_a_read_that_runs_out_of_memory_keeps_the_file_and_fails_the_job(
     assert failures.machine_stop(caught.value)  # the read that ran out of memory
     assert reads == (["job"] if where == "first read" else ["job", "tess"])
     assert shared.stat().st_ino == inode
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+def _fits_open_out_of_memory(monkeypatch, folders):
+    """Make astropy's fits.open fail with ENOMEM, as its memory mapping does, on a file in one of
+    ``folders`` ("job" for the private link, "tess" for the shared download). Plain reads of the
+    bytes still work. Returns the folders of every fits.open call and the errors raised."""
+    from astropy.io import fits
+
+    real, calls, raised = fits.open, [], []
+
+    def opening(name, *args, **kwargs):
+        folder = Path(os.fspath(name)).parent.name if isinstance(name, (str, os.PathLike)) else None
+        calls.append(folder)
+        if folder in folders:
+            raised.append(OSError(errno.ENOMEM, "Cannot allocate memory"))
+            raise raised[-1]
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(fits, "open", opening)
+    return calls, raised
+
+
+def test_a_file_astropy_cannot_open_for_want_of_memory_is_kept_when_checked_again(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    # lightkurve catches the OSError of fits.open while it tells the file type and raises its own
+    # error without it, so only the check under the lock can see that the machine failed.
+    archive["add"](120)
+    shared = _place(isolated_home)
+    inode = shared.stat().st_ino
+    calls, raised = _fits_open_out_of_memory(monkeypatch, {"job", "tess"})
+    with pytest.raises(OSError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value is raised[-1]  # the check's own error, not lightkurve's
+    assert calls == ["job", "tess"]  # lightkurve's read of the private link, then the check
+    assert shared.stat().st_ino == inode  # kept: the machine failed, not the file
+    assert archive["downloads"] == 0
+    assert list((tmp_path / "job").iterdir()) == []
+
+
+def test_a_good_file_put_in_place_of_a_wrong_star_is_kept_when_astropy_cannot_open_it(
+    archive, isolated_home, tmp_path, monkeypatch
+):
+    archive["add"](120)
+    shared = _place(isolated_home, tic=TIC + 1)
+    real, replaced = altaipony.detect, []
+
+    def replaced_meanwhile(path, parameters, expect=None):
+        # Another job puts the right file in place while this one reads its link to the wrong one.
+        fresh = synthetic.write_spoc_file(shared.with_name("fresh.fits"), tic=TIC, sector=SECTOR, cadence=120,
+                                          days=DAYS[120], flares=PEAKS[120])
+        os.replace(fresh, shared)
+        replaced.append(shared.stat().st_ino)
+        return real(path, parameters, expect=expect)
+
+    monkeypatch.setattr(altaipony, "detect", replaced_meanwhile)
+    calls, raised = _fits_open_out_of_memory(monkeypatch, {"tess"})
+    with pytest.raises(OSError) as caught:
+        detect(tmp_path, 120)
+    assert caught.value is raised[0] and len(raised) == 1  # the check under the lock, not wrong_star
+    assert "job" in calls and calls[-1] == "tess"
+    assert shared.stat().st_ino == replaced[0]  # the good file is kept
     assert archive["downloads"] == 0
     assert list((tmp_path / "job").iterdir()) == []
 

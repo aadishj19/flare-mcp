@@ -65,6 +65,24 @@ def test_a_chain_that_loops_back_on_itself_ends():
     assert failures.machine_stop(first, context=True) is False
 
 
+@pytest.mark.parametrize("context", [False, True])
+def test_a_memory_error_inside_an_exception_group_is_found(context):
+    assert failures.machine_stop(ExceptionGroup("render", [ValueError("other"), MemoryError()]), context=context)
+
+
+@pytest.mark.parametrize("context", [False, True])
+def test_a_full_disk_inside_a_nested_exception_group_is_found(context):
+    inner = ExceptionGroup("write", [OSError(errno.ENOSPC, "No space left on device")])
+    assert failures.machine_stop(ExceptionGroup("job", [RuntimeError("first"), inner]), context=context)
+
+
+@pytest.mark.parametrize("context", [False, True])
+def test_an_exception_group_of_ordinary_errors_is_not_a_machine_stop(context):
+    inner = ExceptionGroup("inner", [OSError("no errno"), KeyError("x")])
+    exc = ExceptionGroup("outer", [ValueError("a"), FileNotFoundError(errno.ENOENT, "gone"), inner])
+    assert failures.machine_stop(exc, context=context) is False
+
+
 def test_past_twenty_exceptions_the_answer_is_no():
     # The twentieth exception of a chain is still looked at, the twenty-first no longer.
     within = _chain(*(RuntimeError(str(k)) for k in range(19)), MemoryError())

@@ -128,6 +128,22 @@ def _bytes_readable(path: Path) -> None:
             pass
 
 
+def _fits_opens(path: Path) -> None:
+    """Open the file once with astropy and read its primary header, as lightkurve does first to
+    tell the file type. A failure of the machine there (machine_stopped, say an ENOMEM from
+    astropy's memory mapping) is raised: lightkurve catches an OSError from that open and later
+    raises its own error without it, so a good file would look unreadable. Any other failure is
+    left for lightkurve's own read to judge."""
+    from astropy.io import fits
+
+    try:
+        with fits.open(path) as hdus:
+            hdus[0].header
+    except Exception as exc:
+        if machine_stopped(exc):
+            raise
+
+
 # The read the two checks below make: no quality mask, so nothing about the file is left out.
 _CHECK_READ = {"quality_bitmask": "none", "flux_column": FLUX_COLUMN}
 
@@ -140,9 +156,11 @@ def _names(lc: object, tic_id: int, sector: int) -> bool:
 
 def unreadable(path: Path) -> bool:
     """True if lightkurve cannot read the file at all, while its bytes can be read. A disk error
-    while reading the bytes (OSError), and a read that failed because the machine did
-    (machine_stopped), are raised instead: neither says that the file is bad."""
+    while reading the bytes (OSError), and a read or an open by astropy (_fits_opens) that failed
+    because the machine did (machine_stopped), are raised instead: neither says that the file is
+    bad."""
     _bytes_readable(path)
+    _fits_opens(path)
     try:
         _read(path, _CHECK_READ)
     except Unreadable as exc:
@@ -157,6 +175,7 @@ def holds_other_star(path: Path, tic_id: int, sector: int) -> bool:
     file at all (it is no good either way). Raises as unreadable does when the disk or the machine
     failed."""
     _bytes_readable(path)
+    _fits_opens(path)
     try:
         lc = _read(path, _CHECK_READ)
     except Unreadable as exc:
