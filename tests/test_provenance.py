@@ -127,7 +127,8 @@ def test_run_and_job_payloads_carry_their_kind(monkeypatch):
     provenance.job_id("detect_flares", {}, libraries=LIBS)
     provenance.completeness_run_id(**COMPLETENESS)
     provenance.rank_run_id(**RANK)
-    assert [p["kind"] for p in seen] == ["run", "job", "completeness", "ranking"]
+    provenance.survey_run_id(**SURVEY)
+    assert [p["kind"] for p in seen] == ["run", "job", "completeness", "ranking", "survey"]
 
 
 COMPLETENESS = dict(
@@ -204,6 +205,51 @@ def test_rank_run_id_changes_with_every_input_and_nothing_else():
     for name in ("parameters", "procedure", "completeness_procedure"):
         with pytest.raises(TypeError, match=f"{name} must be a dict"):
             provenance.rank_run_id(**{**RANK, name: [1]})
+
+
+SURVEY = dict(
+    targets=["TIC 5", "AU Mic"],
+    cadence=20,
+    sectors=None,
+    parameters={"find_flares": {"N1": 3}},
+    qpp_flares=2,
+    seeds=5,
+    procedure={"revision": 1, "selection": "largest ed_rec"},
+    qpp_procedure={"taus": [1, 2], "window_factor": 1.0},
+    libraries=LIBS,
+    project_version="0.1.0",
+)
+
+
+def test_survey_run_id_changes_with_every_input_and_nothing_else():
+    first = provenance.survey_run_id(**SURVEY)
+    assert validate_run_id(first)
+    shuffled = {**SURVEY, "procedure": dict(reversed(list(SURVEY["procedure"].items())))}
+    assert provenance.survey_run_id(**shuffled) == first
+    as_floats = copy.deepcopy(SURVEY)
+    as_floats["qpp_procedure"]["window_factor"] = 1
+    assert provenance.survey_run_id(**as_floats) == first  # an integral float is its int
+    changes = {
+        "targets": lambda o: o.__setitem__("targets", ["TIC 5"]),
+        "target order": lambda o: o.__setitem__("targets", ["AU Mic", "TIC 5"]),
+        "cadence": lambda o: o.__setitem__("cadence", 120),
+        "sectors": lambda o: o.__setitem__("sectors", [1]),
+        "parameters": lambda o: o["parameters"]["find_flares"].__setitem__("N1", 4),
+        "qpp_flares": lambda o: o.__setitem__("qpp_flares", 3),
+        "seeds": lambda o: o.__setitem__("seeds", 4),
+        "no seeds": lambda o: o.__setitem__("seeds", None),
+        "procedure": lambda o: o["procedure"].__setitem__("revision", 2),
+        "qpp procedure": lambda o: o["qpp_procedure"].__setitem__("window_factor", 2.0),
+        "library version": lambda o: o["libraries"]["lightkurve"].__setitem__("version", "2.6.1"),
+        "project version": lambda o: o.__setitem__("project_version", "0.1.1"),
+    }
+    for name, change in changes.items():
+        other = copy.deepcopy(SURVEY)
+        change(other)
+        assert provenance.survey_run_id(**other) != first, name
+    for name in ("parameters", "procedure", "qpp_procedure"):
+        with pytest.raises(TypeError, match=f"{name} must be a dict"):
+            provenance.survey_run_id(**{**SURVEY, name: [1]})
 
 
 def test_numpy_scalars_are_refused():

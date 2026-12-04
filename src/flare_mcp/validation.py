@@ -132,6 +132,15 @@ def validate_seeds(value: object, maximum: int) -> int | None:
     return number
 
 
+def validate_qpp_flares(value: object, maximum: int) -> int:
+    """How many flares of each star-sector a survey tests for QPP: a whole number from 0 (none)
+    to ``maximum``."""
+    number = _plain_int(value, "qpp_flares")
+    if not 0 <= number <= maximum:
+        raise InvalidInput(f"qpp_flares must be between 0 and {maximum}, got {short_repr(number)}")
+    return number
+
+
 def validate_rounds(value: object, maximum: int) -> int | None:
     """None (use the default) or a number of injection rounds from 1 to ``maximum``."""
     if value is None:

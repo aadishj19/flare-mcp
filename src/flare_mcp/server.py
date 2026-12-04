@@ -2,6 +2,7 @@
 
 import base64
 import json
+import math
 import os
 import sys
 import threading
@@ -30,10 +31,19 @@ _OPTIONAL_INT_LIST = Annotated[
     Any, WithJsonSchema({"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]})
 ]
 
-from flare_mcp import __version__, completeness_procedure, derived, executor, qpp_procedure, rank_procedure, store
+from flare_mcp import (
+    __version__,
+    completeness_procedure,
+    derived,
+    executor,
+    qpp_procedure,
+    rank_procedure,
+    store,
+    survey_procedure,
+)
 from flare_mcp.config import Config, ConfigError, allowed_range, load_config
-from flare_mcp.tasks import completeness, flares, observations, qpp, rank
-from flare_mcp.validation import InvalidInput, validate_job_id
+from flare_mcp.tasks import completeness, flares, observations, qpp, rank, survey
+from flare_mcp.validation import InvalidInput, validate_job_id, validate_target
 
 # Errors whose message is written for the user. Anything else is a bug and is not dressed up.
 _USER_ERRORS = (
@@ -368,15 +378,30 @@ def _launch_time_limit(home, job_id: str) -> float | None:
     return float(value)
 
 
+def _status_time_limit(home, job_id: str) -> float | None:
+    """The time limit in the job's status.json, the one its worker is held to (a starting or
+    running job always has it), or None when the status cannot be read or has none."""
+    status = executor._read_status(store.job_dir(home, job_id))
+    value = status.get("time_limit_s") if status is not None else None
+    return None if value is None else float(value)
+
+
 def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str = "detect_flares",
              params: dict | None = None) -> CallToolResult:
-    since = f", started {time.monotonic() - view.started_mono:.0f} s ago" if view.started_mono else ""
+    elapsed = time.monotonic() - view.started_mono if view.started_mono else None
+    since = f", started {elapsed:.0f} s ago" if elapsed is not None else ""
     home = load_config().home
     # The worker count and time limit the job was started with, which another server may have set
-    # differently.
-    run_time, check = _run_time(task, params, executor.launch_workers(home, job_id), _launch_time_limit(home, job_id))
+    # differently; a params.json without the limit, the one in the job's status.
+    workers = executor.launch_workers(home, job_id)
+    limit = _launch_time_limit(home, job_id) or _status_time_limit(home, job_id)
     # A starting job's worker has not reset the progress yet, so what is recorded is an earlier job's.
-    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False)
+    progress = "" if view.state == "starting" else _TASKS[task].progress(home, params, False, view.started_mono)
+    if task == survey.TASK:
+        run_time, check = _survey_time_left(home, params, workers, limit, view.started_mono, elapsed,
+                                            view.state != "starting")
+    else:
+        run_time, check = _run_time(task, params, workers, limit)
     summary = (
         f"Job {job_id} is {view.state}{since}.{' ' + progress if progress else ''} {NO_POLLING} Typical run time: "
         f"{run_time}. Check once {check} with get_job(job_id='{job_id}'). Calling {task} again with the same "
@@ -388,7 +413,7 @@ def _waiting(job_id: str, view: executor.JobView, warnings: list[str], task: str
 # Error codes after which calling the same tool again cannot help: detect_flares must run first.
 _NEEDS_DETECTION = ("run_gone", "data_changed")
 # Error codes after which calling the same tool again cannot help either, and the error text says why.
-_NOT_AGAIN = ("baseline_differs", "no_scatter", "too_many_pairs", "no_light_curves")
+_NOT_AGAIN = ("baseline_differs", "no_scatter", "too_many_pairs", "no_light_curves", "survey_too_many_pairs")
 
 
 def _gone(job_id: str, warnings: list[str], task: str = "detect_flares", problem: str | None = None) -> CallToolResult:
@@ -407,11 +432,11 @@ def _stopped(
     job_id: str, view: executor.JobView, params: dict | None, task: str = "detect_flares", problem: str | None = None
 ) -> tuple[str, dict]:
     """What a failed, timed-out or dead job reports: the reason from the fixed vocabulary, the
-    stage, the exception class name, how far the job got (for a ranking, from its checkpoint, and
-    only when the job's worker started: before that the checkpoint holds an earlier job's progress)
-    and where the full log is. Never text from the log. When the job cannot simply run again
-    (``problem``, or its own error, is run_gone or data_changed), it says what to do instead; after
-    an error in _NOT_AGAIN it does not offer to start it again."""
+    stage, the exception class name, how far the job got (for a ranking or a survey, from its
+    record, and only when the job's worker started: before that the record holds an earlier job's
+    progress; a survey's record also says which job wrote it) and where the full log is. Never text from the log. When the job cannot simply run
+    again (``problem``, or its own error, is run_gone or data_changed), it says what to do instead;
+    after an error in _NOT_AGAIN it does not offer to start it again."""
     reason = executor.describe(view.error, params, job_id, task) if view.error else _STOPPED.get(view.state, "")
     log_file = f"jobs/{job_id}/log.txt"
     code = (view.error or {}).get("code")
@@ -421,13 +446,13 @@ def _stopped(
         again = " " + executor.ERROR_TEMPLATES[problem].format(tool=task)
     elif code in _NOT_AGAIN:
         again = ""
-    elif task == rank.TASK:
+    elif task in (rank.TASK, survey.TASK):
         again = f" Calling {task} again with the same arguments starts it again, and it goes on from what is done."
     else:
         again = f" Calling {task} again with the same arguments starts it again."
     # started_mono is recorded by the worker when it starts, so a job without it never ran.
     started = view.started_mono is not None
-    progress = _TASKS[task].progress(load_config().home, params, True) if started else ""
+    progress = _TASKS[task].progress(load_config().home, params, True, view.started_mono) if started else ""
     summary = (
         f"Job {job_id} {view.state.replace('_', ' ')}: {reason}{' ' + progress if progress else ''}{again} The full "
         f"log is {log_file} in the flare-mcp data folder."
@@ -1274,7 +1299,7 @@ def _rank_run_time(params: dict | None, workers: int | None, time_limit: float |
     return text, check
 
 
-def _rank_progress(home, params: dict | None, stopped: bool) -> str:
+def _rank_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
     """How far the request's jobs got, from its checkpoint when that is valid for the request:
     "N of M star-sectors done." once the pairs are known, and for a stopped job where it stopped."""
     position = rank.checkpoint_position(home, params) if params else None
@@ -1290,7 +1315,7 @@ def _rank_progress(home, params: dict | None, stopped: bool) -> str:
     return " ".join(parts)
 
 
-def _no_progress(home, params: dict | None, stopped: bool) -> str:
+def _no_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
     return ""
 
 
@@ -1388,15 +1413,442 @@ async def rank_flare_rates(
     raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], rank.TASK)[0])
 
 
+# ---- survey_flares ----
+
+# A survey reply shows at most survey.STARS_SHOWN star rows and survey.QPP_SHOWN QPP candidates, the
+# rows result.json lists. Rows are dropped, never cut, first stars and then candidates, until the text
+# and the structured data are each at most _SURVEY_REPLY_MAX characters (the data measured as JSON).
+_SURVEY_REPLY_MAX = 5900
+# Columns rounded to 4 significant digits in a reply; the CSV files have them at full precision.
+_SURVEY_ROUNDED = ("observing_days", "flares_per_day", "period_s", "period_width_s")
+
+
+def _rounded(value: object) -> object:
+    """A number rounded to 4 significant digits, unless rounding would make it infinite (a period
+    near the largest float): then as it is."""
+    if type(value) is not float:
+        return value
+    shown = _significant(value)
+    return shown if math.isfinite(shown) else value
+
+
+def _survey_rows(rows: list[dict], columns: tuple) -> dict:
+    return {
+        "columns": list(columns),
+        "rows": [[_rounded(row[c]) if c in _SURVEY_ROUNDED else row[c] for c in columns] for row in rows],
+    }
+
+
+def _survey_compact(
+    result: dict, job_id: str | None, stars: int = survey.STARS_SHOWN, candidates: int = survey.QPP_SHOWN
+) -> dict:
+    """The survey reply: the first ``stars`` star rows and ``candidates`` QPP candidates of the stored
+    result, the counts, the short declaration (survey_procedure.SHORT_DECLARATION) and a compact
+    provenance. Every star-sector, every star and every tested flare are only in the CSV files, and
+    the full declaration and request in provenance.json."""
+    prov = result["provenance"]
+    rid = prov["run_id"]
+    folder = f"runs/{rid}/"
+    libraries = prov["libraries"]
+    tested = prov["qpp_flares"] > 0
+    star_rows = result["stars"][:stars]
+    qpp_rows = result["qpp_candidates"][:candidates]
+    names = [name.removeprefix(folder) for name in result["files"]] + [survey.FILE_NAMES["result"]]
+    return {
+        "summary": result["summary"],
+        "counts": result["counts"],
+        "stars": _survey_rows(star_rows, survey_procedure.REPLY_STAR_COLUMNS),
+        "qpp_candidates": _survey_rows(qpp_rows, survey_procedure.REPLY_QPP_COLUMNS),
+        "not_shown": {
+            "stars": result["not_shown"]["stars"] + len(result["stars"]) - len(star_rows),
+            "qpp_candidates": result["not_shown"]["qpp_candidates"] + len(result["qpp_candidates"]) - len(qpp_rows),
+        },
+        "declaration": survey_procedure.short_declaration(tested),
+        "caveat": result["caveat"],
+        "warnings": result["warnings"],
+        "files": {"folder": folder, "names": names},
+        "provenance": {
+            "run_id": rid,
+            "targets": prov["targets"],
+            "cadence_s": prov["cadence_s"],
+            "sectors": prov["sectors"],
+            "qpp_flares": prov["qpp_flares"],
+            "seeds": prov["seeds"],
+            "altaipony_commit": _shown_version(libraries.get("altaipony", {}).get("commit")),
+            "afino_commit": _shown_version(libraries.get("afino", {}).get("commit")) if tested else None,
+            "lightkurve_version": _shown_version(libraries.get("lightkurve", {}).get("version")),
+            "flare_mcp_version": _shown_version(prov["flare_mcp_version"]),
+            "full_record": folder + survey.FILE_NAMES["provenance"],
+        },
+        "made_at": result["made_at"],
+        "job_id": job_id,
+        "state": "done",
+    }
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _survey_text(reply: dict) -> str:
+    """The compact reply as short text, one line per star and per QPP candidate shown."""
+    lines = [reply["summary"]]
+    counts, prov = reply["counts"], reply["provenance"]
+    tested = prov["qpp_flares"] > 0
+    lines.append(
+        f"Stars: {counts['stars']}, {counts['stars_measured']} with a measured star-sector; {counts['merged']} "
+        f"merged into an earlier target, {_plural(counts['not_resolved'], 'name')} not resolved."
+    )
+    stars = [dict(zip(reply["stars"]["columns"], values)) for values in reply["stars"]["rows"]]
+    if stars:
+        lines.append(
+            "In the order given: target: flares in observing days = flares per day (sectors measured"
+            + ("; QPP candidates)" if tested else ")") + ", or why none was measured."
+        )
+    for row in stars:
+        if row["sectors_measured"]:
+            qpp_part = f"; {row['qpp_candidates']}" if tested else ""
+            lines.append(
+                f"{_star_name(row)}: {row['flares']} in {row['observing_days']:g} d = {row['flares_per_day']:g} "
+                f"per day ({row['sectors_measured']}{qpp_part})"
+            )
+        else:
+            lines.append(f"{_star_name(row)}: {row['status']}")
+    candidates = [dict(zip(reply["qpp_candidates"]["columns"], values)) for values in reply["qpp_candidates"]["rows"]]
+    if candidates:
+        lines.append(
+            f'QPP candidates (test_qpp verdict "{qpp_procedure.CANDIDATE}"): TIC, sector, flare (row of flares.csv): '
+            "period, peak width; test_qpp run id."
+        )
+    for row in candidates:
+        low = ", low fit probability" if row["low_fit_probability"] else ""
+        lines.append(
+            f"TIC {row['tic_id']}, sector {row['sector']}, flare {row['flare']}: {_number(row['period_s'], 'g')} s, "
+            f"width {_number(row['period_width_s'], 'g')} s{low}; {row['qpp_run_id']}"
+        )
+    hidden, folder = reply["not_shown"], reply["files"]["folder"]
+    if hidden["stars"]:
+        lines.append(f"Not shown here: {_plural(hidden['stars'], 'star')}; {folder}survey_stars.csv has every star.")
+    if hidden["qpp_candidates"]:
+        lines.append(
+            f"Not shown here: {_plural(hidden['qpp_candidates'], 'QPP candidate')}; {folder}survey_qpp.csv has every "
+            "tested flare."
+        )
+    lines.append("Declared (each in full in provenance.json):")
+    lines.extend(f"  {name}: {text}" for name, text in reply["declaration"].items())
+    lines.append(reply["caveat"])
+    lines.extend(f"Warning: {w}" for w in reply["warnings"])
+    seeds = f", {prov['seeds']} seeds per window" if tested else ""
+    lines.append(
+        f"{prov['cadence_s']} s cadence, sectors: {prov['sectors']}, {_plural(prov['targets'], 'target')}, "
+        f"qpp_flares {prov['qpp_flares']}{seeds}. Tables made {reply['made_at']}."
+    )
+    afino = f", AFINO commit {prov['afino_commit']}" if tested else ""
+    lines.append(
+        f"AltaiPony commit {prov['altaipony_commit']}{afino}, lightkurve {prov['lightkurve_version']}, flare-mcp "
+        f"{prov['flare_mcp_version']}. Survey id {prov['run_id']}."
+    )
+    names = reply["files"]["names"]
+    qpp_file = ", survey_qpp.csv every tested flare" if survey.FILE_NAMES["qpp"] in names else ""
+    lines.append(
+        f"Files in {folder} of the flare-mcp data folder: {', '.join(names)}. survey.csv has every star-sector with "
+        f"its run id and checksums, survey_stars.csv every star{qpp_file}; provenance.json is the full record."
+    )
+    return "\n".join(lines)
+
+
+def _survey_reply(result: dict, job_id: str | None) -> tuple[dict, str]:
+    """The compact reply and its text with as many rows as keep both at most _SURVEY_REPLY_MAX
+    characters: star rows are dropped first, then QPP candidates, from the end."""
+    stars, candidates = len(result["stars"]), len(result["qpp_candidates"])
+    while True:
+        reply = _survey_compact(result, job_id, stars, candidates)
+        text = _survey_text(reply)
+        if max(len(text), len(json.dumps(reply))) <= _SURVEY_REPLY_MAX or stars + candidates == 0:
+            return reply, text
+        if stars:
+            stars -= 1
+        else:
+            candidates -= 1
+
+
+async def _finished_survey(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
+    """The reply of a finished survey, with the signature of _finished. It has no figure, and no
+    request warnings (survey.request_warnings has none: its warnings are in its result)."""
+    shown, text = _survey_reply(result, job_id)
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=shown)
+
+
+def _prepare_survey(config: Config, args: tuple) -> tuple[dict, dict | None]:
+    prepared = survey.prepare(*args)
+    return prepared, survey.find_run(config.home, prepared["params"]["survey_run_id"])
+
+
+def _duration(seconds: float) -> str:
+    """Minutes up to 90 of them, hours above."""
+    if seconds < 90 * 60:
+        return _minutes(seconds)
+    hours = seconds / 3600
+    return f"{hours:.1f} hours" if hours < 10 else f"{round(hours)} hours"
+
+
+# What writing a survey's tables is taken to take, for when to check a job at its tables.
+_SURVEY_TABLE_S = 10
+
+
+def _survey_wait(estimate: float | None, limit: float, elapsed: float | None) -> tuple[str, str]:
+    """The one place that says when to check a survey job, in every phase: after ``estimate`` (the
+    time of what is left) or the time left before the job's ``limit`` (``elapsed`` seconds of it
+    are gone), whichever is shorter, in seconds under a minute (a fraction of a second is 1 s).
+    With it, a sentence when the limit comes first: that the job stops at it before that. With no
+    time left at all, the job is at its limit, and the server stops a worker that goes on within
+    executor.KILL_AFTER_S of it, so the check is after that long, not every second; the sentence
+    promises no stop, since the server that stops it may not be running. When the estimate is not
+    known, the check is after the time left and there is no sentence."""
+    remaining = limit - (elapsed or 0.0)
+    again = f"calling {survey.TASK} again with the same arguments continues with what is done"
+    if remaining <= 0:
+        kill = executor.KILL_AFTER_S
+        return (f"The job is at its time limit of {limit:g} s; once it has stopped, {again}",
+                f"after about {kill:g} s")
+    wait = remaining if estimate is None else min(estimate, remaining)
+    first = estimate is not None and estimate > remaining  # the limit comes before the end of what is left
+    sentence = f"The job stops at its time limit of {limit:g} s before that, and {again}" if first else ""
+    return sentence, f"after about {_duration(wait) if wait >= 60 else f'{max(1, int(wait))} s'}"
+
+
+def _survey_run_time(params: dict | None, workers: int | None, time_limit: float | None = None,
+                     elapsed: float | None = None, searched: int = 0) -> tuple[str, str]:
+    """The times of a survey by part (survey.expected_run_time_s): its archive searches, a detection
+    not stored yet and a QPP test; the total when the sectors were named, and the searches alone
+    when not (the star-sectors are known only after them), with the detections said to come on top
+    and that a job stopped at its time limit goes on when called again. In the roster of a running
+    job, ``searched`` targets are done, and only the searches of the others are counted. When to
+    check, and whether the job stops at its time limit first, from _survey_wait (``elapsed``
+    seconds of the job gone)."""
+    config = load_config()
+    workers = workers or config.worker_processes
+    limit = time_limit or config.job_time_limit_s
+    if params is None:
+        text = (f"about {survey.SEARCH_S} s for each star's archive search and about {rank.DETECTION_S} s for each "
+                "star-sector whose detection is not stored yet, a rough estimate, plus the QPP tests when asked for")
+        sentence, check = _survey_wait(None, limit, elapsed)
+        return (f"{text}. {sentence}" if sentence else text), check
+    targets, sectors, tests = params["targets"], params["sectors"], params["qpp_flares"]
+    left = " left" if searched else ""
+    names = sum(1 for target in targets[searched:] if isinstance(validate_target(target), str))
+    one_sector = sectors is not None and len(sectors) == 1
+    searches = names if one_sector else len(targets[searched:])
+    if searches:
+        what = ("name lookup", "name lookups") if one_sector else ("archive search", "archive searches")
+        each = f"the {what[0]}" if searches == 1 else f"each of the {searches} {what[1]}"
+        text = f"about {survey.SEARCH_S} s for {each}{left}, "
+    elif searched:
+        text = "no archive search left, "
+    else:
+        text = "no archive search (one sector is named and every target is a TIC id), "
+    text += f"about {rank.DETECTION_S} s for each star-sector whose detection is not stored yet"
+    test_s = 0.0
+    if tests:
+        test_s = qpp.expected_run_time_s(params["seeds"], workers)
+        text += f" and about {test_s:g} s for each QPP test, up to {tests} per star-sector"
+    text += ", a rough estimate; a star-sector whose work is stored takes about a second"
+    if sectors is not None:
+        pairs = len(targets) * len(sectors)
+        total = survey.expected_run_time_s(searches, pairs, tests, params["seeds"], workers)
+        text += f". For the {_plural(pairs, 'star-sector')} asked for, at most about {_duration(total)}"
+    elif searches:
+        total = survey.expected_run_time_s(searches, 0)
+        text += (f". The archive search{'' if searches == 1 else 'es'}{left} take{'s' if searches == 1 else ''} "
+                 f"about {_duration(total)}. How many star-sectors there are is not known before the searches, and "
+                 f"their detections, about {rank.DETECTION_S} s each, come on top")
+    else:  # the roster has searched every star: the check is after one detection, not at once
+        total = rank.DETECTION_S
+        text += (f". The archive searches are done, and the detections of the star-sectors they found, about "
+                 f"{rank.DETECTION_S} s each, come on top")
+    sentence, check = _survey_wait(total, limit, elapsed)
+    if sentence:
+        text += f". {sentence}"
+    elif sectors is None:
+        text += (f". A job that reaches its time limit of {limit:g} s stops, and calling {survey.TASK} again with the "
+                 "same arguments continues with what is done")
+    if max(rank.DETECTION_S, test_s) > limit:
+        text += (f". One detection or QPP test alone takes longer than this job's time limit of {limit:g} s, so the "
+                 "limit (FLARE_MCP_JOB_TIME_LIMIT_S) is too short on this machine")
+    return text, check
+
+
+def _survey_time_left(home, params: dict | None, workers: int | None, time_limit: float | None,
+                      started: float | None, elapsed: float | None = None, running: bool = True) -> tuple[str, str]:
+    """For a live survey job, what is left in words and when to check (_survey_wait), ``elapsed``
+    seconds of the job gone. From the position of a ``running`` job (position.json written by this
+    job): in its roster, the estimate made at the start with only the searches of the targets not
+    done yet (_survey_run_time); at its star-sectors (phase "pairs"), the time of those left, each
+    as a detection not stored yet with its QPP tests (survey.expected_run_time_s); at its tables, a
+    few seconds (_SURVEY_TABLE_S). Otherwise, and at star-sectors of no known total, the estimate
+    made at the start."""
+    config = load_config()
+    workers, limit = workers or config.worker_processes, time_limit or config.job_time_limit_s
+    position = survey.progress(home, params, started) if params and running else None
+    if position is not None and position["phase"] == "table":
+        text, estimate = "a few seconds left, for writing the tables", _SURVEY_TABLE_S
+    elif position is None or position["total"] is None:
+        return _survey_run_time(params, workers, limit, elapsed)
+    elif position["phase"] == "roster":
+        return _survey_run_time(params, workers, limit, elapsed, position["done"])
+    else:
+        left = position["total"] - position["done"]
+        estimate = survey.expected_run_time_s(0, left, params["qpp_flares"], params["seeds"], workers)
+        text = (f"at most about {_duration(estimate)} for the {_plural(left, 'star-sector')} left, a rough estimate; "
+                "a star-sector whose work is stored takes about a second")
+    sentence, check = _survey_wait(estimate, limit, elapsed)
+    return (f"{text}. {sentence}" if sentence else text), check
+
+
+def _survey_progress(home, params: dict | None, stopped: bool, started: float | None = None) -> str:
+    """How far the request's jobs got, from its position.json when that fits the request (and with
+    ``started``, a job's started_mono, when that job wrote it): the target being searched in the
+    archive, or "N of M star-sectors done.", and for a stopped job where it stopped."""
+    position = survey.progress(home, params, started) if params else None
+    if position is None:
+        return ""
+    done, total, tic = position["done"], position["total"], position["tic_id"]
+    if position["phase"] == "roster":
+        if done >= total:
+            return f"The archive search of all {_plural(total, 'target')} is done."
+        star = "" if tic is None else f" (TIC {tic})"
+        doing = "It stopped while searching" if stopped else "It is searching"
+        return f"{doing} star {done + 1} of {total}{star} in the archive."
+    parts = [] if total is None else [f"{done} of {_plural(total, 'star-sector')} done."]
+    if position["phase"] == "table":
+        parts.append("It stopped while writing the tables." if stopped else "It is writing the tables.")
+    elif stopped and tic is not None:
+        sector = "" if position["sector"] is None else f", sector {position['sector']}"
+        parts.append(f"It stopped at TIC {tic}{sector}.")
+    return " ".join(parts)
+
+
+@mcp.tool()
+async def survey_flares(
+    targets: _TEXT_LIST, cadence: _INT, sectors: _OPTIONAL_INT_LIST = None, qpp_flares: _INT = 0
+) -> CallToolResult:
+    """Detect flares in every TESS light curve of a list of stars and return one table of raw flare
+    counts, with an optional QPP test of the largest flares. It does not compare stars:
+    rank_flare_rates does.
+
+    targets: a list of 1 to 1000 stars (unless configured otherwise), each a TIC id such as
+    'TIC 441420236' or a star name such as 'AU Mic', as for find_observations. The same TIC id
+    written twice is refused; targets that turn out to be one star are counted once, under the
+    first. cadence: 120 or 20 (seconds). sectors: optional, a list of TESS sectors. Left out, each
+    star is searched in the archive and every sector with a SPOC light curve at this cadence is
+    used. With exactly one named sector no star is searched; with two or more, each star is
+    searched once and a named sector it does not have is a row "no SPOC light curve at this
+    cadence". qpp_flares: optional, how many flares of each star-sector get the test of test_qpp,
+    from 0 (the default: no test) to 5 (unless configured otherwise). It needs cadence=20, for the
+    reason test_qpp gives. One survey runs at most 2000 star-sectors (unless configured
+    otherwise): with named sectors, more stars times sectors are refused at once; without, the job
+    stops as soon as the stars found so far have more.
+
+    For every star-sector the job runs the detection of detect_flares with its default thresholds,
+    stored as an ordinary run with the run id detect_flares gives: stored runs are used as they
+    are, detect_flares returns the survey's runs at once, and test_qpp and estimate_completeness
+    take their run ids (detection_run_id in survey.csv). The QPP tests are test_qpp runs with its
+    default number of seeds, which test_qpp returns at once. A star or star-sector that cannot be
+    measured (a name not resolved, no light curve listed, two products, an unreadable file, a
+    failed detection) is a row with its reason, and the survey goes on.
+
+    Which library does what: as in detect_flares (lightkurve reads and cleans each SPOC file;
+    AltaiPony detrends, finds the flares and measures their equivalent duration, ed_rec) and
+    test_qpp (AFINO). flare-mcp's own steps are declared in every result: observing_days (the
+    cadences left after cleaning times the cadence); flares_per_day (flares / observing_days, for a
+    star over its measured sectors together); short_detections (flares of 3 cadences or fewer);
+    the flares tested (the largest finite ed_rec first, of equal ones the earlier row of
+    flares.csv, a rule that favours long, large flares); and qpp_candidates (the tested flares
+    with the verdict "stationary QPP candidate" only; a period listed with another verdict is not
+    a detection).
+
+    Caveats: the counts are raw. flares_per_day is not corrected for missed flares, and the share
+    of flares the search finds differs from star to star, so it must not be compared between
+    stars. flares and flares_per_day include the short detections, which can be cosmic rays or
+    noise. qpp_candidates over the flares tested is not an occurrence rate: the false-alarm rate of
+    the QPP procedure was not measured. The caveats of detect_flares and test_qpp hold for every
+    row. A row was true when it was made (made_at, for the run id and checksums it names); a run
+    made again later can differ.
+
+    The reply is kept short: a summary, the counts, the first 20 stars in the order given (status,
+    sectors measured, flares, observing days, flares per day, QPP candidates) and up to 10 QPP
+    candidates with their period, fewer when long names and warnings would make it too long, the
+    count of rows not shown, a short declaration, the caveat, one warning per kind with its count,
+    a compact provenance and the paths of the files, relative to the flare-mcp data folder:
+    survey.csv (every star-sector, with its run id and checksums), survey_stars.csv (every star),
+    survey_qpp.csv (every tested flare, when qpp_flares is above 0) and provenance.json (the full
+    request and declaration). No figure.
+
+    Run time, rough estimates: about 12 s for each star's archive search (none with one named
+    sector and TIC ids only), about 25 s for each star-sector whose detection is not stored yet,
+    and for each QPP test the time test_qpp takes (about 10 s on 8 worker processes and 35 s on
+    one, at 5 seeds). A stored star-sector takes about a second. The star-sectors run one after
+    the other. At 2-minute cadence without QPP tests: 100 stars in one named sector take about 42
+    minutes, one job; 300 stars with all their sectors take about an hour of archive searching
+    before the first detection; 1000 stars in one named sector take about 7 hours, so about 8
+    calls at the default job time limit of 60 minutes (or one call with FLARE_MCP_JOB_TIME_LIMIT_S
+    raised), and without a named sector 3.3 hours more of searching; the largest survey allowed,
+    10000 star-sectors, about 70 hours.
+
+    Disk: every star-sector keeps its downloaded light curve and its detection run, as a
+    detect_flares call does, so that each row can be checked. A download is about 2 MB at 120 s
+    and 11.5 MB at 20 s (measured on TESS files); the run's own files come on top, about 2.5 MB
+    at 120 s (measured on two stars of sector 1) and 6.7 MB at 20 s, plus about 0.8 MB for each
+    QPP test (measured on one star-sector, AU Mic in sector 27: about 17 MB with its 10.6 MB
+    download). So the default limit of 5 GB (FLARE_MCP_MAX_DISK_GB) holds on the order of 1000
+    star-sectors at 2-minute cadence and 300 at 20 s without QPP tests. At 2-minute cadence the
+    100-star example needs about 0.5 GB, the 1000-star one about 5 GB and the largest survey about
+    50 GB, and at 20 s about four times that. Raise
+    FLARE_MCP_MAX_DISK_GB before a larger survey. A job that reaches the limit stops (disk_full),
+    and the call is refused while the folder is at or over the limit; raise it or free space, then
+    call again to continue.
+
+    Always a background job; the reply gives the job id and the expected run time. The job runs
+    by itself on this machine and keeps running if the client is closed. Do not call get_job in a
+    loop: check once after the expected run time, or let the user come back to it later. Each
+    star-sector is stored as it finishes: when the job reaches its time limit or the archive
+    fails, call survey_flares again with the same arguments to continue with what is left. A
+    repeated call returns a finished survey at once while it is younger than the search cache
+    (FLARE_MCP_SEARCH_CACHE_DAYS); after that, a call searches the archive again and reuses every
+    stored detection and QPP test. A survey of TIC ids in one named sector whose star-sectors all
+    have a detection does not go out of date. With FLARE_MCP_SEARCH_CACHE_DAYS=0, get_job delivers
+    the finished survey, and a new survey_flares call starts the searches again.
+    """
+    try:
+        config = load_config()
+        args = (targets, cadence, sectors, qpp_flares)
+        prepared, existing = await anyio.to_thread.run_sync(_prepare_survey, config, args)
+        if existing is not None:
+            return await _finished_survey(config, existing, None, [])
+        view = await anyio.to_thread.run_sync(survey.submit, EXECUTOR, config, prepared)
+    except _USER_ERRORS as exc:
+        raise ToolError(str(exc)) from exc
+    job = prepared["job_id"]
+    view, params, result = await anyio.to_thread.run_sync(survey.job_outcome, config.home, job)
+    if result is not None:
+        return await _finished_survey(config, result, job, [])
+    if view is not None and view.state in executor.LIVE:
+        return _waiting(job, view, [], survey.TASK, prepared["params"])
+    if view is not None and view.state == "done":
+        return _gone(job, [], survey.TASK)
+    raise ToolError(_stopped(job, view or executor.JobView("dead"), prepared["params"], survey.TASK)[0])
+
+
 class _Task(NamedTuple):
     """What get_job needs to know about the jobs of one tool: the task module (job_outcome,
     request_warnings, params_problem), how a finished result is shown, the run-time estimate and
-    how far a job got (empty when the task keeps no record of that)."""
+    how far a job got (empty when the task keeps no record of that; given the job's started_mono,
+    a survey shows only what that job recorded)."""
 
     module: Any
     finish: Callable[[Config, dict, str | None, list[str]], Awaitable[CallToolResult]]
     run_time: Callable[[dict | None, int | None, float | None], tuple[str, str]]
-    progress: Callable[[Any, dict | None, bool], str]
+    progress: Callable[[Any, dict | None, bool, float | None], str]
 
 
 async def _finished_qpp_job(config: Config, result: dict, job_id: str | None, warnings: list[str]) -> CallToolResult:
@@ -1424,10 +1876,13 @@ _TASKS = {
     qpp.TASK: _Task(qpp, _finished_qpp_job, _qpp_run_time, _no_progress),
     completeness.TASK: _Task(completeness, _finished_completeness_job, _completeness_run_time, _no_progress),
     rank.TASK: _Task(rank, _finished_rank_job, _rank_run_time, _rank_progress),
+    survey.TASK: _Task(survey, _finished_survey, _survey_run_time, _survey_progress),
 }
 
 
-_JOB_IDS_COME_FROM = "Job ids come from detect_flares, test_qpp, estimate_completeness and rank_flare_rates."
+_JOB_IDS_COME_FROM = (
+    "Job ids come from detect_flares, test_qpp, estimate_completeness, rank_flare_rates and survey_flares."
+)
 
 
 def _job_task(home, job_id: str) -> str | None:
@@ -1439,26 +1894,28 @@ def _job_task(home, job_id: str) -> str | None:
 
 @mcp.tool()
 async def get_job(job_id: _TEXT) -> CallToolResult:
-    """Report the state of a job that detect_flares, test_qpp, estimate_completeness or
-    rank_flare_rates started, with its result when it is done.
+    """Report the state of a job that detect_flares, test_qpp, estimate_completeness,
+    rank_flare_rates or survey_flares started, with its result when it is done.
 
     job_id: the 16-character id the tool returned. The state is one of starting, running, done,
     failed, timed_out (stopped at the job time limit) or dead (the worker process ended without
     recording a result, for example because it was killed). For a done job the tool's full result
     is returned, read with the same checks as a repeated call of that tool, except that a finished
     rank_flare_rates job returns its ranking also once its archive searches are older than the
-    search cache (a repeated call then makes the ranking again); if it is no longer
-    available, calling the tool again with the same arguments computes it again. For a failed,
-    timed-out or dead job the reason, the stage that failed, the exception class name and the name
-    of the job's log file are returned; calling the tool again with the same arguments starts the
-    job again, unless the reason says what to do instead. For a rank_flare_rates job the reply also
-    says, once that is known, how many star-sectors are done and, for a stopped job, at which star
-    it stopped; calling rank_flare_rates again goes on from what is done.
+    search cache, and a finished survey_flares job its survey once its tables are (a repeated call
+    then makes it again); if it is no longer available, calling the tool again with the same
+    arguments computes it again. For a failed, timed-out or dead job the
+    reason, the stage that failed, the exception class name and the name of the job's log file
+    are returned; calling the tool again with the same arguments starts the job again, unless the
+    reason says what to do instead. For a rank_flare_rates or survey_flares job the reply also
+    says, once that is known, how far it got (the star being searched, or how many star-sectors
+    are done) and, for a stopped job, where it stopped; calling the tool again goes on from what is
+    done.
 
     A job runs by itself on this machine and keeps running if the client is closed. Do not call
     get_job in a loop: a detect_flares job needs about a minute on first use of a sector, a
-    test_qpp, estimate_completeness or rank_flare_rates job the time its reply gave, so check once
-    after that, or let the user come back to it later.
+    test_qpp, estimate_completeness, rank_flare_rates or survey_flares job the time its reply
+    gave, so check once after that, or let the user come back to it later.
     """
     try:
         config = load_config()

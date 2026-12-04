@@ -16,7 +16,6 @@ nothing twice while its answers are younger than the search cache. The ranking i
 its request, like every other result.
 """
 
-import builtins
 import csv
 import hashlib
 import io
@@ -24,7 +23,6 @@ import json
 import math
 import re
 import threading
-import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -36,7 +34,7 @@ from flare_mcp.detectors import altaipony
 from flare_mcp.executor import Executor, JobView, TaskError, current_stage, read_job, set_stage
 from flare_mcp.executor import submit as submit_job
 from flare_mcp.provenance import job_id, library_versions, rank_run_id
-from flare_mcp.tasks import completeness, flares, observations
+from flare_mcp.tasks import completeness, flares, machine, observations
 from flare_mcp.validation import (
     MAX_SECTOR,
     MAX_TIC_DIGITS,
@@ -152,7 +150,6 @@ _FILE_RE = re.compile(r"runs/([0-9a-f]{16})/([a-z0-9_]+\.(?:csv|json|pdf|png))")
 _CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _STEP_KEYS = {"step", "library", "call", "arguments", "defaults_in_effect"}
-_CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")  # a class name a job's error record takes
 
 
 def expected_run_time_s(pairs: int, workers: int, cadence: int, rounds: int) -> float:
@@ -653,10 +650,10 @@ def _read_table(home: Path, finder, rid: str, name: str, columns: tuple) -> tupl
     return first, rows, hashlib.sha256(data).hexdigest()
 
 
-def _detection(home: Path, did: str, checksum: str | None) -> dict:
-    """The detection run's flare rows, cadences after cleaning, data checksum and table digest."""
-    found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"],
-                                   procedure.FLARE_COLUMNS_READ)
+def _detection(home: Path, did: str, checksum: str | None, columns: tuple = procedure.FLARE_COLUMNS_READ) -> dict:
+    """The detection run's flare rows, cadences after cleaning, data checksum and table digest.
+    The flare table must have every column of ``columns``."""
+    found, rows, sha = _read_table(home, flares.find_run, did, flares.FILE_NAMES["flares"], columns)
     # A table cut short or grown disagrees with the detection's own count. find_run has already
     # checked that count against the detection's top_flares.
     if len(rows) != found["flares_total"]:
@@ -670,6 +667,21 @@ def _detection(home: Path, did: str, checksum: str | None) -> dict:
         raise _Mismatch
     return {"run_id": did, "data_checksum": prov["data_checksum"], "sha256": sha, "rows": rows,
             "cadences": cleaned[-1]["cadences_out"]}
+
+
+# The reader of a detection's flare table for survey_flares (tasks/survey.py), which reads the
+# tables of its detections the way the ranking does. Public names of their own, so that the
+# ranking's private ones, and the tests that patch them, stay as they are.
+Changed = _Changed
+Mismatch = _Mismatch
+
+
+def read_detection(home: Path, run_id: str, checksum: str | None, columns: tuple) -> dict:
+    """The detection run ``run_id`` as the ranking reads it (_detection): {run_id, data_checksum,
+    sha256 of flares.csv, rows of flares.csv as text, cadences left after cleaning}. The table must
+    have every column of ``columns`` and agree with its run, else Mismatch; Changed when the run goes
+    or changes while it is read, or (``checksum`` not None) its data checksum is not ``checksum``."""
+    return _detection(home, run_id, checksum, columns)
 
 
 def _outcome(tic: int, sector: int, record: dict, detection: dict | None = None, crid: str | None = None,
@@ -702,43 +714,6 @@ def _with_detection(tic: int, sector: int, reason: str, detection: dict, min_ed:
     return _outcome(tic, sector, record, detection, store_reason=True)
 
 
-def _machine_failure(exc: TaskError, from_rounds: bool = False) -> tuple[list[str], BaseException | None]:
-    """The class names on the way from ``exc`` to a MemoryError or OSError in its chain, with that
-    exception (completeness.machine_cause), or ([], None) when the machine did not fail.
-
-    ``from_rounds`` says that ``exc`` is a library_failed that came back from a pool process of the
-    injection rounds, which has lost its chain: pickling keeps its class and its code, stage and cls,
-    and the pool gives it the remote traceback, as text, for its cause. A round raises a
-    library_failed only when the machine failed (completeness._pass records the round's own library
-    failure in its output), so it is the machine whatever its cls, the class the library raised (a
-    ValueError raised while handling a MemoryError, say). The names then end at that class, with no
-    exception object to go with it."""
-    chain, found = completeness.machine_cause(exc)
-    if chain or not from_rounds:
-        return chain, found
-    return [type(exc).__name__, exc.cls or type(exc).__name__], None
-
-
-def _machine_stop(exc: TaskError, chain: list[str], found: BaseException | None, tic: int, sector: int) -> TaskError:
-    """The error that stops the job when a detection or an injection test failed because of the
-    machine (_machine_failure gives ``chain`` and ``found``), not because of the light curve or the
-    library. It gets the code the worker records for such an exception raised directly (worker.py):
-    data_folder for an OSError, of any module, unexpected for anything else, with the class at the
-    end of the chain and the stage of ``exc``. Without the exception itself (``found`` None), its
-    class name is looked up among the builtins. Both texts fit a machine problem, and calling again
-    is offered for both. The chain and the traceback go to the job's log; the caller raises the error
-    from ``exc``."""
-    print(f"rank_flare_rates: TIC {tic} sector {sector} stopped the job: {' <- '.join(chain)}", flush=True)
-    traceback.print_exception(exc)
-    if found is not None:
-        disk = isinstance(found, OSError)
-    else:
-        named = getattr(builtins, chain[-1], None)
-        disk = isinstance(named, type) and issubclass(named, OSError)
-    cls = chain[-1] if _CLASS_RE.fullmatch(chain[-1]) else exc.cls
-    return TaskError("data_folder" if disk else "unexpected", exc.stage, cls)
-
-
 def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
     """The reason a failed detection gives the pair, or the error that stops the job."""
     if exc.code in _ARCHIVE_CODES:
@@ -748,9 +723,9 @@ def _detection_cannot(exc: TaskError, tic: int, sector: int) -> str:
     if exc.code == "library_failed":
         # A MemoryError or OSError anywhere in the chain is the machine, not the file or the
         # library, whatever the stage: lightkurve.read wraps every exception as Unreadable.
-        chain, found = _machine_failure(exc)
+        chain, found = machine.failure(exc)
         if chain:
-            raise _machine_stop(exc, chain, found, tic, sector) from exc
+            raise machine.stop(TASK, exc, chain, found, tic, sector) from exc
         # lightkurve.read: the first read failed again after flares.run downloaded the file once
         # more, or the unmasked re-read for the plots failed.
         return UNREADABLE if exc.stage == "lightkurve.read" else DETECTION_FAILED
@@ -790,10 +765,10 @@ def _measure(home: Path, folder: Path, params: dict, tic: int, sector: int) -> d
         # before the rounds can be the library's own failure on this light curve, and stay one unless
         # their chain shows the machine.
         pooled = exc.code == "library_failed" and current_stage() == "injection rounds"
-        chain, found = (_machine_failure(exc, pooled) if exc.code in ("baseline_differs", "library_failed")
+        chain, found = (machine.failure(exc, pooled) if exc.code in ("baseline_differs", "library_failed")
                         else ([], None))
         if chain:
-            raise _machine_stop(exc, chain, found, tic, sector) from exc
+            raise machine.stop(TASK, exc, chain, found, tic, sector) from exc
         if exc.code == "no_scatter":
             reason = NO_SCATTER
         elif exc.code == "baseline_differs":

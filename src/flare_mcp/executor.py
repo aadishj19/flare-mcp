@@ -75,6 +75,9 @@ STAGES = (
     "recovery table",
     "ranking pairs",
     "ranking table",
+    "survey roster",
+    "survey pairs",
+    "survey table",
 )
 # Every error a job can record, with the text the user sees. The fields come from the job's
 # checked parameters and the tool that started it, never from the error itself.
@@ -134,6 +137,20 @@ ERROR_TEMPLATES = {
         "continue."
     ),
     "rank_changed": "The files of one star-sector changed while the ranking ran. Call again.",
+    # The survey's twins of rank_archive, rank_changed and too_many_pairs. A survey's parameters, like a
+    # ranking's, have no tic_id, sector or cadence of one star, so these use no field either.
+    "survey_archive": (
+        "The archive did not answer, or a search or download failed. What the survey has done is kept: call "
+        "again later to continue."
+    ),
+    "survey_changed": (
+        "The files of one star-sector kept changing while the survey ran. What is done is kept: call again to "
+        "continue."
+    ),
+    "survey_too_many_pairs": (
+        "The stars have more sectors at this cadence than one survey may run (FLARE_MCP_MAX_SURVEY_PAIRS). Pass "
+        "fewer stars or fewer sectors."
+    ),
     "disk_full": (
         "The flare-mcp data folder is at its size limit (FLARE_MCP_MAX_DISK_GB). Free space and call again to "
         "continue."

@@ -5,12 +5,14 @@
     runs/<run id>/               one finished detection, built elsewhere and renamed into place
     jobs/<job id>/               params.json, status.json, result.json and log.txt of one job
     rank/<ranking id>.json       what a rank_flare_rates request has done so far, kept across jobs
+    survey/<survey id>/          what a survey_flares request has done so far, kept across jobs
 
 Every function that turns an id or a file name into a path checks it first, so nothing taken
 from a request can point outside these folders. The locks are fcntl.flock locks on files, so
 they hold across processes, two server instances included.
 """
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -18,7 +20,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -96,6 +98,13 @@ def rank_checkpoint(home: Path, rank_run_id: str) -> Path:
     return home / "rank" / f"{validate_run_id(rank_run_id)}.json"
 
 
+def survey_dir(home: Path, survey_run_id: str) -> Path:
+    """The folder of what a survey_flares request has done so far (its roster, its finished rows
+    and its position). Like a ranking's checkpoint it lives outside the job folder and is counted
+    by disk_use_bytes."""
+    return home / "survey" / validate_run_id(survey_run_id)
+
+
 def data_file(home: Path, product: str) -> Path:
     """Where a downloaded SPOC light curve is kept. Only a SPOC file name is accepted."""
     if not isinstance(product, str) or not PRODUCT_RE.fullmatch(product):
@@ -114,6 +123,115 @@ def file_lock(path: Path, shared: bool = False) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+_TAIL_BLOCK = 1 << 16  # bytes read at a time while looking back for the last newline of a file
+
+
+def _lines_lock(path: Path) -> Path:
+    """The lock of a file of lines: a separate file next to it. Never the file itself, which
+    replace_lines renames: a lock held on the old file would not stop a writer of the new one."""
+    return path.with_name(f".{path.name}.lock")
+
+
+def _encoded(lines: Iterable[str]) -> bytes:
+    """The lines as UTF-8, each followed by a newline. A line that holds a newline is refused: it
+    would be read back as two."""
+    out = []
+    for text in lines:
+        if "\n" in text:
+            raise ValueError("a line of a file of lines must not hold a newline")
+        out.append(text.encode("utf-8") + b"\n")
+    return b"".join(out)
+
+
+def _complete_length(fd: int) -> int:
+    """The length of the open file up to and with its last newline, that is without an unfinished
+    last line (0 when it has no newline at all)."""
+    end = os.fstat(fd).st_size
+    if end == 0 or os.pread(fd, 1, end - 1) == b"\n":
+        return end
+    while end > 0:
+        start = max(0, end - _TAIL_BLOCK)
+        cut = os.pread(fd, end - start, start).rfind(b"\n")
+        if cut >= 0:
+            return start + cut + 1
+        end = start
+    return 0
+
+
+def append_line(path: Path, text: str) -> None:
+    """Add ``text`` and a newline at the end of the file of lines ``path``, made if missing.
+
+    Under an exclusive hold of a separate lock file (_lines_lock), an unfinished last line is cut
+    off first: the bytes after the last newline, which only a writer killed in the middle of its
+    write leaves. Then the line and its newline go to the file in one os.write. So the file grows
+    by whole lines, and the line after a torn one is never glued to it.
+
+    os.write hands the bytes to the operating system at once (nothing waits in a buffer of this
+    process), so a written line survives the writer being killed right after. It is not synced to
+    the disk (no fsync, as write_atomic does not either): a power cut can lose the last lines, or
+    leave an unfinished one that the next append cuts off. That costs only the work those lines
+    record, which the caller does again. A write that stops short (a full disk) raises an OSError,
+    and what it wrote is cut off by the next append."""
+    data = _encoded([text])
+    with file_lock(_lines_lock(path)):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)  # private, as the files of write_atomic
+        try:
+            keep = _complete_length(fd)
+            if keep != os.fstat(fd).st_size:
+                os.ftruncate(fd, keep)
+            os.lseek(fd, keep, os.SEEK_SET)
+            if os.write(fd, data) != len(data):
+                raise OSError(errno.ENOSPC, "a line was written only in part")
+        finally:
+            os.close(fd)
+
+
+def read_lines(path: Path) -> list[str]:
+    """The complete lines of the file of lines ``path`` in order, without their newlines. An
+    unfinished last line (see append_line) is left out, and so is a line that is not valid UTF-8,
+    which only a damaged file holds. A missing file gives an empty list and makes nothing. The file
+    is read under a shared hold of its lock, so an append or a replacement in progress is never seen
+    in part. The caller still has to check what each line says."""
+    if not path.is_file():
+        return []
+    with file_lock(_lines_lock(path), shared=True):
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except FileNotFoundError:  # removed since the look above
+            return []
+    lines = []
+    for chunk in raw.split(b"\n")[:-1]:  # the last piece is the unfinished line, or empty
+        try:
+            lines.append(chunk.decode("utf-8"))
+        except UnicodeDecodeError:
+            continue
+    return lines
+
+
+def replace_lines(path: Path, lines: Iterable[str]) -> None:
+    """Make ``lines`` the whole content of the file of lines ``path``: written to a temporary file
+    in the same folder and renamed into place, under the exclusive hold of the lock that
+    append_line takes, so a replacement and an append never mix. When anything fails, the old file
+    stays as it was and the temporary file is removed. The temporary file has a fixed name, which
+    only the holder of that lock uses: what a killed writer left there is removed first and the
+    file made anew, never opened, so a link left at that name cannot make this write to the file
+    it points to."""
+    data = _encoded(lines)
+    with file_lock(_lines_lock(path)):
+        tmp = path.with_name(f".{path.name}.replace")
+        tmp.unlink(missing_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            # Private, as the files of write_atomic.
+            with os.fdopen(os.open(tmp, flags, 0o600), "wb") as handle:
+                handle.write(data)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _download_lock(final: Path) -> Path:

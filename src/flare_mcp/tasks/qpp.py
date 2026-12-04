@@ -103,7 +103,10 @@ RunGone = flares.RunGone
 DataChanged = flares.DataChanged
 
 
-def _build_params(home: Path, detection_run_id: str, flare: int, seeds: int) -> dict:
+def build_params(home: Path, detection_run_id: str, flare: int, seeds: int) -> dict:
+    """The params of a test of row ``flare`` of the detection run with ``seeds`` seeds per window,
+    from the run as it is now: what prepare() builds, and what survey_flares builds for each flare it
+    tests. InvalidInput (RunGone, DataChanged among them) when the run or the flare cannot be used."""
     prov = flares.current_run(home, detection_run_id, TASK)["provenance"]
     if prov["cadence_s"] != procedure.CADENCE_S:
         raise InvalidInput(
@@ -147,7 +150,7 @@ def prepare(run_id: object, flare: object, seeds: object) -> dict:
     rid = validate_run_id(run_id)
     number = validate_flare_number(flare)
     count = validate_seeds(seeds, config.qpp_seeds_max) or config.qpp_seeds_default
-    params = _build_params(config.home, rid, number, count)
+    params = build_params(config.home, rid, number, count)
     return {"params": params, "job_id": job_id(TASK, params, libraries=library_versions())}
 
 
@@ -257,7 +260,7 @@ def checked_params(params: object, home: Path) -> dict:
         seeds = params["seeds"]
         if not (isinstance(seeds, list) and seeds and len(seeds) <= allowed_range("qpp_seeds_max")[1]):
             raise ValueError
-        canonical = _build_params(home, rid, number, len(seeds))
+        canonical = build_params(home, rid, number, len(seeds))
         if json.dumps(params, sort_keys=True) != json.dumps(canonical, sort_keys=True):
             raise ValueError
     except RunGone as exc:

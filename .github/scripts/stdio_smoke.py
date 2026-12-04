@@ -1,8 +1,9 @@
 """Start the installed flare-mcp command and talk to it over stdio, as an MCP client would.
 
 Checks that the server answers initialize with its info, protocol version and tools capability,
-that tools/list names at least find_observations, detect_flares, test_qpp and get_job, that it
-writes nothing but JSON-RPC to stdout, and that it exits with status 0 once its input is closed.
+that tools/list names at least find_observations, detect_flares, test_qpp, survey_flares and
+get_job, that it writes nothing but JSON-RPC to stdout, and that it exits with status 0 once its
+input is closed.
 Standard library only, so it runs after `uv sync --no-dev`. Arguments, if given, are the command
 to start instead of flare-mcp.
 """
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import threading
 
-EXPECTED = {"find_observations", "detect_flares", "test_qpp", "get_job"}  # more tools are fine
+EXPECTED = {"find_observations", "detect_flares", "test_qpp", "survey_flares", "get_job"}  # more tools are fine
 INITIALIZE = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}
 # Generous on purpose: the first start on a clean machine imports everything cold.
 WATCHDOG_S = 300

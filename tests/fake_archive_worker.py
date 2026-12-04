@@ -10,7 +10,8 @@ The stars of the rank_flare_rates tests (rank_fixtures.STARS, TIC 101 to 109) ge
 light curves and products. With FAKE_WORKER_RANK set, the roster search and the name resolver
 (observations.search_mast and resolve_tic) are faked too, and every fake call and build is noted in
 rank_calls.txt in FLARE_MCP_HOME. FAKE_WORKER_DOWNLOAD_FAILS_ONCE="tic:sector,..." makes the first
-download of those pairs fail. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
+download of those pairs fail, and FAKE_WORKER_SEARCH_FAILS_ONCE="tic,..." the first roster search of
+those stars. TIC 110 (rank_fixtures.NO_PRODUCT) gets the rank fixtures' empty product search. FAKE_WORKER_POOL_FAULT makes every injection inside a pool process
 raise MemoryError, a failure of the machine that stops the job; set to "library", every search
 there raises a library_failed for a ValueError raised while handling a MemoryError instead.
 FAKE_WORKER_HOLD holds the task until a file exists (see held below). FAKE_WORKER_FIT_STARTED and
@@ -43,7 +44,7 @@ NAMES = ["author", "exptime", "sequence_number", "target_name", "productFilename
 
 def search(tic_id, sector):
     time.sleep(DELAY_S)
-    if tic_id in rank_fixtures.STARS:
+    if tic_id in rank_fixtures.STARS or tic_id == rank_fixtures.NO_PRODUCT:
         return rank_fixtures.product_search(tic_id, sector)
     if sector == 99:
         return Table(names=NAMES)

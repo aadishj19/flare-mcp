@@ -15,6 +15,7 @@ def test_defaults(monkeypatch):
     assert config.max_jobs == 2
     assert 1 <= config.worker_processes <= 8
     assert (config.max_rank_stars, config.max_rank_pairs) == (20, 60)
+    assert (config.max_survey_stars, config.max_survey_pairs, config.max_survey_qpp_flares) == (1000, 2000, 5)
     assert (config.injection_rounds_default, config.injection_rounds_max) == (48, 100)
     assert (config.qpp_seeds_default, config.qpp_seeds_max) == (5, 10)
     assert config.max_disk_gb == 5
@@ -29,6 +30,26 @@ def test_archive_timeout_range(monkeypatch, value, ok):
         assert load_config().archive_timeout_s == float(value)
     else:
         with pytest.raises(ConfigError, match="FLARE_MCP_ARCHIVE_TIMEOUT_S must be between 5 and 3600"):
+            load_config()
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "low", "high"),
+    [
+        ("FLARE_MCP_MAX_SURVEY_STARS", "max_survey_stars", 1, 1000),
+        ("FLARE_MCP_MAX_SURVEY_PAIRS", "max_survey_pairs", 1, 10000),
+        ("FLARE_MCP_MAX_SURVEY_QPP_FLARES", "max_survey_qpp_flares", 0, 20),
+    ],
+)
+def test_survey_limits_take_their_whole_range_and_nothing_outside_it(monkeypatch, name, field, low, high):
+    for value in (low, high):
+        monkeypatch.setenv(name, str(value))
+        assert getattr(load_config(), field) == value
+    for value in (low - 1, high + 1):
+        if value < 0:  # a minus sign is refused as not a whole number, which another test covers
+            continue
+        monkeypatch.setenv(name, str(value))
+        with pytest.raises(ConfigError, match=f"{name} must be between {low} and {high}"):
             load_config()
 
 
