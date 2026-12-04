@@ -66,6 +66,16 @@ def test_each_answer_of_the_kernel_is_read_as_planned(monkeypatch, answer, statu
     assert calls == [(4321, macos_proc.PROC_PIDTBSDINFO, 0, 136)]
 
 
+@pytest.mark.parametrize("pid", [0, -1, 2**31, 2**32 + 4321, True, 4321.0], ids=repr)
+def test_a_pid_that_is_not_a_positive_c_int_is_never_asked_about(monkeypatch, pid):
+    # ctypes would cut 2**32 + 4321 down to 4321 and ask about that process instead.
+    function, calls = _stand_in("filled")
+    monkeypatch.setattr(macos_proc.sys, "platform", "darwin")
+    monkeypatch.setattr(macos_proc, "_proc_pidinfo", function)
+    assert macos_proc.stat(pid) is None
+    assert calls == []
+
+
 def _libraries(monkeypatch, present):
     """Pretend to be macOS with only the libraries in ``present`` (name to library); returns the
     list of (name, use_errno) of every library opened."""

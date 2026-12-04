@@ -88,6 +88,10 @@ def stat(pid: int) -> tuple[str, int] | str | None:
 
     The third argument 0 tells the kernel not to look among zombies, so a zombie is answered as
     gone (ESRCH); the zombie state is checked as well only as a safeguard."""
+    # ctypes cuts an integer that does not fit a C int down to one without any error, so it would
+    # ask about another pid. Such a pid, or one that is not positive, is never passed on.
+    if type(pid) is not int or not 1 <= pid <= 2**31 - 1:
+        return None
     if sys.platform != "darwin":
         return None
     function = _load()
@@ -96,10 +100,7 @@ def stat(pid: int) -> tuple[str, int] | str | None:
     info = _BsdInfo()
     size = ctypes.sizeof(info)
     ctypes.set_errno(0)  # so that an errno left by an earlier call is never read as this one's
-    try:
-        got = function(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
-    except ctypes.ArgumentError:  # a pid that does not fit a C int
-        return None
+    got = function(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
     if got == size:
         state = "Z" if info.pbi_status == SZOMB else "R"
         return state, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
