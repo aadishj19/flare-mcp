@@ -217,7 +217,21 @@ _CHILDREN: dict[int, subprocess.Popen] = {}
 _CHILDREN_LOCK = threading.Lock()
 
 
-_HAS_PROC = os.path.exists("/proc/self/stat")
+def _own_proc() -> bool:
+    """True if /proc is there and belongs to this process's PID namespace.
+
+    A PID namespace can still see the /proc of the outer one (bwrap --unshare-pid without --proc,
+    unshare -p without --mount-proc). There /proc/<pid> is the outer namespace's process of that
+    number, usually an unrelated one, so its start time would be recorded for a worker that is
+    later declared dead while it runs. /proc/self names the reading process by its pid in the
+    namespace of that /proc, so it matches os.getpid() only in a /proc of this namespace."""
+    try:
+        return os.path.exists("/proc/self/stat") and os.readlink("/proc/self") == str(os.getpid())
+    except OSError:
+        return False
+
+
+_HAS_PROC = _own_proc()
 _GONE = macos_proc.GONE
 
 
@@ -230,10 +244,13 @@ def _proc_stat(pid: int) -> tuple[str, int] | str | None:
     there is no /proc. On any other system the answer is always None. None never means gone:
     a read that failed for another reason says nothing about the process.
 
-    A missing /proc entry alone is not taken as gone. In a PID namespace that still sees the
-    /proc of the outer one (bwrap --unshare-pid without --proc, unshare -p without --mount-proc)
-    /proc/self/stat exists but /proc/<pid>/stat of a live process of this namespace does not. So
-    it is gone only when the signal-0 check also says there is no such process."""
+    /proc is read only when it is this namespace's own (_own_proc). A /proc of an outer namespace
+    is never read, and the answer then comes from macos_proc, which is None on every system but
+    macOS; only Linux has a /proc, so in that case every answer is None.
+
+    A missing /proc entry alone is not taken as gone, because /proc mounted with hidepid hides the
+    processes of other users. So it is gone only when the signal-0 check also says there is no
+    such process."""
     if not _HAS_PROC:
         return macos_proc.stat(pid)
     try:
@@ -243,7 +260,7 @@ def _proc_stat(pid: int) -> tuple[str, int] | str | None:
         fields = text[text.rindex(")") + 2 :].split()
         return fields[0], int(fields[19])  # fields 3 and 22 of proc(5)
     except (FileNotFoundError, ProcessLookupError):
-        # No such process, or it ended during the read, or this /proc is not of its namespace.
+        # No such process, or it ended during the read, or /proc hides it.
         return _GONE if _signal_says_gone(pid) else None
     except (OSError, ValueError, IndexError):
         return None

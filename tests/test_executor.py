@@ -464,9 +464,9 @@ def test_a_process_reported_gone_is_not_alive(monkeypatch, sleeper):
     assert not executor.pid_alive(pid, None)
 
 
-def _proc_of_another_namespace(monkeypatch):
-    """Every /proc/<pid>/stat is missing, as in a PID namespace that still sees the outer /proc
-    (bwrap --unshare-pid without --proc). Other files open as usual."""
+def _proc_entries_missing(monkeypatch):
+    """Every /proc/<pid>/stat is missing from a /proc taken as this namespace's own, as /proc
+    mounted with hidepid shows another user's process. Other files open as usual."""
     real_open = open
 
     def without_proc(path, *args, **kwargs):
@@ -483,7 +483,7 @@ def test_a_live_worker_whose_proc_entry_is_missing_is_not_taken_for_gone(
 ):
     pid, start = sleeper
     kills = _no_kills(monkeypatch)
-    _proc_of_another_namespace(monkeypatch)
+    _proc_entries_missing(monkeypatch)
     assert executor._proc_stat(pid) is None  # cannot be told, never gone
     assert executor.pid_alive(pid, start)
     now = time.monotonic()
@@ -494,8 +494,40 @@ def test_a_live_worker_whose_proc_entry_is_missing_is_not_taken_for_gone(
 
 
 def test_a_process_that_does_not_exist_is_gone_also_without_its_proc_entry(monkeypatch):
-    _proc_of_another_namespace(monkeypatch)
+    _proc_entries_missing(monkeypatch)
     assert executor._proc_stat(2**31 - 1) == executor._GONE
+
+
+_PROC = os.path.exists("/proc/self/stat")  # Linux; macOS has no /proc
+
+
+@pytest.mark.skipif(not _PROC, reason="no /proc on this system")
+def test_the_proc_of_this_machine_is_its_own():
+    assert executor._own_proc() is True
+
+
+@pytest.mark.skipif(not _PROC, reason="no /proc on this system")
+def test_a_proc_that_names_another_pid_for_this_process_is_not_its_own(monkeypatch):
+    # In a PID namespace that sees the outer /proc, /proc/self is this process's pid out there.
+    monkeypatch.setattr(executor.os, "readlink", lambda path: str(os.getpid() + 1))
+    assert executor._own_proc() is False
+
+
+def test_a_proc_whose_self_link_cannot_be_read_is_not_its_own(monkeypatch):
+    def fails(path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(executor.os, "readlink", fails)
+    assert executor._own_proc() is False
+
+
+@pytest.mark.skipif(not _PROC, reason="a /proc of another namespace is only found on Linux")
+def test_a_proc_of_another_namespace_is_never_read_and_a_live_worker_stays_alive(monkeypatch, sleeper):
+    pid, _ = sleeper
+    monkeypatch.setattr(executor, "_HAS_PROC", False)  # what _own_proc() answers there
+    assert executor._proc_stat(os.getpid()) is None  # cannot be told, never an outer process's start
+    assert executor.process_start(pid) is None  # what a launch records for its worker there
+    assert executor.pid_alive(pid, None)
 
 
 @pytest.mark.parametrize(
