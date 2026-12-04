@@ -212,7 +212,9 @@ async def test_get_job_says_to_run_detect_flares_again_when_the_detection_run_is
         assert refused.is_error and "Call detect_flares again, then test_qpp" in refused.content[0].text
 
 
-_HAS_PROC = os.path.exists("/proc/self/stat")  # Linux; macOS has no /proc
+# Linux with a /proc of this namespace, the one the job's pids and groups are numbered in; macOS
+# has no /proc.
+_HAS_PROC = executor._own_proc()
 
 
 def _process_group(pgid):
@@ -334,10 +336,16 @@ async def test_killing_only_the_worker_during_the_fits_leaves_nothing_that_block
         gate.unlink()
         view = qpp.submit(worker, load_config(), prepared)
         assert view.state in executor.LIVE
-        groups.append(json.loads(status.read_text()).get("pid") if status.is_file() else None)
+        # From the launch record, which submit writes before it returns; status.json may still
+        # say "starting", without a pid.
+        second = json.loads((job / "launch.json").read_text())
+        groups.append(second["pid"])
         final = _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state
                           not in executor.LIVE and executor.read_job(isolated_home, prepared["job_id"]), 900, 0.5)
         assert final and final.state == "done", final
+        assert _wait_for(lambda: not executor.pid_alive(second["pid"], second["proc_start"]), 60)
+        if _wait_for(lambda: _group_ended(second["pid"]), 60):
+            groups.remove(second["pid"])
         assert qpp.find_run(isolated_home, prepared["params"]["qpp_run_id"]) is not None
     finally:
         gate.unlink(missing_ok=True)
@@ -454,7 +462,7 @@ async def test_a_worker_killed_with_its_group_leaves_its_socket_only_in_the_job_
         assert len(sockets) == 1, sockets
         # The pids the semaphores left by the kill can carry: the worker's (seen so far), the fits'.
         killed.update(int(p.name) for p in started.iterdir())
-        if Path("/proc/self/stat").is_file():
+        if _HAS_PROC:
             killed.update(_process_group(pid))
         os.killpg(pid, signal.SIGKILL)  # as at the time limit: the whole job, fork server included
         assert _wait_for(lambda: executor.read_job(isolated_home, prepared["job_id"]).state == "dead", 60)
