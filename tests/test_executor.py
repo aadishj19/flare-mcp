@@ -464,6 +464,40 @@ def test_a_process_reported_gone_is_not_alive(monkeypatch, sleeper):
     assert not executor.pid_alive(pid, None)
 
 
+def _proc_of_another_namespace(monkeypatch):
+    """Every /proc/<pid>/stat is missing, as in a PID namespace that still sees the outer /proc
+    (bwrap --unshare-pid without --proc). Other files open as usual."""
+    real_open = open
+
+    def without_proc(path, *args, **kwargs):
+        if str(path).startswith("/proc/"):
+            raise FileNotFoundError(2, "No such file or directory")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(executor, "_HAS_PROC", True)
+    monkeypatch.setattr(executor, "open", without_proc, raising=False)
+
+
+def test_a_live_worker_whose_proc_entry_is_missing_is_not_taken_for_gone(
+    isolated_home, monkeypatch, late_clock, sleeper
+):
+    pid, start = sleeper
+    kills = _no_kills(monkeypatch)
+    _proc_of_another_namespace(monkeypatch)
+    assert executor._proc_stat(pid) is None  # cannot be told, never gone
+    assert executor.pid_alive(pid, start)
+    now = time.monotonic()
+    assert executor.job_view(write_status(isolated_home, JOB_B, running(pid, start, now, 100))).state == "running"
+    # Past its limit it is left alone too: one that cannot be looked at is never killed blind.
+    assert executor.job_view(_overdue_sleeper(isolated_home, pid, start)).state == "running"
+    assert kills == []
+
+
+def test_a_process_that_does_not_exist_is_gone_also_without_its_proc_entry(monkeypatch):
+    _proc_of_another_namespace(monkeypatch)
+    assert executor._proc_stat(2**31 - 1) == executor._GONE
+
+
 @pytest.mark.parametrize(
     ("last", "state"),
     [

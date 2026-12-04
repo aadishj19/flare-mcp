@@ -228,7 +228,12 @@ def _proc_stat(pid: int) -> tuple[str, int] | str | None:
     The start time is an integer that the system sets once when the process is created: clock
     ticks after boot from /proc on Linux, microseconds from macOS's libproc (macos_proc) where
     there is no /proc. On any other system the answer is always None. None never means gone:
-    a read that failed for another reason says nothing about the process."""
+    a read that failed for another reason says nothing about the process.
+
+    A missing /proc entry alone is not taken as gone. In a PID namespace that still sees the
+    /proc of the outer one (bwrap --unshare-pid without --proc, unshare -p without --mount-proc)
+    /proc/self/stat exists but /proc/<pid>/stat of a live process of this namespace does not. So
+    it is gone only when the signal-0 check also says there is no such process."""
     if not _HAS_PROC:
         return macos_proc.stat(pid)
     try:
@@ -237,10 +242,24 @@ def _proc_stat(pid: int) -> tuple[str, int] | str | None:
         # The command name in field 2 can hold spaces and parentheses, so split after the last ')'.
         fields = text[text.rindex(")") + 2 :].split()
         return fields[0], int(fields[19])  # fields 3 and 22 of proc(5)
-    except (FileNotFoundError, ProcessLookupError):  # no such process, or it ended during the read
-        return _GONE
+    except (FileNotFoundError, ProcessLookupError):
+        # No such process, or it ended during the read, or this /proc is not of its namespace.
+        return _GONE if _signal_says_gone(pid) else None
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _signal_says_gone(pid: int) -> bool:
+    """True only when signal 0 to ``pid`` fails with "no such process". Any other answer is not
+    gone: it succeeding, or failing because the process belongs to another user, says it exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    else:
+        return False
 
 
 def process_start(pid: int) -> int | None:
