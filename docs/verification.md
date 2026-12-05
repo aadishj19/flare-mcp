@@ -11,16 +11,16 @@ works with the MCP Python SDK. These are my notes on what was run and what came 
 scripts are in `spikes/`.
 
 Two rules applied throughout. The pass mark for a test was written down before the test was
-run. And whenever settings had to be chosen, they were chosen on one set of stars or flares
-and then scored a single time on a different set.
+run. Whenever settings had to be chosen, they were chosen on one set of stars or flares and
+then scored a single time on a different set.
 
 ## Setup
 
 AltaiPony is pinned to commit `7acd5af` of its master branch (2026-10-15) and AFINO to tag
 `v1.0`. The AltaiPony release on PyPI (2.1.2, from 2023) installs but no longer imports with
-a current numpy, because its `k2sc` dependency (Aigrain et al. 2016) uses a numpy module that has been removed.
-The master branch has dropped that dependency. It still calls itself 2.1.2, so the commit
-hash is the only thing that identifies it.
+a current numpy, because its `k2sc` dependency (Aigrain et al. 2016) uses a numpy module that
+has been removed. The master branch has dropped that dependency, but it still calls itself
+2.1.2, so the commit hash is the only thing that identifies it.
 
 ```bash
 uv venv --python 3.12 spikes/.envs/master312
@@ -51,9 +51,9 @@ The question here was simply whether AltaiPony recovers flares that someone else
 cataloged. Günther et al. (2020) list individual flares for stars in sectors 1
 and 2 and did not use AltaiPony, so their table is an independent reference.
 
-Settings were tuned on TIC 140045538 in sector 1, which has 92 flares in the catalog.
-`v2_tune.py` tried 36 combinations of the detrending and detection parameters there. The
-chosen combination was then run once on AU Mic in sector 1, which has 46 catalog flares
+To tune the settings, `v2_tune.py` tried 36 combinations of the detrending and detection
+parameters on TIC 140045538 in sector 1, which has 92 flares in the catalog. The chosen
+combination was then run once on AU Mic in sector 1, which has 46 catalog flares
 (`v2_score.py`). A catalog flare counts as recovered if its peak time falls inside a
 detected flare, with two minutes of slack on either side. The pass mark was 80% recovery and
 no more than two detections per day that are absent from the catalog.
@@ -67,8 +67,8 @@ The settings are `detrend(gp_bin_factor=10)` followed by
 `find_flares(N1=3, N2=2, N3=2, max_window=None)` on PDCSAP flux. `N1`, `N2` and `N3` are
 the thresholds of the detection criteria of Chang et al. (2015), which AltaiPony implements.
 
-Some caution is needed with these numbers. About half of the AU Mic detections are not in
-the catalog. On the tuning star six of the eighteen such detections were inspected. Two were
+Some caution is needed with these numbers. About half of the AU Mic detections are not in the
+catalog. On the tuning star, six of the eighteen such detections were inspected. Two were
 clear flares that the catalog lacks, some were two-point bumps barely above the noise, and
 one was a three-hour event that had merged two small spikes. So a detection that is missing
 from the catalog is not necessarily false, but some of them are doubtful. The chosen
@@ -76,8 +76,8 @@ settings are also looser than AltaiPony's defaults, which recovered 90% on the t
 with far fewer of these extra detections.
 
 Two other things came up. AltaiPony merges the peaks of a complex flare into one event, so
-the 46 catalog flares on AU Mic correspond to 27 detections. And one large flare on the
-tuning star was missed because it sits in a stretch of fewer than ten points between data
+the 46 catalog flares on AU Mic correspond to 27 detections. One large flare on the tuning
+star was missed because it sits in a stretch of fewer than ten points between data
 gaps, where AltaiPony does not estimate the noise and therefore cannot detect anything.
 
 At this commit AltaiPony has one detrending mode. `mode="savgol"` and `mode="k2sc"` raise an
@@ -101,7 +101,7 @@ on AU Mic are also found at 20 seconds, and that 80% of the catalog flares on th
 stars are recovered.
 
 Counting extra detections is harder at 20 seconds, because the faster cadence really does
-show more flares. Instead the detector was run on the detrended light curve flipped about
+show more flares. Instead, the detector was run on the detrended light curve flipped about
 its median. Flares only go upward, so whatever is detected in the flipped curve is a false
 alarm. The pass mark was two per day on every light curve.
 
@@ -119,8 +119,8 @@ and lightkurve's default quality mask.
 | Worst single light curve | 0.67 per day | 0.49 per day |
 | Flares reported on AU Mic sector 95 | 91 | 65 |
 
-Both pass. The server uses the stricter one. It loses two of the 47 flares on AU Mic and
-has between five and six times fewer false alarms. On the tuning data the difference was
+Both pass, and the server uses the stricter one, which loses two of the 47 flares on AU Mic
+and has between five and six times fewer false alarms. On the tuning data the difference was
 larger, 149 against 9.
 
 The catalog comparison did not help to choose between settings. All 119 catalog flares
@@ -131,7 +131,7 @@ comparison with the 2-minute data is the one that discriminates.
 
 The flipped-curve test also has a blind spot. A cosmic ray is an upward spike of one or two
 cadences, so it never shows up in the flipped curve. Keeping the impulsive-outlier cadences
-lets such spikes through. On AU Mic in sector 27, six of the 88 detections with the rule's
+lets such spikes through, and on AU Mic in sector 27 six of the 88 detections with the rule's
 choice span three cadences or fewer. This is the main reason for preferring the default
 mask here, even though the same flag removes real flare cadences in the QPP analysis below.
 
@@ -145,14 +145,15 @@ A flare rate means little without knowing which flares the detector can find.
 `v8_completeness.py` adds 480 synthetic flares to the raw light curve of TIC 140045538,
 before detrending, and runs the same settings as above. The flares have the shape of the
 Mendoza et al. (2022) template, which is AltaiPony's default. AltaiPony has its own
-injection and recovery routine (Ilin et al. 2021) but I did not use it. It replaces the error bars with a single constant, and its
-recovery function re-runs the detection with default thresholds instead of the ones in use.
+injection and recovery routine (Ilin et al. 2021), but I did not use it. It replaces the error
+bars with a single constant, and its recovery function re-runs the detection with default
+thresholds instead of the ones in use.
 
 The table gives the fraction of injected flares that were found. Amplitude is in units of
 the point-to-point scatter of the light curve and duration is the full width at half
-maximum.
+maximum, split into three groups of equal size.
 
-| Amplitude / scatter | 2 to 7 min | 7 to 20 min | 20 to 60 min |
+| Amplitude / scatter | 2 to 6.8 min | 6.8 to 19.9 min | 19.9 to 60 min |
 |---|---|---|---|
 | 1 to 2.3 | 3% | 6% | 2% |
 | 2.3 to 5 | 11% | 22% | 41% |
@@ -182,10 +183,10 @@ information criterion (Inglis et al. 2015, 2016). A bump model that is preferred
 than 10 in BIC is taken as a QPP candidate.
 
 AFINO's `analyse_series` returns nothing, prints its results, and always writes to
-`~/afino_repository/`. None of that is usable inside a server. `v4a_afino_driver.py` shows
-that the lower-level `main_analysis` can be called directly for each of the three models and
-returns the fit as a dictionary without printing or writing anything. With a fixed numpy
-seed the output is identical between runs.
+`~/afino_repository/`, none of which is usable inside a server. However, `v4a_afino_driver.py`
+shows that the lower-level `main_analysis` can be called directly for each of the three
+models and returns the fit as a dictionary without printing or writing anything. With a fixed
+numpy seed, the output is identical between runs.
 
 A few details matter when doing this. AFINO expects times in seconds, while TESS light
 curves are in days. Its `prep_series` already normalizes the flux and applies a Hanning
@@ -195,16 +196,15 @@ matplotlib, which writes a font cache to the home directory unless `MPLCONFIGDIR
 
 ## Reproducing the QPP periods of Joshi et al. (2025)
 
-Joshi et al. (2025) report QPPs in 61 flares observed at 20-second
-cadence. If the server calls AFINO correctly it should return the same periods for the same
-flares.
+Joshi et al. (2025) report QPPs in 61 flares observed at 20-second cadence. If the server
+calls AFINO correctly, it should return the same periods for the same flares.
 
 The procedure of that analysis is as follows. The windows are described in the paper, and
-the remaining details come from its code and its first author. For each flare, tau is half the flare duration.
-Four windows are analyzed, namely the flare itself and the same window with its end extended
-by one, two and three tau. The start is never moved. The PDCSAP flux in each window goes to
-AFINO with its three standard models and default limits, without detrending. The reported
-result is the shortest window that gives a detection.
+the remaining details come from its code and its first author. For each flare, four windows
+are analyzed, namely the flare itself and the same window with its end extended by one, two
+and three tau, where tau is half the flare duration. The start is never moved. The PDCSAP
+flux in each window goes to AFINO with its three standard models and default limits, without
+detrending. The reported result is the shortest window that gives a detection.
 
 I split the 61 flares into 21 for working out the details and 40 for testing, before running
 anything. `v4b_tune.py` used the 21 to settle what the paper leaves open, and `v4b_score.py`
@@ -222,15 +222,21 @@ Changing the random seed moved the BIC difference by up to 7 for some windows, a
 or dropping a single point at the edge of a window moved it by up to 3. The server therefore
 fits each window with several seeds and marks a result as marginal when the seeds disagree.
 
+The reproduction above counted a detection when the bump model was preferred over the power
+law by more than 10 in BIC and over the broken power law by any margin. The server uses the
+BIC threshold of Inglis et al. (2016) against both other models, so the bump model must be
+preferred over each by more than 10.
+
 Getting the numbers to match needed one thing I had not expected. lightkurve 2.6.0 changed
 what `quality_bitmask="default"` means for TESS and now also removes cadences flagged as
 impulsive outliers. The published values only reproduce with the default of versions 2.0 to
 2.5, which is bitmask 175. Some of the cadences that the new default removes lie within the
 first minute of a flare. The server sets the bitmask explicitly for this reason.
 
-The original analysis standardized the flux in each window before passing it to AFINO. This turns out to
-be unnecessary, since the power spectrum is identical with the raw flux. It can also fail.
-In one window the mean of the standardized flux was exactly zero and AFINO divided by it.
+The original analysis standardized the flux in each window before passing it to AFINO. This
+turns out to be unnecessary, since the power spectrum is identical with the raw flux. It can
+also fail, as in one window where the mean of the standardized flux was exactly zero and
+AFINO divided by it.
 
 In most of the fits at least one parameter ended on a limit, and in 33 of the 84 windows of
 the first group it was the width of the Gaussian. Seven of those flares are listed with a
@@ -269,7 +275,7 @@ output at startup. When the client closes, the SDK kills the whole process group
 server after two seconds, and the worker only survives because it runs in its own session.
 Errors need to be raised as `ToolError`, otherwise the client only sees a generic message.
 
-There was also an accident worth recording. One scoring run crashed because it opened a
+There was also an accident worth recording, when one scoring run crashed because it opened a
 light curve that another run was still downloading into the same directory. Downloads
 therefore need a lock, and a file should only appear under its final name once it is
 complete.
@@ -288,14 +294,15 @@ These were measured on a 16-core desktop.
 | AFINO, three models on one window | about 45 s |
 | Completeness run on one sector, 2-minute | about 10 min |
 
-The AFINO time was measured with the linear-algebra library using all cores. The server limits
-each fit to one thread, and the three models on one window then take less than a second. A QPP
-test with five seeds on four windows took about 5 seconds on 8 worker processes.
+The AFINO time was measured with the linear-algebra library using all cores. However, the
+server limits each fit to one thread, and the three models on one window then take less than
+a second. A QPP test with five seeds on four windows took about 5 seconds on 8 worker
+processes.
 
 ## What has not been tested
 
 The false-alarm rate of the QPP procedure was not measured. The server makes a published
-method available and does not try to validate it. In particular I did not run the procedure
+method available and does not try to validate it. In particular, I did not run the procedure
 on the flares of Joshi et al. (2025) that have no QPP, so the reproduction above only shows
 that the published detections come back as detections.
 
@@ -329,6 +336,9 @@ Feinstein, A. D., Montet, B. T., & Ansdell, M. 2020b, JOSS, 5, 2347,
 
 Gilbert, E. A., Barclay, T., Quintana, E. V., et al. 2022, AJ, 163, 147,
 [ADS](https://ui.adsabs.harvard.edu/abs/2022AJ....163..147G)
+
+Ginsburg, A., Sipőcz, B. M., Brasseur, C. E., et al. 2019, AJ, 157, 98,
+[ADS](https://ui.adsabs.harvard.edu/abs/2019AJ....157...98G)
 
 Günther, M. N., Zhan, Z., Seager, S., et al. 2020, AJ, 159, 60,
 [ADS](https://ui.adsabs.harvard.edu/abs/2020AJ....159...60G)
