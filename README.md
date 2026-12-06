@@ -1,93 +1,68 @@
 # flare-mcp
 
-flare-mcp is an MCP server being built so that you can study stellar flares and
-quasi-periodic pulsations (QPPs) in TESS light curves by asking an AI assistant, without
-writing the analysis pipeline yourself and without the assistant making up the numbers. Every
-number is computed by a published library (AltaiPony, AFINO, lightkurve), except a few that
-the server works out from a library's output and labels as its own. The first three steps
-are in place: give the assistant a star and it lists the TESS light curves that exist for it,
-it can search one of them for flares, and it can test one of those flares for a QPP.
+[![tests](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml) ![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Before any server code was written, the libraries were checked on real TESS data, and those
-checks are written up in [`docs/verification.md`](docs/verification.md). The tools so far are
-`find_observations`, `detect_flares`, `test_qpp` and `get_job`. Completeness estimates are
-planned but not written yet.
+flare-mcp is an MCP server for studying stellar flares and quasi-periodic pulsations (QPPs) in
+TESS light curves by asking an AI assistant, without writing the analysis pipeline yourself.
+Flares are detected by AltaiPony and QPPs are detected by AFINO. Every number is computed by a
+published library, except those that the server works out from a library's output and labels
+as its own.
 
-`find_observations` takes a TIC id such as `TIC 441420236` or a star name such as `AU Mic`,
-and lists the TESS light curves of that star with sector, cadence, pipeline, year and file
-name. It downloads nothing. To resolve a name, the tool looks it up in the TESS Input Catalog
-at MAST and accepts it only if exactly one star lies within one arcsecond of the position
-MAST gives for it. Otherwise, the tool asks for the TIC id. Since the match is by position
-only, a cluster or a multiple system may come out as one arbitrary member, so for those the
-TIC id should be given. Only light curves of that one star are listed, so the light curves of
-a neighbor never appear. The server analyzes only the SPOC light curves at 20-second and
-2-minute cadence. Full-frame-image products and other pipelines are listed but marked as not
-analyzable. An archive search takes 11 to 12 seconds, so a search that found light curves is
-kept for seven days in `~/.flare-mcp`. An empty answer is not kept. The `FLARE_MCP_HOME`
-environment variable moves that folder.
+Version `0.1.0.dev0` has seven tools and is installed from GitHub.
 
-`detect_flares` takes a star, a sector and a cadence of 20 or 120 seconds and searches that
-SPOC light curve for flares. Every step is a call into a published library. lightkurve reads
-the file, removes the cadences flagged by quality bitmask 17087 (the default mask of
-lightkurve 2.6.0) and drops cadences without flux or flux uncertainty. AltaiPony then
-detrends the PDCSAP flux and finds the flares. The start and stop time, duration, amplitude
-and equivalent duration with its error come unchanged from the flare table of AltaiPony.
-Three numbers are computed by flare-mcp from the AltaiPony output: the peak time, the peak
-signal-to-noise and the number of cadences in the flare. The result marks them as such and
-gives the formula for each.
+## An example
 
-The default settings are the ones scored in `docs/verification.md`. At 2-minute cadence, they
-recovered 45 of the 46 cataloged flares on AU Mic in sector 1. At 20-second cadence, they
-found 43 of the 47 flares that the 2-minute data show on AU Mic in sector 95. At 20-second
-cadence, AltaiPony searches for flares in windows of up to 60 cadences, and in that mode it
-does not use the N2 threshold. Hence, N2 cannot be changed there. A flare from a neighboring
-star in the same aperture cannot be ruled out, and every result carries that warning.
+The call `detect_flares(target="AU Mic", sector=27, cadence=20)` searches the 20-second light
+curve of AU Mic in sector 27 for flares. The first call took longer than the default wait of
+20 seconds and answered with a job id, and the result that `get_job` then returned starts like
+this.
 
-The answer is kept short and lists the ten flares with the largest equivalent duration. The
-full flare table, the detrended light curve, an overview plot and close-ups of the five
-largest flares are saved under `~/.flare-mcp/runs/`. The close-ups show the raw flux, the
-background and the quality flags, so that an instrumental artifact may be recognized. Each
-run also stores a record of every library call, with the arguments passed and the library
-defaults in effect.
+```text
+AltaiPony found 65 flares in TIC 441420236, sector 27, 20 s cadence, in the 100445 cadences left after cleaning. The 10 with the largest equivalent duration are listed. Run id bae921af31415c15.
+flare 54: 2056.817381 to 2056.998862 BTJD, 261.3 min, ampl 0.03018, ED 78.7 +- 0.14 s, peak* 2056.917612, S/N* 72.2, cadences* 783
+flare 46: 2053.416210 to 2053.487738 BTJD, 103.0 min, ampl 0.04162, ED 46.02 +- 0.066 s, peak* 2053.429404, S/N* 135, cadences* 310
+flare 5: 2037.662197 to 2037.741366 BTJD, 114.0 min, ampl 0.04333, ED 34.65 +- 0.1 s, peak* 2037.675392, S/N* 68.5, cadences* 343
+flare 16: 2042.473437 to 2042.540569 BTJD, 96.7 min, ampl 0.02567, ED 18.06 +- 0.018 s, peak* 2042.485243, S/N* 459, cadences* 290
+flare 56: 2057.786595 to 2057.844234 BTJD, 83.0 min, ampl 0.02929, ED 17.34 +- 0.088 s, peak* 2057.800021, S/N* 46, cadences* 250
+flare 49: 2054.265288 to 2054.336816 BTJD, 103.0 min, ampl 0.007986, ED 16.44 +- 0.13 s, peak* 2054.293298, S/N* 19.9, cadences* 309
+flare 42: 2051.431010 to 2051.491659 BTJD, 87.3 min, ampl 0.008301, ED 13.97 +- 0.091 s, peak* 2051.444668, S/N* 38.2, cadences* 262
+flare 57: 2058.227105 to 2058.293309 BTJD, 95.3 min, ampl 0.008873, ED 12.46 +- 0.028 s, peak* 2058.241688, S/N* 148, cadences* 287
+flare 62: 2059.535671 to 2059.580810 BTJD, 65.0 min, ampl 0.01453, ED 9.484 +- 0.12 s, peak* 2059.547708, S/N* 20.9, cadences* 196
+flare 59: 2058.824096 to 2058.866689 BTJD, 61.3 min, ampl 0.01409, ED 8.6 +- 0.11 s, peak* 2058.838680, S/N* 23.8, cadences* 182
+Start, stop, amplitude (ampl_rec) and equivalent duration (ED, ed_rec) come from AltaiPony's flare table; the duration is AltaiPony's dur converted from days to minutes. * Computed by flare-mcp, not by a library: tpeak = time of the highest detrended flux from istart to istop (BTJD); peak_snr = max of (detrended_flux - it_med) / detrended_flux_err from istart to istop; n_cadences = istop - istart + 1. All rounded here; flares.csv has every value at full precision, dur in days.
+Warning: 'AU Mic' was matched by position only. MAST turned the name into sky coordinates, and TIC 441420236 is the only catalog star within 1 arcsec of them. For a cluster or a multiple system this can be one arbitrary member, so give the TIC id directly for those.
+Warning: A flare from a neighboring star in the same photometric aperture is not ruled out: flare-mcp does not check which star in the aperture flared.
+Warning: Equivalent durations of long flares are underestimated, because the detrending removes part of the flare. In an injection test on one star at 2-minute cadence, about 94% of the injected flux survived for the shortest flares and only about 57% for the longest, which had a full width at half maximum of 20 to 60 minutes. This was not measured at 20-second cadence.
+Note: At 20 s cadence max_window is set (60 cadences), and with a maximum window AltaiPony's window detector does not use N2. N2=2 is passed as in the scored settings, but it has no effect.
+[...]
+```
 
-The first call for a sector searches the archive (11 to 12 seconds), downloads the light
-curve and runs the detection (4 to 9 seconds). If the work is not done within 20 seconds, the
-tool answers with a job id and `get_job` collects the result later. The analysis runs on your
-own computer and keeps going if the assistant is closed. It uses none of your AI usage while
-it runs, so the cheap way is to ask for the result once, later, rather than have the
-assistant check again and again. Asking again for the same light curve with the same settings
-returns the stored result.
+The reply goes on with the data file, the library calls and versions, and the saved files. One
+of those files is the plot below.
 
-`test_qpp` takes one flare of a 20-second `detect_flares` run and tests it for a stationary
-QPP with AFINO. To reach short periods, the 20-second cadence is required. At 2-minute cadence
-the shortest resolvable period is 240 seconds, while the bump model of AFINO stops near 300
-seconds, so a 2-minute run is refused. lightkurve rereads the light curve of the detection
-run with quality bitmask 175 (the default mask of lightkurve 2.0 to 2.5), and the raw PDCSAP
-flux goes to AFINO without detrending. AFINO then fits its three models to the power spectrum
-of each window: a power law, a power law with a Gaussian bump and a broken power law.
+![Light curve of AU Mic in TESS sector 27 with the detected flares](docs/img/au-mic-s27-20s-overview.png)
 
-The procedure around the fits is not part of AFINO, and every result declares it. The four
-windows follow Joshi et al. (2025): the flare itself, and the same window with its end
-extended by one, two and three times half the flare duration. The start and stop of the flare
-are the ones AltaiPony found, so the windows may differ from those of a study with its own
-flare catalog. One fit passes when the bump model is better than both other models by more
-than 10 in BIC, following Inglis et al. (2016), and its period lies within the range the
-window can resolve. Since AFINO starts each fit from random guesses, every window is fitted
-with five seeds by default. The window is a stationary QPP candidate when every seed passes,
-marginal when only some do and inconclusive when none does. A window with fewer than 13
-cadences, with a missing cadence or not covered by the light curve is not fitted, and it is
-reported as having insufficient data.
+Overview plot of run `bae921af31415c15`. Panel (a) shows the PDCSAP flux with the detrending
+model. Panel (b) shows the detrended flux, with the detected flares shaded and their peaks
+marked.
 
-The result gives the verdict of the flare, and the period and the width of the spectral peak
-for the shortest window with that verdict. An inconclusive flare has no period to report. The
-result also lists the BIC differences and the goodness-of-fit probability that AFINO reports
-for each fit. Inglis et al. (2016) do not classify a model whose probability is below 0.01.
-The server reports that probability and warns when it is low, but it does not apply the rule.
-The false-alarm rate of this procedure was not measured here. Hence, a candidate is not a
-confirmed QPP. Each fit runs with one thread of the linear-algebra library, so the result
-does not depend on the number of processor cores. `test_qpp` runs as a background job, and a
-repeated request returns the stored result. With five seeds, a job took about 5 seconds on 8
-worker processes for each of the two flares it was checked on.
+The assistant receives this text, with a screen-size copy of the plot when one could be made,
+and words its own answer from them.
+
+## Tools
+
+| Tool | What it does | Computed by |
+| --- | --- | --- |
+| `find_observations` | Lists the TESS light curves that exist for one star and downloads nothing | lightkurve (archive search at MAST) and astroquery (name lookup in the TESS Input Catalog) |
+| `detect_flares` | Finds flares in one TESS light curve of one star and returns a flare table | lightkurve and AltaiPony, with three numbers derived by flare-mcp |
+| `test_qpp` | Tests one flare of a 20-second `detect_flares` run for a stationary QPP | AFINO, with windows and verdicts by flare-mcp |
+| `estimate_completeness` | Adds synthetic flares to the light curve of a `detect_flares` run and reports the fraction recovered against amplitude and duration | AltaiPony (flare shape, detection, matching) and astropy (intervals), with flare-mcp's own injection |
+| `rank_flare_rates` | Ranks stars by their rate of flares at or above an equivalent-duration floor that you choose, counting only the sectors that pass an injection test at that floor | lightkurve, AltaiPony and astropy (intervals), with flare-mcp's own counting and pooling |
+| `survey_flares` | Detects flares in the SPOC light curves of a list of stars at one cadence and returns tables of raw counts, with an optional QPP test of the largest flares | as `detect_flares`, and as `test_qpp` when QPP tests are asked for at 20-second cadence, with flare-mcp's own counting |
+| `get_job` | Reports the state of a job that another tool started, with its result when it is done | nothing computed |
+
+What each tool takes and returns, and which of its steps are flare-mcp's own, is described in
+[`docs/tools.md`](docs/tools.md).
 
 ## Installing
 
@@ -129,6 +104,30 @@ this form.
 The test server described in `docs/verification.md` worked in Claude Code 2.1.332 and Codex
 CLI 0.170.0. Other clients have not been tried.
 
+## How the numbers are made
+
+AltaiPony and AFINO are installed at fixed commits. A detection run stores a record of the
+library calls that read, clean, detrend and search the light curve, with the arguments passed.
+A ranking or a survey stores its detections as ordinary runs with their own run ids. A number
+that flare-mcp derives from a library's output is marked as its own and comes with its formula.
+The detection settings were scored on light curves not used for tuning. The AFINO calls
+and the windows were checked by reproducing the published periods of Joshi et al. (2025) on
+flares held back for testing, with the flare boundaries of that paper. Both checks are written
+up in
+[`docs/verification.md`](docs/verification.md), and the steps of each tool are described in
+[`docs/tools.md`](docs/tools.md).
+
+## What it does not do
+
+flare-mcp works only with TESS data, and it analyzes only the SPOC light curves at 20-second
+and 2-minute cadence. The false-alarm rate of the QPP procedure was not measured, so a QPP
+candidate is not a confirmed QPP. A flare from a neighboring star in the same aperture cannot
+be ruled out. The counts of `survey_flares` are raw and are not meant for comparing stars,
+which is what `rank_flare_rates` does.
+
+flare-mcp was developed on Linux. The offline tests also run on macOS in CI, where a failure
+does not block a merge. Windows has not been tried.
+
 ## Tests
 
 `uv run pytest` runs the tests that need no network. `uv run pytest -m remote` runs the ones
@@ -141,9 +140,12 @@ The test scripts were written with AI assistance and checked by the author.
 Flare detection uses AltaiPony (Ilin 2021; Ilin et al. 2021) and the QPP test uses AFINO
 (Inglis et al. 2015, 2016), with the windows of Joshi et al. (2025). The archive is searched
 with lightkurve (Lightkurve Collaboration 2018), and the light curves are also read with it.
+Star names are looked up with astroquery (Ginsburg et al. 2019).
 The data are TESS (Ricker et al. 2015) light curves from the SPOC pipeline (Jenkins et al.
 2016), and stars are identified by their number in the TESS Input Catalog (Stassun et al.
-2019). The full references are in `docs/verification.md`.
+2019). The intervals on recovery fractions and flare rates come from astropy (Astropy
+Collaboration 2022), and the synthetic flares follow the flare template of Mendoza et al.
+(2022). The full references are in `docs/verification.md`.
 
 ## License
 
