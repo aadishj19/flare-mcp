@@ -447,6 +447,55 @@ def test_a_plot_that_fails_for_another_reason_is_still_a_warning(templates, isol
     assert not (isolated_home / "runs" / qrid / f"{stems[0].name}.pdf").exists()
 
 
+def test_the_window_plot_legend_stays_above_the_panel_in_every_saved_file(tmp_path, monkeypatch):
+    """Two columns of 'stationary QPP candidate' are wider than one journal column, and text is
+    wider at 150 and 300 dpi than at the figure's own 100 dpi, so a legend that fits there narrowly
+    can be too wide in the files."""
+    from matplotlib.backends.backend_pdf import FigureCanvasPdf
+
+    from flare_mcp import plots
+
+    placed, rows = [], []
+    real = plots._save
+
+    def save(fig, *args, **kwargs):  # the figure as each file is saved, before it is written and closed
+        canvas, dpi = fig.canvas, fig.dpi
+        ax = fig.axes[0]
+        for resolution in ("pdf", 150, 300):
+            if resolution == "pdf":
+                FigureCanvasPdf(fig)  # 72 dpi, with the PDF backend's own text widths
+            else:
+                fig.set_canvas(canvas)
+                fig.set_dpi(resolution)
+            fig.draw_without_rendering()
+            legend, panel = ax.get_legend().get_window_extent(), ax.get_window_extent()
+            placed.append(legend.x1 <= panel.x1 and legend.y0 >= panel.y1 and legend.y1 <= fig.bbox.y1)
+        rows.append(len({round(text.get_window_extent().y0) for text in ax.get_legend().get_texts()}))
+        fig.set_canvas(canvas)
+        fig.set_dpi(dpi)
+        return real(fig, *args, **kwargs)
+
+    monkeypatch.setattr(plots, "_save", save)
+    t = np.arange(1500.0, 1500.5, 20 / DAY)
+    shape = 1.0 + 0.2 * np.exp(-np.clip(t - 1500.2, 0.0, None) / 0.01) * (t >= 1500.2)
+    cases = (
+        (1000.0, [procedure.CANDIDATE, procedure.CANDIDATE, procedure.MARGINAL, procedure.INCONCLUSIVE]),
+        (1000.0, [procedure.INSUFFICIENT] * 4),
+        # Six-digit flux ticks leave a panel only a little narrower than this legend in two columns.
+        (123456.0, [procedure.INCONCLUSIVE] * 3 + [procedure.INSUFFICIENT]),
+        # Two columns fit here in the PDF and at 300 dpi, but not in the 150 dpi preview.
+        (1000.0, [procedure.INCONCLUSIVE, procedure.MARGINAL, procedure.MARGINAL, procedure.INSUFFICIENT]),
+        (1000.0, [procedure.MARGINAL] * 4),
+    )
+    for level, verdicts in cases:
+        windows = [{"tau": i, "start_btjd": 1500.2, "end_btjd": 1500.2 + 0.02 * 2**i, "verdict": v}
+                   for i, v in enumerate(verdicts)]
+        plots.qpp_windows(tmp_path / "windows", time=t, flux=level * shape, windows=windows, description="a test",
+                          preview=True)
+    assert placed == [True] * 3 * len(cases)
+    assert rows[-1] == 3  # four short verdicts keep two columns: three rows for five entries
+
+
 # ---- requests ----
 
 

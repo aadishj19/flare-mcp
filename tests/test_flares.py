@@ -351,9 +351,12 @@ def test_a_run_is_not_reused_once_its_data_file_or_any_listed_file_is_gone(archi
 
 
 def test_the_run_folder_files(archive, isolated_home, tmp_path, monkeypatch):
+    import matplotlib
     from matplotlib.image import imread
 
     monkeypatch.setattr(flares, "MAX_CLOSEUPS", 5)
+    # As a user's matplotlibrc could set it: the figures must still come out at their own size.
+    monkeypatch.setitem(matplotlib.rcParams, "savefig.bbox", "tight")
     archive["add"](120)
     prepared, result = detect(tmp_path, 120)
     rid = prepared["params"]["run_id"]
@@ -361,21 +364,89 @@ def test_the_run_folder_files(archive, isolated_home, tmp_path, monkeypatch):
     closeups = sorted(n for n in names if n.startswith("closeup"))
     assert closeups == sorted(f"closeup_flare{r['flare']}.{ext}" for r in result["top_flares"] for ext in ("pdf", "png"))
     assert sorted(p.name for p in (isolated_home / "runs" / rid).iterdir()) == sorted(names)
-    for stem in ("overview", closeups[0].removesuffix(".pdf")):
+    # The overview at the full A&A page width, a close-up at one column, both at 300 dpi.
+    for stem, width_mm in (("overview", 180), (closeups[0].removesuffix(".pdf"), 88)):
         png = imread(isolated_home / "runs" / rid / f"{stem}.png")
-        assert abs(png.shape[1] - round(88 / 25.4 * 300)) <= 2  # one A&A column at 300 dpi
+        assert abs(png.shape[1] - round(width_mm / 25.4 * 300)) <= 2
+        if stem == "overview":
+            assert abs(png.shape[0] - round(85 / 25.4 * 300)) <= 2
         assert (png[..., :3] < 0.9).mean() > 0.01  # not blank
         pdf = (isolated_home / "runs" / rid / f"{stem}.pdf").read_bytes()
         assert pdf.startswith(b"%PDF") and len(pdf) > 10_000
         assert rid.encode() in pdf  # the run id is in the file metadata
     preview = imread(isolated_home / "runs" / rid / "overview_preview.png")
-    assert max(preview.shape[:2]) <= 1000 and abs(preview.shape[1] - round(88 / 25.4 * 150)) <= 2
+    dpi = min(150, 1000 / (180 / 25.4))  # capped so the long side, the width here, fits in 1000 px
+    assert max(preview.shape[:2]) <= 1000 and abs(preview.shape[1] - round(180 / 25.4 * dpi)) <= 2
     note =(isolated_home / "runs" / rid / "flares_columns.txt").read_text()
     for definition in derived.DEFINITIONS.values():
         assert definition["expression"] in note
     stored = json.loads((isolated_home / "runs" / rid / "provenance.json").read_text())
     assert stored == result["provenance"]
     assert [p.name for p in (isolated_home / "runs").iterdir() if p.name.startswith(".") and p.name != ".locks"] == []
+
+
+def _letters_and_legends(fig):
+    """Each panel's letter and legend as drawn: their window extents, the letter's first."""
+    fig.draw_without_rendering()
+    return [(next(t for t in ax.texts if t.get_text().startswith("(")).get_window_extent(),
+             ax.get_legend().get_window_extent()) for ax in fig.axes]
+
+
+def test_no_legend_covers_its_panel_letter(tmp_path, monkeypatch):
+    from flare_mcp import plots
+
+    drawn, rows = [], []
+    real = plots._save
+
+    def save(fig, *args, **kwargs):  # the figure as drawn, before it is written and closed
+        drawn.extend(_letters_and_legends(fig))
+        # The heights of the last panel's legend entries: one height is one row.
+        rows.append([round(text.get_window_extent().y0) for text in fig.axes[-1].get_legend().get_texts()])
+        return real(fig, *args, **kwargs)
+
+    monkeypatch.setattr(plots, "_save", save)
+    rng = np.random.default_rng(0)
+    t = np.linspace(1500.0, 1527.0, 5000)
+    flux = 1000.0 + rng.normal(0.0, 5.0, t.size)
+    plots.overview(tmp_path / "overview", time=t, flux=flux, model=np.full(t.size, 1000.0), detrended=flux / 1000.0,
+                   median=np.ones(t.size), flares=[{"tstart": 1510.0, "tstop": 1510.1, "tpeak": 1510.02}],
+                   description="a test")
+    quality = np.where((t > 1510.03) & (t < 1510.04), 1024, 0)
+    plots.closeup(tmp_path / "closeup", time=t, pdcsap=flux, sap=flux, background=flux / 50, quality=quality,
+                  kept=quality == 0, quality_bitmask=175 | 1024, tstart=1510.0, tstop=1510.1, description="a test")
+    # One column with the overview's three long labels in one panel: the legend did not fit beside the letter.
+    preset = plots.JOURNALS[plots.DEFAULT_JOURNAL]
+    with plots.plt.rc_context(plots._style(preset)):
+        fig, ax = plots._figure(preset, 60, 1)
+        ax.plot(t, flux / 1000.0, ".", label="detrended flux")
+        ax.plot(t, np.ones(t.size), "--", label="iterative median")
+        ax.plot([1510.02], [1.02], "v", label="flare peak")
+        ax.set_ylabel("Detrended flux (relative)")
+        canvas, dpi = fig.canvas, fig.dpi
+        plots._label(ax, "(b)", preset, preview=False)
+        assert fig.canvas is canvas and fig.dpi == dpi  # the measurement at each saved resolution is undone
+        drawn.extend(_letters_and_legends(fig))
+        plots.plt.close(fig)
+    assert len(drawn) == 2 + 4 + 1
+    for letter, legend in drawn:
+        assert letter.x1 < legend.x0
+    assert len(rows[0]) == 3 and len(set(rows[0])) == 1  # at the full page width, all three in one row
+
+
+def test_a_user_default_file_format_does_not_stop_a_figure(tmp_path, monkeypatch):
+    """matplotlib measures text with the renderer of rcParams["savefig.format"]; pgf runs LaTeX,
+    which is not on the PATH here."""
+    import matplotlib
+
+    from flare_mcp import plots
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    t = np.linspace(1500.0, 1527.0, 2000)
+    with matplotlib.rc_context({"savefig.format": "pgf"}):
+        written = plots.overview(tmp_path / "overview", time=t, flux=np.ones(t.size), model=np.ones(t.size),
+                                 detrended=np.ones(t.size), median=np.ones(t.size), flares=[], description="a test")
+    assert [p.name for p in written] == ["overview.pdf", "overview.png", "overview_preview.png"]
+    assert all(p.stat().st_size > 0 for p in written)
 
 
 def test_a_figure_that_fails_does_not_cost_the_run(archive, isolated_home, tmp_path, monkeypatch):
@@ -447,6 +518,24 @@ def test_a_figure_that_fails_for_another_reason_is_still_a_warning(archive, isol
     assert expected in result["warnings"]
     assert flares.find_run(isolated_home, rid) == result
     assert not (isolated_home / "runs" / rid / f"{stems[0].name}.pdf").exists()
+
+
+def test_a_figure_that_fails_while_it_is_drawn_is_closed(tmp_path, monkeypatch):
+    """A long-lived worker would otherwise keep every failed figure open."""
+    from flare_mcp import plots
+
+    def broken(*args, **kwargs):
+        raise ValueError("measurement")
+
+    monkeypatch.setattr(plots, "_fits_as_saved", broken)
+    open_before = plots.plt.get_fignums()
+    t = np.linspace(1500.0, 1527.0, 2000)
+    failed = []
+    written = plots.attempt(failed, "the overview", tmp_path / "overview", lambda: plots.overview(
+        tmp_path / "overview", time=t, flux=np.ones(t.size), model=np.ones(t.size), detrended=np.ones(t.size),
+        median=np.ones(t.size), flares=[], description="a test"))
+    assert written == [] and failed == ["the overview"]
+    assert plots.plt.get_fignums() == open_before
 
 
 def _pillow_error(status):
