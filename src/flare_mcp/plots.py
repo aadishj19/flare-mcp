@@ -3,7 +3,8 @@
 Figures plot library outputs only (lightkurve's light curve, AltaiPony's detrended flux,
 model, iterative median and flare table) plus the declared peak time from derived.py and the
 declared recovery table of completeness_procedure.py. One
-style for all of them: the width of one journal column, labeled axes with units, the
+style for all of them: the width of one journal column (the overview, which spans a whole
+sector, the full page width), labeled axes with units, the
 Okabe and Ito color-blind-safe palette with every color backed by a marker or line style,
 nothing that is only in a title, and each figure saved as a vector PDF and a PNG with the run
 id in the file metadata.
@@ -18,6 +19,7 @@ from pathlib import Path  # noqa: E402
 
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+from matplotlib.backends.backend_pdf import FigureCanvasPdf  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
 from flare_mcp import failures  # noqa: E402
@@ -36,10 +38,12 @@ class Journal:
     font_size_pt: float
     line_width_pt: float
     png_dpi: int
+    page_width_mm: float
 
 
-# Astronomy & Astrophysics prints one column 88 mm wide; figure text near the 9 pt body text.
-JOURNALS = {"aa": Journal("Astronomy & Astrophysics", 88.0, 8.0, 0.6, 300)}
+# Astronomy & Astrophysics prints a column 88 mm wide and a full-width figure 180 mm wide; figure
+# text near the 9 pt body text.
+JOURNALS = {"aa": Journal("Astronomy & Astrophysics", 88.0, 8.0, 0.6, 300, 180.0)}
 DEFAULT_JOURNAL = "aa"
 
 
@@ -58,17 +62,23 @@ def _style(journal: Journal) -> dict:
         "ytick.right": True,
         "legend.frameon": False,
         "pdf.fonttype": 42,  # TrueType: text stays text in the PDF
+        # The whole figure, so a user's matplotlibrc with "tight" cannot change the size of the files.
+        "savefig.bbox": "standard",
+        # The figure's own canvas measures text with the renderer of this format: Agg, whatever a matplotlibrc says.
+        "savefig.format": "png",
     }
 
 
-def _figure(journal: Journal, height_mm: float, rows: int):
-    width = journal.column_width_mm / MM_PER_INCH
+def _figure(journal: Journal, height_mm: float, rows: int, wide: bool = False):
+    width = (journal.page_width_mm if wide else journal.column_width_mm) / MM_PER_INCH
     return plt.subplots(rows, 1, figsize=(width, height_mm / MM_PER_INCH), sharex=True, layout="constrained")
 
 
 # A screen-size copy of a figure for showing in a chat: the same figure at a lower resolution.
 PREVIEW_DPI = 150
 PREVIEW_SUFFIX = "_preview.png"
+# The longest side of a preview in pixels: the chat shows it whole, and a larger image costs the user more.
+PREVIEW_MAX_PX = 1000
 
 
 def _save(fig, stem: Path, description: str, journal: Journal, preview: bool = False) -> list[Path]:
@@ -79,19 +89,64 @@ def _save(fig, stem: Path, description: str, journal: Journal, preview: bool = F
     written = [pdf, png]
     if preview:
         small = stem.with_name(stem.name + PREVIEW_SUFFIX)
-        fig.savefig(small, dpi=PREVIEW_DPI, metadata={"Title": description, "Description": description})
+        fig.savefig(small, dpi=_preview_dpi(fig), metadata={"Title": description, "Description": description})
         written.append(small)
     plt.close(fig)
     return written
 
 
-def _label(ax, text: str) -> None:
-    """Panel letter and legend in a row above the panel, where they cannot hide data."""
-    ax.text(0.0, 1.02, text, transform=ax.transAxes, va="bottom", ha="left")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(
-            loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=3, borderaxespad=0.1, handlelength=1.5, columnspacing=1.0
-        )
+def _preview_dpi(fig) -> float:
+    """PREVIEW_DPI, or less if the preview's longest side would be more than PREVIEW_MAX_PX."""
+    return min(PREVIEW_DPI, PREVIEW_MAX_PX / max(fig.get_size_inches()))
+
+
+def _fits_as_saved(fig, check, journal: Journal, preview: bool) -> bool:
+    """Whether ``check()`` holds on the figure laid out as each of its files is saved: the PDF, with
+    the PDF backend's own text widths, the PNG at the journal's dpi and, with ``preview``, the
+    preview. Font hinting makes text wider or narrower at each resolution, so one is not enough."""
+    canvas, dpi = fig.canvas, fig.dpi
+    try:
+        for resolution in ["pdf", journal.png_dpi] + ([_preview_dpi(fig)] if preview else []):
+            if resolution == "pdf":
+                FigureCanvasPdf(fig)  # it draws at 72 dpi, as when the PDF is saved
+            else:
+                fig.set_canvas(canvas)
+                fig.set_dpi(resolution)
+            fig.draw_without_rendering()  # runs the constrained layout, which places the panel
+            if not check():
+                return False
+        return True
+    finally:
+        fig.set_canvas(canvas)
+        fig.set_dpi(dpi)
+
+
+def _legend(ax, most: int, fits, journal: Journal, preview: bool, **kwargs) -> None:
+    """The legend with the most columns, up to ``most``, for which ``fits(legend)`` holds in every
+    file of the figure (``preview`` as given to _save), and one column if none does. Call it once
+    the figure's data and axis labels are in place: the room for the legend depends on the width
+    the layout gives the panel."""
+    for ncol in range(min(len(ax.get_legend_handles_labels()[0]), most), 0, -1):
+        legend = ax.legend(ncol=ncol, **kwargs)
+        if ncol == 1 or _fits_as_saved(ax.figure, lambda: fits(legend), journal, preview):
+            return
+
+
+# The least space between a panel letter and the legend beside it, in points, in every saved file.
+_LABEL_GAP_PT = 3
+
+
+def _label(ax, text: str, journal: Journal, preview: bool) -> None:
+    """Panel letter and legend in a row above the panel, where they cannot hide data. The legend
+    takes the most columns, up to three, that leave it clear of the letter."""
+    letter = ax.text(0.0, 1.02, text, transform=ax.transAxes, va="bottom", ha="left")
+
+    def clear(legend) -> bool:
+        gap = _LABEL_GAP_PT * ax.figure.dpi / 72
+        return legend.get_window_extent().x0 >= letter.get_window_extent().x1 + gap
+
+    _legend(ax, 3, clear, journal, preview, loc="lower right", bbox_to_anchor=(1.0, 1.0), borderaxespad=0.1,
+            handlelength=1.5, columnspacing=1.0)
 
 
 def overview(
@@ -108,14 +163,14 @@ def overview(
 ) -> list[Path]:
     """(a) the cleaned PDCSAP flux with AltaiPony's detrending model, (b) the detrended flux
     with the iterative median, each detected flare shaded from start to stop and marked at its
-    peak. ``flares`` rows carry tstart, tstop and tpeak (BTJD)."""
+    peak. ``flares`` rows carry tstart, tstop and tpeak (BTJD). It is drawn at the full page width
+    because it spans a whole sector."""
     preset = JOURNALS[journal]
     with plt.rc_context(_style(preset)):
-        fig, (top, bottom) = _figure(preset, 80, 2)
+        fig, (top, bottom) = _figure(preset, 85, 2, wide=True)
         top.plot(time, flux, ".", ms=1.5, mew=0, color=GRAY, rasterized=True, label="PDCSAP flux")
         top.plot(time, model, "-", color=BLUE, label="detrending model")
         top.set_ylabel(r"Flux (e$^-$ s$^{-1}$)")
-        _label(top, "(a)")
         bottom.plot(time, detrended, ".", ms=1.5, mew=0, color=GRAY, rasterized=True, label="detrended flux")
         bottom.plot(time, median, "--", color=BLUE, label="iterative median")
         for row in flares:
@@ -126,7 +181,8 @@ def overview(
             bottom.plot(peaks, np.full(len(peaks), top_of_data), "v", ms=3, mew=0, color=VERMILLION, label="flare peak")
         bottom.set_ylabel("Detrended flux (relative)")
         bottom.set_xlabel("Time (BTJD = BJD - 2457000)")
-        _label(bottom, "(b)")
+        _label(top, "(a)", preset, preview=True)
+        _label(bottom, "(b)", preset, preview=True)
         return _save(fig, stem, description, preset, preview=True)
 
 
@@ -183,7 +239,7 @@ def closeup(
             axes[3].text(0.5, 0.5, "no quality flags set", transform=axes[3].transAxes, ha="center", va="center")
         for ax, tag in zip(axes, "abcd"):
             ax.axvspan(tstart, tstop, color=ORANGE, alpha=0.3, lw=0, hatch="//", label="flare" if tag == "a" else None)
-            _label(ax, f"({tag})")
+            _label(ax, f"({tag})", preset, preview=False)
         return _save(fig, stem, description, preset)
 
 
@@ -192,9 +248,12 @@ def attempt(failed: list[str], what: str, stem: Path, draw) -> list[Path]:
     or no memory left, failures.machine_stop) is then raised again: the job fails and can be run
     again, where a run stored without this figure would be reused without it for good. Any other
     error notes the figure's name in ``failed``, and the caller goes on with the other figures."""
+    before = set(plt.get_fignums())
     try:
         return draw()
     except Exception as exc:
+        for number in set(plt.get_fignums()) - before:  # left open: only _save closes a figure
+            plt.close(number)
         for path in (stem.with_suffix(".pdf"), stem.with_suffix(".png"), stem.with_name(stem.name + PREVIEW_SUFFIX)):
             path.unlink(missing_ok=True)
         if failures.machine_stop(exc, also=_pillow_out_of_memory):
@@ -322,8 +381,9 @@ def qpp_windows(
         ax.set_ylabel(r"PDCSAP flux (e$^-$ s$^{-1}$)")
         ax.xaxis.set_major_locator(MaxNLocator(4))
         ax.ticklabel_format(axis="x", useOffset=False)
-        ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1,
-                  fontsize=preset.font_size_pt - 2)
+        # Two columns only if they fit over the panel: wider, the layout narrows the panel or the figure clips them.
+        _legend(ax, 2, lambda legend: legend.get_window_extent().x1 <= ax.get_window_extent().x1, preset, preview,
+                loc="lower left", bbox_to_anchor=(0.0, 1.0), borderaxespad=0.1, fontsize=preset.font_size_pt - 2)
         return _save(fig, stem, description, preset, preview=preview)
 
 

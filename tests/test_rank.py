@@ -1924,6 +1924,15 @@ def test_the_ranking_plot_picks_its_axis_and_names_the_stars_not_ranked(tmp_path
     assert [p.name for p in written] == ["d.pdf", "d.png", "d_preview.png"]
 
 
+def test_the_preview_of_a_long_ranking_fits_in_1000_pixels(tmp_path):
+    from matplotlib.image import imread
+
+    stars = [_star(f"TIC {i}", 30.0 - i) for i in range(30)]  # 230 mm tall, 1358 px at 150 dpi
+    written = plots.ranking(tmp_path / "r", stars=stars, not_ranked=[], min_ed=8.0, description="a test", preview=True)
+    assert written[-1].name == "r_preview.png"
+    assert max(imread(written[-1]).shape[:2]) <= 1000
+
+
 def test_the_floor_is_printed_as_the_number_given(template, isolated_home, monkeypatch):
     """Rounded, 8.000001 would read as 8 while a flare of exactly 8 s is left out."""
     from flare_mcp import server
