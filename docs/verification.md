@@ -293,6 +293,10 @@ These were measured on a 16-core desktop.
 | Detrending and detection, 20-second | 6 to 9 s |
 | AFINO, three models on one window | about 45 s |
 | Completeness run on one sector, 2-minute | about 10 min |
+| Survey, per star-sector not stored yet, 2-minute (product search, download, detection and plots) | about 25 s |
+
+The survey row was measured later with `survey_flares` on two stars in sector 1, on a laptop
+with an AMD Ryzen 7 PRO 7840U (8 cores, 16 threads).
 
 The AFINO time was measured with the linear-algebra library using all cores. However, the
 server limits each fit to one thread, and the three models on one window then take less than
