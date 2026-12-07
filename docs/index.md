@@ -15,6 +15,9 @@
 :maxdepth: 2
 
 install
+tutorial
 tools
+settings
+faq
 verification
 ```
