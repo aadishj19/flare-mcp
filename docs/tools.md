@@ -33,7 +33,7 @@ Three numbers are computed by flare-mcp from the AltaiPony output: the peak time
 signal-to-noise and the number of cadences in the flare. The result marks them as such and
 gives the formula for each.
 
-The default settings are the ones scored in `docs/verification.md`. At 2-minute cadence, they
+The default settings are the ones scored in [`docs/verification.md`](verification.md). At 2-minute cadence, they
 recovered 45 of the 46 cataloged flares on AU Mic in sector 1. At 20-second cadence, they
 found 43 of the 47 flares that the 2-minute data show on AU Mic in sector 95. At 20-second
 cadence, AltaiPony searches for flares in windows of up to 60 cadences, and in that mode it

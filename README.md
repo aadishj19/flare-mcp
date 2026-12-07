@@ -1,6 +1,6 @@
 # flare-mcp
 
-[![tests](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml) ![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![tests](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml) ![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/aadishj19/flare-mcp/blob/main/LICENSE)
 
 flare-mcp is an MCP server for studying stellar flares and quasi-periodic pulsations (QPPs) in
 TESS light curves by asking an AI assistant, without writing the analysis pipeline yourself.
@@ -64,6 +64,8 @@ and words its own answer from them.
 What each tool takes and returns, and which of its steps are flare-mcp's own, is described in
 [`docs/tools.md`](docs/tools.md).
 
+<!-- site: install start -->
+
 ## Installing
 
 Python 3.12 is the supported version, and the package also installs on 3.13. AltaiPony and
@@ -101,8 +103,10 @@ this form.
 }
 ```
 
-The test server described in `docs/verification.md` worked in Claude Code 2.1.332 and Codex
+The test server described in [`docs/verification.md`](docs/verification.md) worked in Claude Code 2.1.332 and Codex
 CLI 0.170.0. Other clients have not been tried.
+
+<!-- site: install end -->
 
 ## How the numbers are made
 
@@ -145,8 +149,8 @@ The data are TESS (Ricker et al. 2015) light curves from the SPOC pipeline (Jenk
 2016), and stars are identified by their number in the TESS Input Catalog (Stassun et al.
 2019). The intervals on recovery fractions and flare rates come from astropy (Astropy
 Collaboration 2022), and the synthetic flares follow the flare template of Mendoza et al.
-(2022). The full references are in `docs/verification.md`.
+(2022). The full references are in [`docs/verification.md`](docs/verification.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/aadishj19/flare-mcp/blob/main/LICENSE).
