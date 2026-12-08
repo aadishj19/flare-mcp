@@ -1,0 +1,64 @@
+name: rerun
+
+# GitHub cancels a hosted job when no runner picks it up within about 15 minutes, which happens to
+# the macOS jobs at busy hours. Such a job ran no step, and its run ends red although no test
+# failed. This workflow reruns those jobs, and only those: a job that ran and failed is left alone.
+on:
+  workflow_run:
+    workflows: [tests, weekly]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: rerun jobs that never started
+    # At most two reruns of one run, so a day without macOS runners does not loop.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Rerun
+        run: |
+          set -euo pipefail
+          # The event may be old: this run can be started again by hand, and a person can have rerun
+          # the tests in the meantime. Nothing is rerun unless the attempt of the event is still the
+          # last one and has ended.
+          state=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')
+          if [ "$state" != "$ATTEMPT completed" ]; then
+            echo "Attempt $ATTEMPT is no longer the last finished attempt (now: $state), nothing is rerun."
+            exit 0
+          fi
+          # Every job of this attempt that did not end well, as "<id> <conclusion> <number of steps>".
+          bad=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion != "success") | "\(.id) \(.conclusion) \(.steps | length)"')
+          if [ -z "$bad" ]; then
+            echo "No job to rerun."
+            exit 0
+          fi
+          # The run is rerun only when every such job was cancelled before its first step and GitHub
+          # says that no runner took it. A job that ran and failed, or one cancelled by hand or by a
+          # newer push, leaves the run as it is.
+          while read -r job conclusion steps; do
+            if [ "$conclusion" != "cancelled" ] || [ "$steps" != "0" ]; then
+              echo "Job $job ended as $conclusion after $steps steps, nothing is rerun."
+              exit 0
+            fi
+            messages=$(gh api --paginate "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+            if ! grep -q "was not acquired by Runner" <<<"$messages"; then
+              echo "Job $job was cancelled for another reason, nothing is rerun."
+              exit 0
+            fi
+          done <<<"$bad"
+          echo "These jobs got no runner and are rerun:"
+          echo "$bad"
+          gh run rerun "$RUN_ID" --failed
