@@ -66,8 +66,8 @@ of the TESS Input Catalog lies within one arcsecond of the position MAST gives f
 
 ## Does it run on macOS or Windows?
 
-flare-mcp was developed on Linux. The offline tests also run on macOS in CI, where a failure
-does not block a merge. Windows has not been tried.
+flare-mcp was developed on Linux. The offline tests also run on macOS in CI.
+Windows has not been tried.
 
 ## How do I cite flare-mcp?
 

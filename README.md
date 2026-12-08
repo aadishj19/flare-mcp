@@ -129,8 +129,8 @@ candidate is not a confirmed QPP. A flare from a neighboring star in the same ap
 be ruled out. The counts of `survey_flares` are raw and are not meant for comparing stars,
 which is what `rank_flare_rates` does.
 
-flare-mcp was developed on Linux. The offline tests also run on macOS in CI, where a failure
-does not block a merge. Windows has not been tried.
+flare-mcp was developed on Linux. The offline tests also run on macOS in CI.
+Windows has not been tried.
 
 ## Tests
 
