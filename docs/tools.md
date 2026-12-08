@@ -33,7 +33,7 @@ Three numbers are computed by flare-mcp from the AltaiPony output: the peak time
 signal-to-noise and the number of cadences in the flare. The result marks them as such and
 gives the formula for each.
 
-The default settings are the ones scored in `docs/verification.md`. At 2-minute cadence, they
+The default settings are the ones scored in [`docs/verification.md`](verification.md). At 2-minute cadence, they
 recovered 45 of the 46 cataloged flares on AU Mic in sector 1. At 20-second cadence, they
 found 43 of the 47 flares that the 2-minute data show on AU Mic in sector 95. At 20-second
 cadence, AltaiPony searches for flares in windows of up to 60 cadences, and in that mode it
@@ -209,3 +209,38 @@ without QPP tests. New work is refused while the folder holds the limit or more,
 or downloads are removed or the limit is raised. The limits on stars, star-sectors, rounds,
 seeds, QPP flares, job time and disk can each be changed with an environment variable named
 `FLARE_MCP_` plus the setting's name in capitals, such as `FLARE_MCP_JOB_TIME_LIMIT_S`.
+
+## Arguments
+
+The table lists the arguments of each tool with the server's default settings. The last column
+says what happens when an argument is left out, and an argument marked as required has to be
+given. The numbers are whole numbers, except for `min_ed`, which may have a fraction.
+
+| Tool | Argument | Values | If left out |
+| --- | --- | --- | --- |
+| `find_observations` | `target` | a TIC id such as `TIC 441420236`, or a star name | required |
+| `detect_flares` | `target` | as for `find_observations` | required |
+| `detect_flares` | `sector` | a TESS sector | required |
+| `detect_flares` | `cadence` | 20 or 120 (seconds) | required |
+| `detect_flares` | `method` | `altaipony` | `altaipony` |
+| `detect_flares` | `n1` | 2 to 10 | 3 |
+| `detect_flares` | `n2` | 1 to 10, at 2-minute cadence only | 2 |
+| `detect_flares` | `n3` | 2 to 30 | 2 at 2-minute cadence, 3 at 20-second cadence |
+| `test_qpp` | `run_id` | the run id of a 20-second `detect_flares` run | required |
+| `test_qpp` | `flare` | the number of the flare in that run, from 1 | required |
+| `test_qpp` | `seeds` | 1 to 10 | 5 |
+| `estimate_completeness` | `run_id` | the run id of a `detect_flares` run | required |
+| `estimate_completeness` | `rounds` | 1 to 100 | 48 |
+| `rank_flare_rates` | `targets` | a list of 1 to 20 stars | required |
+| `rank_flare_rates` | `cadence` | 20 or 120 (seconds) | required |
+| `rank_flare_rates` | `min_ed` | 0.001 to 1000000 (seconds) | required |
+| `rank_flare_rates` | `sectors` | a list of TESS sectors | every sector with a SPOC light curve of the star at this cadence |
+| `survey_flares` | `targets` | a list of 1 to 1000 stars | required |
+| `survey_flares` | `cadence` | 20 or 120 (seconds) | required |
+| `survey_flares` | `sectors` | a list of TESS sectors | every sector with a SPOC light curve of the star at this cadence |
+| `survey_flares` | `qpp_flares` | 0 to 5, above 0 at 20-second cadence only | 0 |
+| `get_job` | `job_id` | the job id that a tool returned | required |
+
+The upper limits on stars, rounds, seeds and QPP flares are the default limits. They can be changed as
+described under "Jobs and `get_job`", each within a fixed range. For a survey, 1000 stars is already
+the top of that range.

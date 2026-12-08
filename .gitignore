@@ -8,3 +8,6 @@ __pycache__/
 spikes/.envs/
 spikes/.data/
 spikes/out/
+
+# Documentation build output
+docs/_build/
