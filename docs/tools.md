@@ -209,6 +209,7 @@ without QPP tests. New work is refused while the folder holds the limit or more,
 or downloads are removed or the limit is raised. The limits on stars, star-sectors, rounds,
 seeds, QPP flares, job time and disk can each be changed with an environment variable named
 `FLARE_MCP_` plus the setting's name in capitals, such as `FLARE_MCP_JOB_TIME_LIMIT_S`.
+Every setting is listed with its default and its allowed range in [Settings](settings.md).
 
 ## Arguments
 
