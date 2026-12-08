@@ -1,0 +1,11 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.aadishj19/flare-mcp",
+  "description": "MCP server for finding stellar flares and quasi-periodic pulsations in TESS light curves",
+  "repository": {
+    "url": "https://github.com/aadishj19/flare-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0.dev0",
+  "websiteUrl": "https://github.com/aadishj19/flare-mcp"
+}
