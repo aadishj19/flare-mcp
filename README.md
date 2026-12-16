@@ -1,6 +1,6 @@
 # flare-mcp
 
-[![tests](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml) ![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/aadishj19/flare-mcp/blob/main/LICENSE)
+[![tests](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/aadishj19/flare-mcp/actions/workflows/tests.yml) ![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/aadishj19/flare-mcp/blob/main/LICENSE) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25305027.svg)](https://doi.org/10.5281/zenodo.25305027)
 
 flare-mcp is an MCP server for studying stellar flares and quasi-periodic pulsations (QPPs) in
 TESS light curves by asking an AI assistant, without writing the analysis pipeline yourself.
