@@ -8,7 +8,8 @@ Flares are detected by AltaiPony and QPPs are detected by AFINO. Every number is
 published library, except those that the server works out from a library's output and labels
 as its own.
 
-Version `0.1.0.dev0` has seven tools and is installed from GitHub.
+Version `0.1.0.dev0` has seven tools and is installed from GitHub. The documentation, with a
+tutorial and an FAQ, is at [flare-mcp.readthedocs.io](https://flare-mcp.readthedocs.io/en/latest/).
 
 ## An example
 
