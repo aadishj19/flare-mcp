@@ -75,5 +75,8 @@ The detections and the QPP tests are made by the libraries, so the libraries sho
 first. For flare detection, cite AltaiPony (Ilin 2021; Ilin et al. 2021). For a QPP test,
 cite AFINO (Inglis et al. 2015, 2016) and Joshi et al. (2025) for the QPP detection windows.
 The light curves are read with lightkurve (Lightkurve Collaboration 2018). The full references
-are in the [verification notes](verification.md). flare-mcp itself can be named with its
-version and the address of the repository.
+are in the [verification notes](verification.md).
+
+flare-mcp itself is cited with its version and the DOI
+[10.5281/zenodo.25305027](https://doi.org/10.5281/zenodo.25305027), which covers all versions
+and leads to the newest one. Each version also has its own DOI, listed on that page.
