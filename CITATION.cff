@@ -1,0 +1,120 @@
+cff-version: 1.2.0
+message: >-
+  The detections and the QPP tests are made by AltaiPony and AFINO. Please cite them first,
+  using the works under references, and cite flare-mcp together with them.
+type: software
+title: "flare-mcp: an MCP server for stellar flares and quasi-periodic pulsations in TESS light curves"
+abstract: >-
+  flare-mcp is a Model Context Protocol (MCP) server for studying stellar flares and
+  quasi-periodic pulsations (QPPs) in TESS light curves by asking an AI assistant, without
+  writing the analysis pipeline yourself. Flares are detected by AltaiPony, and candidate QPPs
+  are identified from model fits by AFINO. Every number is computed by a published library,
+  except those that the server works out from a library's output and labels as its own.
+authors:
+  - given-names: Aadish
+    family-names: Joshi
+    orcid: "https://orcid.org/0009-0007-1278-2600"
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/aadishj19/flare-mcp"
+url: "https://flare-mcp.readthedocs.io/en/latest/"
+keywords:
+  - astronomy
+  - stellar flares
+  - quasi-periodic pulsations
+  - TESS
+  - light curves
+  - Model Context Protocol
+references:
+  - type: software
+    title: AltaiPony
+    authors:
+      - given-names: Ekaterina
+        family-names: Ilin
+    repository-code: "https://github.com/ekaterinailin/AltaiPony"
+  - type: software
+    title: AFINO
+    authors:
+      - given-names: A. R.
+        family-names: Inglis
+    repository-code: "https://github.com/aringlis/afino_release_version"
+  - type: article
+    title: AltaiPony - Flare science in Kepler, K2 and TESS light curves
+    authors:
+      - given-names: Ekaterina
+        family-names: Ilin
+    journal: Journal of Open Source Software
+    volume: 6
+    start: 2845
+    year: 2021
+    doi: 10.21105/joss.02845
+  - type: article
+    title: "Flares in open clusters with K2. II. Pleiades, Hyades, Praesepe, Ruprecht 147, and M 67"
+    authors:
+      - given-names: Ekaterina
+        family-names: Ilin
+      - given-names: Sarah J.
+        family-names: Schmidt
+      - given-names: Katja
+        family-names: Poppenhäger
+      - given-names: James R. A.
+        family-names: Davenport
+      - given-names: Martti H.
+        family-names: Kristiansen
+      - given-names: Mark
+        family-names: Omohundro
+    journal: Astronomy & Astrophysics
+    volume: 645
+    start: A42
+    year: 2021
+    doi: 10.1051/0004-6361/202039198
+  - type: article
+    title: >-
+      Quasi-periodic pulsations in solar and stellar flares: re-evaluating their nature in
+      the context of power-law flare Fourier spectra
+    authors:
+      - given-names: A. R.
+        family-names: Inglis
+      - given-names: J.
+        family-names: Ireland
+      - given-names: M.
+        family-names: Dominique
+    journal: The Astrophysical Journal
+    volume: 798
+    start: 108
+    year: 2015
+    doi: 10.1088/0004-637X/798/2/108
+  - type: article
+    title: A large-scale search for evidence of quasi-periodic pulsations in solar flares
+    authors:
+      - given-names: A. R.
+        family-names: Inglis
+      - given-names: J.
+        family-names: Ireland
+      - given-names: B. R.
+        family-names: Dennis
+      - given-names: L.
+        family-names: Hayes
+      - given-names: P.
+        family-names: Gallagher
+    journal: The Astrophysical Journal
+    volume: 833
+    start: 284
+    year: 2016
+    doi: 10.3847/1538-4357/833/2/284
+  - type: article
+    title: Stationary quasi-periodic pulsations in 20-second cadence TESS flares
+    authors:
+      - given-names: Aadish
+        family-names: Joshi
+      - given-names: Tom
+        family-names: Van Doorsselaere
+      - given-names: Daye
+        family-names: Lim
+      - given-names: Dario J.
+        family-names: Fritzewski
+    journal: Astronomy & Astrophysics
+    volume: 700
+    start: A178
+    year: 2025
+    doi: 10.1051/0004-6361/202554820
