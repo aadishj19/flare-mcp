@@ -11,6 +11,7 @@ from flare_mcp import __version__
 ROOT = Path(__file__).parent.parent
 REPO_URL = "https://github.com/aadishj19/flare-mcp"
 SCHEMA_URL = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+DOCS_URL = "https://flare-mcp.readthedocs.io/en/latest/"
 
 
 def test_server_json_matches_the_package():
@@ -29,7 +30,7 @@ def test_server_json_matches_the_package():
     assert len(entry["description"]) <= 100  # the registry's limit
     assert entry["name"] == "io.github.aadishj19/flare-mcp"
     assert entry["$schema"] == SCHEMA_URL
-    assert entry["websiteUrl"] == REPO_URL
+    assert entry["websiteUrl"] == DOCS_URL
     assert entry["repository"]["url"] == REPO_URL
     assert entry["repository"]["source"] == "github"
     # Installed from a git checkout, so there is nothing to list as a package.
