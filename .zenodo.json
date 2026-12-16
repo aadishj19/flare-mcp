@@ -1,0 +1,59 @@
+{
+  "title": "flare-mcp: an MCP server for stellar flares and quasi-periodic pulsations in TESS light curves",
+  "description": "flare-mcp is a Model Context Protocol (MCP) server for studying stellar flares and quasi-periodic pulsations (QPPs) in TESS light curves by asking an AI assistant, without writing the analysis pipeline yourself. Flares are detected by AltaiPony, and candidate QPPs are identified from model fits by AFINO. Every number is computed by a published library, except those that the server works out from a library's output and labels as its own.",
+  "version": "0.1.0",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "mit",
+  "creators": [
+    {
+      "name": "Joshi, Aadish",
+      "orcid": "0009-0007-1278-2600"
+    }
+  ],
+  "keywords": [
+    "astronomy",
+    "stellar flares",
+    "quasi-periodic pulsations",
+    "TESS",
+    "light curves",
+    "Model Context Protocol"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/ekaterinailin/AltaiPony",
+      "relation": "requires",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://github.com/aringlis/afino_release_version",
+      "relation": "requires",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "10.21105/joss.02845",
+      "relation": "references",
+      "resource_type": "publication-article"
+    },
+    {
+      "identifier": "10.1051/0004-6361/202039198",
+      "relation": "references",
+      "resource_type": "publication-article"
+    },
+    {
+      "identifier": "10.1088/0004-637X/798/2/108",
+      "relation": "references",
+      "resource_type": "publication-article"
+    },
+    {
+      "identifier": "10.3847/1538-4357/833/2/284",
+      "relation": "references",
+      "resource_type": "publication-article"
+    },
+    {
+      "identifier": "10.1051/0004-6361/202554820",
+      "relation": "references",
+      "resource_type": "publication-article"
+    }
+  ]
+}

@@ -4,7 +4,9 @@ This page follows one analysis from start to finish. It covers the flares of AU 
 sector 27 at 20-second cadence, a QPP test of the largest flare and an injection test of the
 detection. The replies shown are the ones the server returned on 7 December 2026 with version
 `0.1.0.dev0`, shortened where marked with `[...]`. The assistant receives these texts and
-words its own answer from them, so what you read in the chat is the assistant's summary.
+words its own answer from them, so what you read in the chat is the assistant's summary. The
+job and run ids depend on the version, so use the ids from your own replies when you repeat
+the calls.
 
 ## Which light curves exist
 

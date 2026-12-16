@@ -6,6 +6,6 @@
     "url": "https://github.com/aadishj19/flare-mcp",
     "source": "github"
   },
-  "version": "0.1.0.dev0",
-  "websiteUrl": "https://github.com/aadishj19/flare-mcp"
+  "version": "0.1.0",
+  "websiteUrl": "https://flare-mcp.readthedocs.io/en/latest/"
 }
